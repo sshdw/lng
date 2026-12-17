@@ -3,6 +3,9 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
+use std::cell::RefCell;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE};
+use windows::Win32::UI::WindowsAndMessaging::{WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_ENABLE, WM_KEYDOWN, WM_SHOWWINDOW};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
@@ -62,6 +65,8 @@ use crate::switch_layout::{self, FocusOwner};
 
 pub const WM_APP_ACCENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 4;
 
+const WM_PREVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 7;
+const WM_MOUSELEAVE_LOCAL: u32 = 0x02A3;
 const SHOW_MS: u64 = 140;
 const HIDE_MS: u64 = 100;
 const MOVE_MS: u64 = 160;
@@ -111,6 +116,7 @@ pub fn startup() {
 }
 
 pub fn release() {
+    cancel_interaction();
     let ptr = PRESENTER.swap(std::ptr::null_mut(), Ordering::AcqRel);
     if !ptr.is_null() {
         unsafe { drop(Box::from_raw(ptr as *mut Presenter)) };
@@ -119,6 +125,7 @@ pub fn release() {
 }
 
 pub fn set_labels(owner: FocusOwner, labels: Vec<PillLabel>, active: usize) {
+    cancel_interaction();
     let _ = with_presenter(|presenter| {
         presenter.labels = labels;
         presenter.labels_owner = Some(owner);
@@ -155,6 +162,10 @@ pub fn hide() {
     let _ = with_presenter(|presenter| presenter.begin_hide());
 }
 
+pub fn needs_reveal() -> bool {
+    with_presenter(|presenter| !presenter.on_screen || presenter.hiding).unwrap_or(false)
+}
+
 pub fn on_accent() {
     let _ = with_presenter(|presenter| {
         let rgb = read_accent_sources(presenter.settings.as_ref());
@@ -173,7 +184,6 @@ pub fn on_accent() {
 }
 
 pub fn on_anim_frame() {
-    switch_layout::settle_optimistic();
     let _ = with_presenter(|presenter| {
         if !presenter.on_screen {
             presenter.stop_timer();
@@ -309,7 +319,7 @@ impl Default for BodyLayout {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct HitSnap {
     owner: FocusOwner,
     origin_x: i32,
@@ -333,6 +343,81 @@ impl HitSnap {
         layout_codes::click_target(index, self.active)?;
         self.request_hkls.get(index).copied().flatten().map(|hkl| (self.owner, hkl))
     }
+}
+
+// UI-thread only. No OS capture calls while the cell is borrowed: capture
+// changes can synchronously re-enter the window procedure.
+thread_local! { static DRAG: RefCell<Option<Slide>> = const { RefCell::new(None) }; }
+
+struct Slide {
+    initial: HitSnap,
+    preview: Option<usize>,
+}
+
+impl Slide {
+    fn begin(snap: &HitSnap, current: Option<FocusOwner>, x: i32, y: i32) -> Option<Self> {
+        let index = snap.segment_for(current, x, y)?;
+        (index == snap.active && snap.request_hkls.get(index).copied().flatten().is_some())
+            .then(|| Self { initial: snap.clone(), preview: None })
+    }
+
+    fn valid(&self, frame: &HitSnap, current: Option<FocusOwner>) -> bool {
+        self.initial == *frame && current == Some(frame.owner)
+    }
+
+    fn destination(&self, frame: &HitSnap, current: Option<FocusOwner>, x: i32, y: i32) -> Option<usize> {
+        if !self.valid(frame, current) { return None; }
+        let i = frame.segment_for(current, x, y)?;
+        (i != frame.active && frame.request_hkls.get(i).copied().flatten().is_some()).then_some(i)
+    }
+
+    fn finish(self, frame: &HitSnap, current: Option<FocusOwner>, x: i32, y: i32) -> Option<(FocusOwner, isize)> {
+        let i = self.destination(frame, current, x, y)?;
+        Some((frame.owner, frame.request_hkls[i]?))
+    }
+}
+
+fn preview_wake() {
+    let hwnd = pill_hwnd();
+    if !hwnd.0.is_null() { let _ = unsafe { PostMessageW(Some(hwnd), WM_PREVIEW, WPARAM(0), LPARAM(0)) }; }
+}
+
+fn release_local_capture() {
+    let hwnd = pill_hwnd();
+    if !hwnd.0.is_null() && unsafe { GetCapture() } == hwnd { let _ = unsafe { ReleaseCapture() }; }
+}
+
+pub(crate) fn cancel_interaction() {
+    if DRAG.with(|slot| slot.borrow_mut().take()).is_some() {
+        release_local_capture();
+        preview_wake();
+    }
+}
+
+fn motion(x: i32, y: i32, left: bool) {
+    if !DRAG.with(|slot| slot.borrow().is_some()) { return; }
+    if !left || unsafe { GetCapture() } != pill_hwnd() { cancel_interaction(); return; }
+    let Some(snap) = hit_snapshot() else { cancel_interaction(); return; };
+    let current = switch_layout::active_owner();
+    let valid = DRAG.with(|slot| slot.borrow().as_ref().is_some_and(|g| g.valid(&snap, current)));
+    if !valid { cancel_interaction(); return; }
+    let changed = DRAG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(slide) = slot.as_mut() else { return false; };
+        let next = slide.destination(&snap, current, x, y);
+        std::mem::replace(&mut slide.preview, next) != next
+    });
+    if changed { preview_wake(); }
+}
+
+fn finish_slide(x: i32, y: i32) {
+    let Some(slide) = DRAG.with(|slot| slot.borrow_mut().take()) else { return; };
+    let request = if unsafe { GetCapture() } == pill_hwnd() {
+        hit_snapshot().and_then(|snap| slide.finish(&snap, switch_layout::active_owner(), x, y))
+    } else { None };
+    release_local_capture();
+    preview_wake();
+    if let Some((owner, hkl)) = request { switch_layout::request(owner, hkl); }
 }
 
 struct Dib {
@@ -480,6 +565,7 @@ impl Presenter {
             return;
         };
         if !self.layout_now() {
+            free_hit(); cancel_interaction();
             return;
         }
         self.placed_owner = Some(owner);
@@ -529,6 +615,8 @@ impl Presenter {
     }
 
     fn begin_hide(&mut self) {
+        cancel_interaction();
+        free_hit();
         if !self.on_screen {
             return;
         }
@@ -673,6 +761,12 @@ impl Presenter {
     }
 
     fn redraw(&mut self, now: u64) -> bool {
+        let ok = self.draw_once(now);
+        if !ok { free_hit(); cancel_interaction(); }
+        ok
+    }
+
+    fn draw_once(&mut self, now: u64) -> bool {
         let Some(owner) = self.placed_owner else {
             return false;
         };
@@ -690,13 +784,6 @@ impl Presenter {
         let opacity = self.opacity.sample(now).clamp(0.0, 1.0);
         let origin_x = self.win_x.sample(now).round() as i32;
         let origin_y = self.win_y.sample(now).round() as i32;
-        let cap_x = self.cap_x.sample(now) as f32;
-        let cap_w = self.cap_w.sample(now).max(0.0) as f32;
-        let Some(mut pixels) = self.render_pixels(w, h, cap_x, cap_w) else {
-            return false;
-        };
-        shift_rows(&mut pixels, (w as usize) * 4, h as usize, rise_px.max(0) as usize);
-        scale_premul(&mut pixels, opacity);
         let (pill, segs) = hit_ranges(pad, pad + rise_px, &self.layout, metrics.gap);
         let snap = HitSnap {
             owner,
@@ -707,7 +794,21 @@ impl Presenter {
             active: self.active,
             request_hkls: self.labels.iter().map(|label| label.request_hkl).collect(),
         };
-        submit_frame(snap, || self.present_dib(&pixels, w, h, origin_x, origin_y), publish_hit)
+        let (invalid, preview) = DRAG.with(|slot| match slot.borrow().as_ref() {
+            Some(slide) if slide.valid(&snap, switch_layout::active_owner()) => (false, slide.preview),
+            Some(_) => (true, None),
+            None => (false, None),
+        });
+        if invalid { cancel_interaction(); }
+        let (cap_x, cap_w) = preview.map(|i| capsule_target(&self.layout, i, pad))
+            .unwrap_or((self.cap_x.sample(now), self.cap_w.sample(now)));
+        let Some(mut pixels) = self.render_pixels(w, h, cap_x as f32, cap_w.max(0.0) as f32) else { return false; };
+        shift_rows(&mut pixels, (w as usize) * 4, h as usize, rise_px.max(0) as usize);
+        scale_premul(&mut pixels, opacity);
+        let hiding = self.hiding;
+        submit_frame(snap, || self.present_dib(&pixels, w, h, origin_x, origin_y), |s| {
+            if hiding { free_hit(); } else { publish_hit(s); }
+        })
     }
 
     fn render_pixels(&mut self, w: i32, h: i32, cap_x: f32, cap_w: f32) -> Option<Vec<u8>> {
@@ -1695,11 +1796,22 @@ fn nchit(screen_x: i32, screen_y: i32) -> LRESULT {
 }
 
 fn on_primary_click(x: i32, y: i32) {
+    cancel_interaction();
     let Some(snap) = hit_snapshot() else {
         return;
     };
-    if let Some((owner, hkl)) = snap.switch_for(switch_layout::active_owner(), x, y) {
-        switch_layout::request(owner, hkl);
+    let current = switch_layout::active_owner();
+    if let Some((owner, hkl)) = snap.switch_for(current, x, y) {
+        switch_layout::request(owner, hkl); // Existing single-click behavior.
+    } else if let Some(slide) = Slide::begin(&snap, current, x, y) {
+        let hwnd = pill_hwnd();
+        if hwnd.0.is_null() { return; }
+        unsafe { SetCapture(hwnd); }
+        if unsafe { GetCapture() } != hwnd { return; }
+        let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+        if unsafe { TrackMouseEvent(&mut track) }.is_err() { release_local_capture(); return; }
+        DRAG.with(|slot| *slot.borrow_mut() = Some(slide));
     }
 }
 
@@ -1735,6 +1847,26 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         on_primary_click(x, y);
         return LRESULT(0);
     }
+    if msg == WM_MOUSEMOVE {
+        let (x, y) = signed_point(lparam);
+        motion(x, y, wparam.0 & 1 != 0);
+        return LRESULT(0);
+    }
+    if msg == WM_LBUTTONUP {
+        let (x, y) = signed_point(lparam);
+        finish_slide(x, y);
+        return LRESULT(0);
+    }
+    if msg == WM_PREVIEW {
+        let _ = with_presenter(|p| { if p.on_screen && !p.hiding { let _ = p.redraw(ticks()); } });
+        return LRESULT(0);
+    }
+    if msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED || msg == WM_MOUSELEAVE_LOCAL
+        || (msg == WM_ENABLE && wparam.0 == 0) || (msg == WM_SHOWWINDOW && wparam.0 == 0)
+        || (msg == WM_KEYDOWN && wparam.0 == 0x1b)
+    {
+        cancel_interaction();
+    }
     if msg == WM_LBUTTONDBLCLK {
         return LRESULT(0);
     }
@@ -1749,6 +1881,7 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
     }
     if msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE {
+        cancel_interaction();
         on_display_change();
         return LRESULT(0);
     }
@@ -1799,6 +1932,37 @@ mod tests {
         assert_eq!(pill_geom::hit_segment(20, 28, pill, &hits), Some(0));
         assert_eq!(pill_geom::hit_segment(70, 28, pill, &hits), Some(1));
         assert_eq!(pill_geom::hit_segment(14, 28, pill, &hits), Some(0));
+    }
+
+    #[test]
+    fn slide_previews_without_committing_and_only_finishes_over_a_verified_destination() {
+        let a = FocusOwner { hwnd: 8, epoch: 3 };
+        let metrics = frame_metrics(96);
+        let body = layout_body(&[20, 20, 20], &metrics);
+        let (pill, segs) = hit_ranges(12, 12, &body, metrics.gap);
+        let frame = HitSnap { owner: a, origin_x: 200, origin_y: 300, pill, segs, active: 0,
+            request_hkls: vec![Some(10), Some(20), None] };
+        let begin = || Slide::begin(&frame, Some(a), 30, 28).unwrap();
+        assert!(Slide::begin(&frame, Some(a), 70, 28).is_none()); // ordinary inactive click
+        assert_eq!(frame.switch_for(Some(a), 70, 28), Some((a, 20)));
+        assert!(frame.switch_for(Some(a), 30, 28).is_none());
+        let mut gesture = begin();
+        gesture.preview = gesture.destination(&frame, Some(a), 70, 28);
+        assert_eq!(gesture.preview, Some(1));
+        assert_eq!(frame.active, 0); // untouched until button-up
+        assert_eq!(gesture.finish(&frame, Some(a), 70, 28), Some((a, 20)));
+        assert!(begin().finish(&frame, Some(a), 30, 28).is_none()); // click on active
+        assert!(begin().finish(&frame, Some(a), -3, 28).is_none());
+        assert!(begin().finish(&frame, Some(a), 125, 28).is_none()); // display-only
+        assert!(begin().finish(&frame, None, 70, 28).is_none()); // hide/lost focus
+        assert!(begin().finish(&frame, Some(FocusOwner { epoch: 4, ..a }), 70, 28).is_none());
+        for changed in [
+            HitSnap { origin_x: 201, ..frame.clone() },
+            HitSnap { active: 1, ..frame.clone() },
+            HitSnap { request_hkls: vec![Some(10), Some(30), None], ..frame.clone() }
+        ] { assert!(begin().finish(&changed, Some(a), 70, 28).is_none()); }
+        let unknown = HitSnap { active: 2, ..frame };
+        assert!(Slide::begin(&unknown, Some(a), 125, 28).is_none());
     }
 
     #[test]

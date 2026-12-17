@@ -29,15 +29,17 @@ Minimum system: Windows 10 version 1809 and Windows 11. Stack: Rust, the officia
 - Switching is `PostMessage` with `WM_INPUTLANGCHANGEREQUEST`. `SetForegroundWindow`, `SetFocus`, `AttachThreadInput`, `SendInput`, and `keybd_event` are not called to change the layout or to click the pill.
 - DPI awareness: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` before any `HWND` and any DPI query.
 - Exactly two threads: UI and UI Automation. Hook delivery is an OS thread, not a third thread of ours.
-- A timer while idle is forbidden. A one-shot 80 ms hide and a frame period only while an animation is running are the only timers.
+- No layout timer runs without a previously proven, still-matching foreground input HWND and thread. A transient loss of classification revokes paint/click authorization but may retain this layout-only witness. The 80 ms timer backs up TSF without examining keys or running UIA on each tick. A definite non-text focus, changed native input or shutdown clears the witness.
 
 ## 3. Behavior
 
-While a text field holds focus, the pill stays on screen. A caret move inside the same field moves the pill; it does not hide it. A layout change from the keyboard moves the capsule and does not change visibility.
+While a text field holds focus, the pill stays on screen. A caret move inside the same field moves the pill; it does not hide it. A confirmed system layout change moves the capsule. If the pill is hidden or hiding, it may reappear only beside a freshly validated caret or text field in the same foreground focus; that change does not newly show it in a password field. Ordinary focus on a password field still shows the pill.
 
 Show happens immediately after a positive classification. Hide happens only if no new positive classification arrives within 80 ms: focus often blinks through the parent. While the 80 ms timer is running and text arrives, the timer is cancelled and the pill stays or is shown immediately.
 
 Click:
+
+The active, installed segment also supports a local press-and-slide. Hold it, slide the capsule preview over another installed segment, and release to request that segment once. Press or motion alone does not switch layouts. Releasing on the initial/unknown segment or outside the pill, a changed focus/paint layout, capture loss, hide or cancellation sends nothing. The overlay never activates and does not move with the pointer. There is no system-wide mouse/keyboard listener.
 
 1. The segment index is taken from the click coordinates.
 2. If there is no index (shadow, bitmap margin), the click passes through the window.
@@ -48,7 +50,7 @@ Click:
 
 `target_hwnd` is remembered at focus time: the top-level window that owned the text control (`GetAncestor(focus_hwnd, GA_ROOT)`, or `focus_hwnd` itself on failure). After the click, `GetForegroundWindow` is not called.
 
-A system shortcut does not arrive through `SetWinEventHook`. TSF reports it. The handler reads `GetKeyboardLayout` for the `target_hwnd` thread and moves the capsule. If the optimistic segment after our `PostMessage` disagrees with that read, the read started from TSF wins. While the optimistic move is still playing, a repeat of the same requested `HKL` only confirms the target; a TSF message with the previous `HKL` is ignored until that move ends, so the same keypress does not jerk the capsule back and forth; a third, different `HKL` retargets the move immediately. After the move ends, any other `GetKeyboardLayout` value of the target thread wins.
+A system shortcut does not arrive through `SetWinEventHook`. TSF activation is a wake-up signal, with a layout-only timer as a fallback while a text field is focused. Both read `GetKeyboardLayout` for the actual focused window's thread, under the remembered top-level owner. A successful click moves the capsule immediately. A matching read confirms it; an empty read is not a change. After a rapid reversal, a pre-request match and any delayed intermediate layout are ignored within the bounded settlement window. Give the receiving app up to 480 ms before treating the previous layout as a possible rejection. Other or reverted layouts must agree in reads at least 45 ms apart, so a burst of notifications or one stale result does not move the capsule.
 
 On the sign-in screen and immediately after startup there is no pill until the user puts focus in text.
 
@@ -79,7 +81,7 @@ Animation is only Direct2D redraws on the UI thread. Easing: for `t` from 0 to 1
 - A new target of the same quantity starts from the current interpolated value, and that quantity's clock is reset.
 - A hide in the middle of a show fades opacity from the current value over 100 ms and freezes the current rise. A show in the middle of a hide shows the window again with `SW_SHOWNOACTIVATE` and brings opacity to 1 over 140 ms.
 
-An animation frame is a 16 ms timer, only while at least one quantity has not arrived. The deadline is measured from `GetTickCount64` at the start of the quantity, not by summing frames. When nothing is left to travel, the timer is killed. At rest, even if the pill is visible, there is no redraw and the process sleeps in `GetMessage`.
+An animation frame is a 16 ms timer, only while at least one quantity has not arrived. The deadline is measured from `GetTickCount64` at the start of the quantity, not by summing frames. When nothing is left to travel, the timer is killed. At rest there is no animation redraw. The process sleeps in `GetMessage` between notifications and, only during classified text focus, layout samples.
 
 Text on the layer is drawn with `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`. ClearType is not used on premultiplied alpha. The Direct2D target has DPI 96×96, and font sizes and shape sizes are already in physical pixels. Geometry is not multiplied by the monitor DPI a second time.
 
@@ -87,7 +89,7 @@ Show opacity multiplies the alpha of the already composed frame. `SourceConstant
 
 ## 5. Architecture and threads
 
-One binary, `lng`, `#![windows_subsystem = "windows"]`. One dependency: the `windows` crate version 0.61. Two threads of our own, both STA (`CoInitializeEx` with `COINIT_APARTMENTTHREADED`). No pool, no `async`, and no idle timer.
+One binary, `lng`, `#![windows_subsystem = "windows"]`. One dependency: the `windows` crate version 0.61. Two threads of our own, both STA (`CoInitializeEx` with `COINIT_APARTMENTTHREADED`). No pool, no `async`, and no layout timer when text focus is lost.
 
 The UI thread owns the message loop, the hook, the tray, the layered window, Direct2D, DirectWrite, WIC, and the TSF subscription. The UIA thread only answers classification and rectangle requests. It creates no windows, draws nothing, and does not send `WM_INPUTLANGCHANGEREQUEST`.
 
@@ -248,22 +250,15 @@ Frame assembly:
 
 On every significant event the UI increments the focus generation. A UIA answer with a foreign generation is discarded.
 
-Classification is positive if any condition holds:
+Classify actual input focus, not readable text on arbitrary controls. Buttons (including split buttons, radio buttons and checkboxes), links, sliders, thumbs, menu items, tabs, list/tree items, toolbar/pane chrome and the desktop are negative even if their labels expose TextPattern. Explicit read-only controls are not editors.
 
-- the UIA type is Edit (`UIA_EditControlTypeId`) or Document (`UIA_DocumentControlTypeId`);
-- the type is ComboBox (`UIA_ComboBoxControlTypeId`), and the element has TextPattern, or ValuePattern with `CurrentIsReadOnly == FALSE`;
-- the element has TextPattern or TextPattern2, regardless of type;
-- `GetGUIThreadInfo` gives a nonempty `rcCaret`, or `GUI_CARETBLINKING` is set, and the `hwndCaret` class is `Edit` or a name with the prefix `RichEdit` (case-insensitive comparison).
+Ordinary Edit focus includes password Edit even without ValuePattern. ComboBox requires an explicitly writable field. Documents and custom providers require an active insertion range plus affirmative writable evidence. A whole browser document is not proof of text entry. Native early display requires a writable Edit/RichEdit caret whose HWND is the exact foreground input, never a sibling in the same top-level window.
 
-A password field remains Edit and is not filtered out by the password property. A ValuePattern refusal on a password does not matter: the Edit type is enough.
-
-Classification is negative for Button, Hyperlink, ListItem, MenuItem, TreeItem, TabItem, the desktop, and an ordinary pane with no text pattern. A fullscreen game lands here on its own: it has no text pattern and no caret of a real input field. A separate list of game processes is not kept.
-
-Check order: first the text pattern (it wins over an unusual type), then Edit and Document, then an editable ComboBox, then an explicit negative type with no pattern, then the `GetGUIThreadInfo` caret, otherwise negative. A negative type with no pattern does not become text because of someone else's caret flag.
+An accessibility default-action invocation in the current window dismisses the displayed frame, including toolbars that keep keyboard focus in the editor. Only a later caret movement event from the same native input, past the short hide interval and with a freshly checked active caret, may restore it when keyboard focus has not moved. An unrelated control position change does not restore it. This does not install a mouse or keyboard hook; silent controls that emit no observable event are not inferred from input.
 
 The position pipeline runs only after a positive classification, strictly in this order:
 
-1. If TextPattern2 is present: `IUIAutomationTextPattern2::GetCaretRange`, then `GetBoundingRectangles`. The first rectangle with nonzero width and height is used. UIA rectangles are physical screen pixels, because the process is declared per-monitor DPI v2, and they are not multiplied by DPI a second time.
+1. If TextPattern2 is present: `IUIAutomationTextPattern2::GetCaretRange`, then `GetBoundingRectangles`. Use the first finite rectangle with positive height, including a zero-width insertion caret, only when GetCaretRange reports it is active. UIA rectangles are physical screen pixels, because the process is declared per-monitor DPI v2, and they are not multiplied by DPI a second time.
 2. Otherwise, if the element bounding rectangle height is ≤ 80 physical pixels, that rectangle is the anchor. The threshold of 80 is not scaled.
 3. Otherwise `GetGUIThreadInfo` for the top-level window's thread. `rcCaret` is in `hwndCaret` client coordinates; both points are converted to screen, `ClientToScreen` of the top-left and bottom-right corners. A nonempty rectangle is used.
 4. Otherwise the pill is placed above `GetCursorPos`: the bottom of the pill body (without the shadow) is `px(12)` above the cursor point.
@@ -273,7 +268,7 @@ A nonempty caret rectangle has width or height greater than zero. A caret one ph
 
 While UIA has not answered yet, the UI may show the pill early only from a positive caret in `GetGUIThreadInfo` (steps 3–4). For Chrome and other fields where the Win32 caret is empty, showing waits for a positive UIA answer. A foreground change with an empty Win32 caret immediately starts the 80 ms hide timer and does not wait for UIA: a stuck game provider does not leave the pill on screen. If a late UIA answer of the same generation is still positive, the pill is shown immediately.
 
-The request to the UIA thread on focus and on foreground: first `GetFocusedElement`. The result is accepted if its root matches the root of the event `hwnd`. Otherwise `ElementFromHandle`. On `LOCATIONCHANGE` of text that is already classified, at most one pending caret refinement is queued to UIA; intermediate events collapse. A Win32 rectangle, if there is one, is applied by the UI immediately, without waiting for UIA.
+The UIA worker queries `GetFocusedElement`. Its nearest native host must be the current input HWND or its ancestor in the exact event root. A sibling event or arbitrary ElementFromHandle fallback never authorizes display. Recheck focused element identity after provider calls and current native input before applying the result. On `LOCATIONCHANGE` of text that is already classified, at most one pending caret refinement is queued to UIA; intermediate events collapse. A Win32 rectangle, if there is one, is applied by the UI immediately, without waiting for UIA.
 
 `EVENT_OBJECT_HIDE` and `EVENT_OBJECT_DESTROY` of the current focus start the hide timer. `EVENT_OBJECT_LOCATIONCHANGE` does not start a hide. Events are filtered by the current element or its `hwnd`. The position is applied once per queue drain, even if many moves arrived in that time.
 
@@ -296,9 +291,9 @@ The hide timer is `SetTimer` for 80 ms. The handler kills it immediately. It is 
 
 ## 8. Layouts and switching
 
-On every applied focus and on every `WM_APP_LAYOUT`, the UI calls `GetKeyboardLayoutList`: the first call learns the count, the second fills the buffer. Three `HKL` values are not hard-coded. An empty list hides the pill.
+On every applied focus, accepted change, or click validation, the UI calls `GetKeyboardLayoutList`: the first call learns the count, the second fills the buffer. Three `HKL` values are not hard-coded. An unavailable list at initial focus hides the pill; an unavailable list never authorizes an outgoing switch.
 
-The active `HKL` is `GetWindowThreadProcessId(target_hwnd)`, then `GetKeyboardLayout(that thread)`. `GetKeyboardLayout(0)` is forbidden for the drawn state: that is the pill's thread. Comparison uses the low 32 bits of `HKL`. If the active value is not in the list, it is appended at the end so the capsule has a segment. If `GetKeyboardLayout` fails, index 0 is active.
+Validate that the active and focused windows returned by `GetGUIThreadInfo(0)` belong to the remembered top-level owner. Read the layout of the actual focused window's thread via `GetWindowThreadProcessId` and `GetKeyboardLayout` (never `GetKeyboardLayout(0)`: that is the pill's thread). Compare the low 32 bits of `HKL`. If the active value is not in the installed list, append it for display only; it is never a switch destination. Use index 0 only when there is no authoritative layout yet at initial focus.
 
 A pure function computes the short code. Next to it, the system adapter in `switch_layout` does the following: `LANGID = LOWORD` of the low 32 bits of `HKL`, then `GetLocaleInfoW(langId, LOCALE_SISO639LANGNAME)`. An empty two-letter string is replaced by a read of `LOCALE_SISO639LANGNAME2`. The country for the suffix is `LOCALE_SISO3166CTRYNAME`. Already obtained strings go into the pure function, with no Win32 types.
 
@@ -322,11 +317,7 @@ PostMessage(target_hwnd, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)hkl)
 
 `ActivateKeyboardLayout` is not called. Success is a nonzero `PostMessage` result. Failure does not move the capsule and does not raise the process integrity.
 
-TSF subscription on the UI thread: `CoCreateInstance(CLSID_TF_InputProcessorProfiles, ..., CLSCTX_INPROC_SERVER)` as `ITfInputProcessorProfileMgr`, then `ITfSource::AdviseSink` on `ITfInputProcessorProfileActivationSink`. The sink is implemented through `windows::core::implement`. `OnActivated` only does `PostMessage(WM_APP_LAYOUT)` and returns success, with no UIA and no Direct2D. The UI handler then reads `GetKeyboardLayout` for the remembered `target_hwnd` thread. The `hkl` argument of `OnActivated` is not by itself applied to the capsule. If `IsWindow(target_hwnd)` is false, a hide starts, and our thread's layout is not read.
-
-If the TSF advise did not install, the pill still updates the layout on the next focus. There is no poll in place of the advise.
-
-The optimistic move after a successful `PostMessage` is described in section 3. The read inside the TSF handler is mandatory and happens on the UI thread, not in the hook callback and not through `sleep`.
+TSF subscription on the UI thread uses `ITfSource` from `ITfThreadMgr` and advises `ITfInputProcessorProfileActivationSink`. The sink only posts `WM_APP_LAYOUT` for active notifications. It neither applies the callback's `HKL` nor reads UIA or draws. TSF and the 80 ms layout-only timer use the same focus-scoped read and reconciliation in section 3, on the UI thread. The last-good root/input HWND/thread may survive a transient unknown classification only as a layout observation witness. On a confirmed external change, re-show requires a fresh matching caret. Virtual fields require an explicitly non-password boolean (defaults disabled) and an active insertion rectangle; no element-box or cursor fallback. Definite non-text focus, a changed native input, or shutdown stops observation.
 
 ## 9. Accent color
 
@@ -465,7 +456,7 @@ The capsule boundary counts as a hit. For a body `(12, 12, 92, 32)` and segments
 
 The working-set target after idle is about 5–10 MB. This is not a limiter: the process has no memory watchdog, no restart on a threshold, and no custom allocator. The check is one: a release build with the profile from section 5, Task Manager, private working set, about 10 s after start, when focus is not in text and the animation timer has been killed.
 
-To land in the target, the binary does not pull in the `Win32` mega feature, does not draw through WebView, and does not keep a frame cache. One pill bitmap of the current size and the tray icon are alive at the same time. While no animation is running and the caret is not moving, `KillTimer` has already been called, both threads sit in `GetMessage`, and this process's CPU time is about zero.
+To land in the target, the binary does not pull in the `Win32` mega feature, does not draw through WebView, and does not keep a frame cache. One pill bitmap of the current size and the tray icon are alive at the same time. Outside text focus and transitions both threads sit in `GetMessage` and the process's CPU time is about zero. During text focus the inexpensive timer reads the focused thread's layout; an unchanged value does not redraw the pill.
 
 A stuck UIA call does not spin the loop on the UI thread. It can delay only the next classification request. That is described in the risks, and a third thread is not added for it.
 
@@ -478,7 +469,7 @@ The owner checks the release build by hand. Each item either passes or matches a
 - One Electron app, VS Code, or Telegram: the pill is at the text field, a click changes that window's layout and does not change the layout of a neighboring Notepad window.
 - The next typed character arrives already in the new layout. The caret stays in the same field, and focus does not move to the pill.
 - A click on the already active code changes nothing.
-- Win+Space changes the field's layout and the capsule on the pill, without restarting the utility.
+- Win+Space and Alt+Shift change the field's layout and the capsule without a restart. A hidden pill may reappear at that same currently valid caret; it never reappears from a stale, invalid, or password focus.
 - A click on the desktop and on a button hides the pill. On a button and on the empty desktop it does not appear at the cursor.
 - A password field shows the pill.
 - At the left, right, top, and bottom edges of the monitor, and at the taskbar, the whole pill is visible together with its shadow, with no half clipping.
@@ -495,11 +486,11 @@ If Chrome or another Chromium window did not change layout, that is checked agai
 
 ## 14. Risks
 
-Chromium windows and some Electron windows accept `WM_INPUTLANGCHANGEREQUEST` and do nothing. A window at higher integrity silently drops `PostMessage` from our medium process because of UIPI. If `PostMessage` returned an error, the capsule stays on the old segment. If the message was delivered but the thread layout did not change, the `GetKeyboardLayout` read after TSF moves the capsule back. `SendInput`, a focus change, and an administrator manifest are not used to work around this.
+Chromium windows and some Electron windows accept `WM_INPUTLANGCHANGEREQUEST` and do nothing. A window at higher integrity silently drops `PostMessage` from our medium process because of UIPI. If `PostMessage` returned an error, the capsule stays on the old segment. If the message was delivered but the thread layout did not change, two agreeing `GetKeyboardLayout` reads after the request grace period restore the actual segment. `SendInput`, a focus change, and an administrator manifest are not used to work around this.
 
 For some controls of our own, UIA does not give a caret rectangle. Then, and only if the element is already recognized as text, the anchor is taken from the single-line rectangle, then from `rcCaret`, and only then from the cursor point `px(12)` above. A negative classification does not stick to the cursor: the desktop, a button, and a game stay without a pill. A stuck UIA provider does not block the UI thread; with an empty Win32 caret the pill hides on the 80 ms timer, and a late answer is applied only to the same focus generation.
 
-`EVENT_OBJECT_LOCATIONCHANGE` arrives often and not only from our field. The callback skips foreign `hwnd` values and keeps at most one pending point plus an `OBJID_CARET` flag. The UI applies the latest position once per queue drain, and the UIA thread does not accumulate intermediate requests. There is no polling loop and no permanent timer because of this event.
+`EVENT_OBJECT_LOCATIONCHANGE` arrives often and not only from our field. The callback skips foreign `hwnd` values and keeps at most one pending point plus an `OBJID_CARET` flag. The UI applies the latest position once per queue drain, and the UIA thread does not accumulate intermediate requests. There is no caret polling loop or permanent timer because of this event.
 
 The 5–10 MB budget is an acceptance target, not runtime behavior. One look at the release build in Task Manager after idle is enough. The code does not exit the process, disable the pill, or drop a cache on a memory threshold. If the number is above the target, dependencies and the number of live bitmaps are cut, not the user scenario.
 
@@ -519,6 +510,6 @@ The 5–10 MB budget is an acceptance target, not runtime behavior. One look at 
 - Do not show a console.
 - Do not hide the pill on a password field.
 - Do not hard-code a list of three `HKL` values and do not trim the list to three.
-- Do not poll focus and layout in a loop with sleep.
+- Do not poll in a loop with sleep or watch layouts outside a classified text focus.
 - Do not keep a blocklist of games and fullscreen applications.
 - Do not install a custom panic hook.

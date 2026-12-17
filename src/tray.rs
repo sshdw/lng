@@ -46,6 +46,7 @@ use crate::switch_layout;
 pub const WM_TRAYICON: u32 = WM_APP + 5;
 pub const TIMER_HIDE: u32 = 1;
 pub const TIMER_ANIM: u32 = 2;
+pub const TIMER_LAYOUT: u32 = 3;
 
 /// `NIN_KEYSELECT` is `WM_USER + 1`. windows 0.61 does not export it.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -206,7 +207,7 @@ unsafe extern "system" fn tray_wnd_proc(
             retry_icon_on_foreground(session, foreground);
             return LRESULT(0);
         }
-        if msg == switch_layout::WM_APP_LAYOUT {
+        if msg == switch_layout::WM_APP_LAYOUT || (msg == WM_TIMER && wparam.0 == TIMER_LAYOUT as usize) {
             switch_layout::on_layout_msg();
             return LRESULT(0);
         }

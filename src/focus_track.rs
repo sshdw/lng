@@ -13,20 +13,23 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextPattern2, IUIAutomationTextRange,
+    CUIAutomation, IUIAutomation, IUIAutomationElement,
+    IUIAutomationTextPattern2, IUIAutomationTextRange, UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId,
     IUIAutomationValuePattern, SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
-    UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId,
+    UIA_ToolBarControlTypeId, UIA_ThumbControlTypeId, UIA_SliderControlTypeId, UIA_MenuControlTypeId,
+    UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId,
     UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId,
     UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_PATTERN_ID, UIA_TabItemControlTypeId,
-    UIA_TextPattern2Id, UIA_TextPatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_TextPattern2Id, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetCursorPos, GetGUIThreadInfo,
-    GetWindowThreadProcessId, KillTimer, PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer,
-    GA_ROOT, GUI_CARETBLINKING, GUITHREADINFO, OBJID_CARET, OBJID_CLIENT, OBJID_WINDOW,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+    GetAncestor, GetClassNameW, GetCursorPos, GetGUIThreadInfo, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsChild, KillTimer, PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer,
+    ES_PASSWORD, ES_READONLY, GA_ROOT, GUI_CARETBLINKING, GUITHREADINFO, GWL_STYLE, OBJID_CARET, OBJID_CLIENT, OBJID_WINDOW,
+    EVENT_OBJECT_INVOKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_SYSTEM_FOREGROUND, MSG, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_QUIT,
 };
@@ -59,6 +62,7 @@ unsafe extern "system" {
 enum QueueKind {
     Focus,
     Foreground,
+    Invoked,
     Hide,
     Destroy,
 }
@@ -68,12 +72,15 @@ struct Queued {
     kind: QueueKind,
     hwnd: isize,
     id_object: i32,
+    child: i32,
+    time: u32,
 }
 
 #[derive(Clone, Copy)]
 struct Moved {
     hwnd: isize,
     id_object: i32,
+    time: u32,
 }
 
 struct EventQueue {
@@ -87,6 +94,7 @@ struct Job {
     generation: u64,
     hwnd: isize,
     refine: bool,
+    external_focus: isize,
 }
 
 struct Slot {
@@ -100,6 +108,8 @@ struct UiaPod {
     generation: u64,
     verdict: u8,
     refine: u8,
+    input: isize,
+    external_focus: isize,
     has_rect: u8,
     x: i32,
     y: i32,
@@ -124,10 +134,18 @@ static SLOT: Mutex<Slot> = Mutex::new(Slot {
 });
 static JOIN: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static HOOK_FG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static HOOK_INVOKED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static HOOK_OBJ: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static FOCUS_HWND: AtomicIsize = AtomicIsize::new(0);
 static HIDE_DEADLINE: AtomicU64 = AtomicU64::new(0);
 static UIA_RESULT: Mutex<Option<UiaPod>> = Mutex::new(None);
+// Observation is not authorization to paint or click. Keep only OS input
+// identity and no field value, UIA object, coordinates, or key history.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Witness { root: isize, input: isize, thread: u32 }
+static WITNESS: Mutex<Option<Witness>> = Mutex::new(None);
+// Zero means unarmed; otherwise store the last invocation's WinEvent tick + 1.
+static RECOVERY_SINCE: AtomicU64 = AtomicU64::new(0);
 static TEXT_KNOWN: AtomicBool = AtomicBool::new(false);
 static GEN: AtomicU64 = AtomicU64::new(0);
 static LABELS_FOR: AtomicU64 = AtomicU64::new(0);
@@ -144,6 +162,7 @@ pub unsafe fn shutdown() {
     if STOPPED.swap(true, Ordering::AcqRel) {
         return;
     }
+    switch_layout::stop_watching();
     kill_hide_timer();
     remove_hooks();
     join_uia();
@@ -184,7 +203,22 @@ pub fn on_uia() {
     if STOPPED.load(Ordering::Acquire) || pod.generation != GEN.load(Ordering::Acquire) {
         return;
     }
+    if pod.input == 0 || foreground_input(switch_layout::target_hwnd()) != Some(hwnd_from(pod.input)) { return; }
+    if pod.external_focus != 0 {
+        if pod.verdict == V_NEG { arm_hide(false); return; }
+        if let Some(owner) = observation_owner() {
+            if external_reveal_allowed(
+                foreground_input(owner.window()),
+                hwnd_from(pod.external_focus),
+                if pod.has_rect == 1 { Some(false) } else { None },
+            ) && (!has_text_focus() || present::needs_reveal()) {
+                reveal(pod_rect(&pod), false, pod.generation);
+            }
+        }
+        return;
+    }
     if pod.refine == 1 {
+        if pod.verdict == V_NEG { arm_hide(false); return; }
         if TEXT_KNOWN.load(Ordering::Acquire) && pod.has_rect == 1 {
             present::show_at(pod_rect(&pod), false);
         }
@@ -192,13 +226,13 @@ pub fn on_uia() {
     }
     match pod.verdict {
         V_POS => show_classified(pod_rect_opt(&pod), pod.generation),
-        V_NEG => arm_hide(),
+        V_NEG => arm_hide(false),
         _ => {
             let caret = read_caret(switch_layout::target_hwnd());
             if caret.positive {
                 place_caret_or_cursor(&caret, pod.generation);
             } else {
-                arm_hide();
+                arm_hide(true);
             }
         }
     }
@@ -224,6 +258,34 @@ pub fn has_text_focus() -> bool {
     !STOPPED.load(Ordering::Acquire) && TEXT_KNOWN.load(Ordering::Acquire)
 }
 
+fn native_witness(root: HWND) -> Option<Witness> {
+    let input = foreground_input(root)?;
+    let thread = unsafe { GetWindowThreadProcessId(input, None) };
+    (thread != 0).then_some(Witness { root: root.0 as isize, input: input.0 as isize, thread })
+}
+
+fn keep_witness(known: Option<Witness>, current: Option<Witness>) -> bool {
+    known.is_some() && known == current
+}
+
+fn drop_witness() {
+    RECOVERY_SINCE.store(0, Ordering::Release);
+    if let Ok(mut witness) = WITNESS.lock() { *witness = None; }
+    switch_layout::stop_watching();
+}
+
+pub(crate) fn observation_owner() -> Option<switch_layout::FocusOwner> {
+    if STOPPED.load(Ordering::Acquire) { return None; }
+    let known = WITNESS.lock().ok().and_then(|w| *w)?;
+    if !keep_witness(Some(known), native_witness(hwnd_from(known.root))) {
+        drop_witness();
+        TEXT_KNOWN.store(false, Ordering::Release);
+        present::hide();
+        return None;
+    }
+    Some(switch_layout::FocusOwner { hwnd: known.root, epoch: GEN.load(Ordering::Acquire) })
+}
+
 pub fn text_focus_epoch() -> Option<u64> {
     has_text_focus().then(|| GEN.load(Ordering::Acquire))
 }
@@ -242,7 +304,21 @@ fn apply_batch(items: VecDeque<Queued>, moved: Option<Moved>) -> bool {
                 saw_foreground = true;
                 queued_full = true;
             }
-            QueueKind::Hide | QueueKind::Destroy => on_gone(item.hwnd, item.id_object),
+            QueueKind::Invoked => {
+                // Default-action accessibility notification (not a mouse/key hook).
+                // Toolbars can invoke a button without giving up the editor's HWND.
+                let target = switch_layout::target_hwnd();
+                if ancestor_root(hwnd_from(item.hwnd)) == target && foreground_input(target).is_some() {
+                    GEN.fetch_add(1, Ordering::AcqRel);
+                    cancel_pending();
+                    arm_hide(true);
+                    if observation_owner().is_some() {
+                        RECOVERY_SINCE.store(u64::from(item.time) + 1, Ordering::Release);
+                    }
+                    queued_full = true;
+                }
+            }
+            QueueKind::Hide | QueueKind::Destroy => on_gone(item.hwnd, item.id_object, item.child),
         }
     }
     if let Some(moved) = moved {
@@ -257,27 +333,41 @@ fn apply_batch(items: VecDeque<Queued>, moved: Option<Moved>) -> bool {
     saw_foreground
 }
 
-fn on_focus(hwnd: isize, foreground: bool) {
-    let generation = GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    FOCUS_HWND.store(hwnd, Ordering::Release);
+fn on_focus(hwnd: isize, _foreground: bool) {
     let window = hwnd_from(hwnd);
     let root = ancestor_root(window);
-    switch_layout::remember_target(root);
+    // An outgoing queued WinEvent must not replace the current foreground target.
+    if gui_thread(0).is_some_and(|info| !info.hwndActive.0.is_null() && ancestor_root(info.hwndActive) != root) { return; }
+    present::cancel_interaction();
+    RECOVERY_SINCE.store(0, Ordering::Release);
+    let generation = GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     TEXT_KNOWN.store(false, Ordering::Release);
+    FOCUS_HWND.store(hwnd, Ordering::Release);
+    switch_layout::remember_target(root);
+    let expected = foreground_input(root);
+    if observation_owner().is_none() { drop_witness(); }
+    if !event_can_describe_input(hwnd, root.0 as isize, expected.map(|i| i.0 as isize)) {
+        cancel_pending();
+        arm_hide(false);
+        return;
+    }
     let caret = read_caret(root);
     if caret.positive {
         place_caret_or_cursor(&caret, generation);
-    } else if foreground {
-        arm_hide();
+    } else {
+        // Provider calls may hang: revoke paint immediately, even for
+        // same-root focus events, until the focused field is classified.
+        arm_hide(true);
     }
     enqueue(Job {
         generation,
         hwnd,
         refine: false,
+        external_focus: 0,
     });
 }
 
-fn on_gone(hwnd: isize, id_object: i32) {
+fn on_gone(hwnd: isize, id_object: i32, child: i32) {
     if id_object != OBJID_WINDOW.0 && id_object != OBJID_CLIENT.0 {
         return;
     }
@@ -285,15 +375,22 @@ fn on_gone(hwnd: isize, id_object: i32) {
         return;
     }
     GEN.fetch_add(1, Ordering::AcqRel);
+    RECOVERY_SINCE.store(0, Ordering::Release);
     cancel_pending();
-    arm_hide();
+    // A disappearing virtual child under a shared native HWND doesn't mean
+    // that the focused native input was destroyed. Paint still ends now.
+    arm_hide(child != 0 && id_object == OBJID_CLIENT.0);
 }
 
 fn apply_move(moved: Moved) {
     let focus = FOCUS_HWND.load(Ordering::Acquire);
     let text = TEXT_KNOWN.load(Ordering::Acquire);
-    let caret_object = moved.id_object == OBJID_CARET.0 && text;
-    if !text || (moved.hwnd != focus && !caret_object) {
+    let caret_object = moved.id_object == OBJID_CARET.0;
+    if !text {
+        recover_on_caret(moved);
+        return;
+    }
+    if moved.hwnd != focus && !caret_object {
         return;
     }
     if let Some(rect) = read_caret(switch_layout::target_hwnd()).rect {
@@ -306,8 +403,36 @@ fn apply_move(moved: Moved) {
             generation,
             hwnd,
             refine: true,
+            external_focus: 0,
         });
     }
+}
+
+fn recovery_event(moved: Moved, armed: u64, input: isize) -> bool {
+    if armed == 0 || moved.id_object != OBJID_CARET.0 || moved.hwnd != input { return false; }
+    // WinEvent ticks wrap at 32 bits. Reject stale events and action-driven
+    // displacements within the dismissal period, even when delivered late.
+    let elapsed = moved.time.wrapping_sub((armed - 1) as u32);
+    elapsed >= HIDE_DELAY_MS as u32 && elapsed < (1 << 31)
+}
+
+fn recover_on_caret(moved: Moved) {
+    let armed = RECOVERY_SINCE.load(Ordering::Acquire);
+    if armed == 0 || moved.id_object != OBJID_CARET.0 { return; }
+    let Some(owner) = observation_owner() else { return; };
+    let Some(input) = foreground_input(owner.window()) else { return; };
+    if !recovery_event(moved, armed, input.0 as isize) { return; }
+    if let Some(rect) = read_caret(owner.window()).rect {
+        reveal(rect, false, owner.epoch);
+    } else {
+        // Same revalidation as layout-triggered reveal: a virtual editor
+        // must provide a fresh active rect, with no element/cursor fallback.
+        reveal_after_layout(owner, input);
+    }
+}
+
+pub(crate) fn labels_need_refresh(newly_authorized: bool, published: u64, generation: u64) -> bool {
+    newly_authorized || published != generation
 }
 
 fn show_classified(uia: Option<Rect>, generation: u64) {
@@ -324,7 +449,7 @@ fn show_classified(uia: Option<Rect>, generation: u64) {
         reveal(rect, true, generation);
         return;
     }
-    arm_hide();
+    arm_hide(true);
 }
 
 fn place_caret_or_cursor(caret: &CaretRead, generation: u64) {
@@ -339,20 +464,74 @@ fn reveal(anchor: Rect, cursor: bool, generation: u64) {
     if STOPPED.load(Ordering::Acquire) {
         return;
     }
+    let Some(identity) = native_witness(switch_layout::target_hwnd()) else { arm_hide(false); return; };
     kill_hide_timer();
-    TEXT_KNOWN.store(true, Ordering::Release);
-    if LABELS_FOR.swap(generation, Ordering::AcqRel) != generation
-        && !switch_layout::on_applied_focus()
-    {
-        TEXT_KNOWN.store(false, Ordering::Release);
-        present::hide();
-        return;
+    RECOVERY_SINCE.store(0, Ordering::Release);
+    let newly_authorized = !TEXT_KNOWN.swap(true, Ordering::AcqRel);
+    if let Ok(mut slot) = WITNESS.lock() { *slot = Some(identity); }
+    // An observed layout can change while the field is temporarily hidden
+    // without creating a new focus epoch. Publish that model before painting.
+    if labels_need_refresh(newly_authorized, LABELS_FOR.load(Ordering::Acquire), generation) {
+        if !switch_layout::on_applied_focus() {
+            TEXT_KNOWN.store(false, Ordering::Release);
+            drop_witness();
+            present::hide();
+            return;
+        }
+        LABELS_FOR.store(generation, Ordering::Release);
     }
+    if newly_authorized { switch_layout::start_watching(); }
     present::show_at(anchor, cursor);
 }
 
-fn arm_hide() {
+pub fn foreground_input(root: HWND) -> Option<HWND> {
+    let info = gui_thread(0)?;
+    if info.hwndFocus.0.is_null() || info.hwndActive.0.is_null()
+        || ancestor_root(info.hwndFocus) != root || ancestor_root(info.hwndActive) != root
+    {
+        return None;
+    }
+    Some(info.hwndFocus)
+}
+
+pub fn reveal_after_layout(owner: switch_layout::FocusOwner, input: HWND) {
+    if Some(owner) != observation_owner()
+        || foreground_input(owner.window()) != Some(input)
+        || (has_text_focus() && !present::needs_reveal())
+    {
+        return;
+    }
+    if class_matches(input) {
+        let style = unsafe { GetWindowLongPtrW(input, GWL_STYLE) };
+        if style == 0 || style & (ES_PASSWORD | ES_READONLY) as isize != 0 {
+            return;
+        }
+        let thread = unsafe { GetWindowThreadProcessId(input, None) };
+        if let Some(rect) = (thread != 0).then(|| gui_thread(thread)).flatten()
+            .filter(|info| native_caret_matches(input, info.hwndFocus, info.hwndCaret)).as_ref().and_then(screen_caret)
+        {
+            reveal(rect, false, owner.epoch);
+            return;
+        }
+    }
+    // A virtual field (browser, Electron) needs fresh geometry and a
+    // non-password verdict from its focused UIA element, never a cursor fallback.
+    enqueue(Job {
+        generation: owner.epoch,
+        hwnd: owner.hwnd,
+        refine: true,
+        external_focus: input.0 as isize,
+    });
+}
+
+fn external_reveal_allowed(current: Option<HWND>, input: HWND, is_password: Option<bool>) -> bool {
+    current == Some(input) && is_password == Some(false)
+}
+
+fn arm_hide(may_observe_same_input: bool) {
+    present::cancel_interaction();
     TEXT_KNOWN.store(false, Ordering::Release);
+    if !may_observe_same_input || observation_owner().is_none() { drop_witness(); }
     let tray = tray_hwnd();
     if tray.0.is_null() || HIDE_DEADLINE.load(Ordering::Acquire) != 0 {
         return;
@@ -386,8 +565,11 @@ fn same_focus(hwnd: isize) -> bool {
     if hwnd == focus || (!target.0.is_null() && hwnd == target.0 as isize) {
         return hwnd != 0;
     }
-    let root = ancestor_root(hwnd_from(hwnd)).0 as isize;
-    root != 0 && (root == focus || root == target.0 as isize)
+    foreground_input(target).is_some_and(|input| input.0 as isize == hwnd)
+}
+
+fn event_can_describe_input(event: isize, root: isize, focused: Option<isize>) -> bool {
+    root != 0 && focused.is_some_and(|input| event == root || event == input)
 }
 
 fn read_caret(root: HWND) -> CaretRead {
@@ -398,25 +580,37 @@ fn read_caret(root: HWND) -> CaretRead {
     if root.0.is_null() {
         return empty;
     }
-    let thread = unsafe { GetWindowThreadProcessId(root, None) };
+    let Some(input) = foreground_input(root) else { return empty; };
+    let thread = unsafe { GetWindowThreadProcessId(input, None) };
     if thread == 0 {
         return empty;
     }
-    let mut info = GUITHREADINFO::default();
-    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-    if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err() {
+    let Some(info) = gui_thread(thread) else {
+        return empty;
+    };
+    if !native_caret_matches(input, info.hwndFocus, info.hwndCaret) || !class_matches(input)
+        || unsafe { GetWindowLongPtrW(input, GWL_STYLE) } & ES_READONLY as isize != 0 {
         return empty;
     }
-    if info.hwndCaret.0.is_null() || ancestor_root(info.hwndCaret) != root {
-        return empty;
-    }
-    let class_ok = class_matches(info.hwndCaret);
     let rect = screen_caret(&info);
     let blinking = info.flags.contains(GUI_CARETBLINKING);
     CaretRead {
-        positive: class_ok && (rect.is_some() || blinking),
+        positive: rect.is_some() || blinking,
         rect,
     }
+}
+
+fn native_caret_matches(input: HWND, focus: HWND, caret: HWND) -> bool {
+    !input.0.is_null() && input == focus && input == caret
+}
+
+fn gui_thread(thread: u32) -> Option<GUITHREADINFO> {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..GUITHREADINFO::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+    Some(info)
 }
 
 fn screen_caret(info: &GUITHREADINFO) -> Option<Rect> {
@@ -527,6 +721,7 @@ fn install_hooks() {
         &HOOK_FG,
         hook_range(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, flags),
     );
+    store_hook(&HOOK_INVOKED, hook_range(EVENT_OBJECT_INVOKED, EVENT_OBJECT_INVOKED, flags));
     store_hook(
         &HOOK_OBJ,
         hook_range(EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, flags),
@@ -555,7 +750,7 @@ fn store_hook(slot: &AtomicPtr<c_void>, hook: HWINEVENTHOOK) {
 }
 
 fn remove_hooks() {
-    for slot in [&HOOK_FG, &HOOK_OBJ] {
+    for slot in [&HOOK_FG, &HOOK_OBJ, &HOOK_INVOKED] {
         let raw = slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
         if raw.is_null() {
             continue;
@@ -571,9 +766,9 @@ unsafe extern "system" fn hook_proc(
     event: u32,
     hwnd: HWND,
     id_object: i32,
-    _id_child: i32,
+    id_child: i32,
     _thread: u32,
-    _time: u32,
+    time: u32,
 ) {
     if STOPPED.load(Ordering::Acquire) || is_our_window(hwnd) {
         return;
@@ -582,7 +777,7 @@ unsafe extern "system" fn hook_proc(
     if raw == 0 {
         return;
     }
-    let kept = event == EVENT_OBJECT_FOCUS
+    let kept = event == EVENT_OBJECT_INVOKED || event == EVENT_OBJECT_FOCUS
         || event == EVENT_OBJECT_LOCATIONCHANGE
         || event == EVENT_SYSTEM_FOREGROUND
         || event == EVENT_OBJECT_HIDE
@@ -596,18 +791,24 @@ unsafe extern "system" fn hook_proc(
     if event == EVENT_OBJECT_LOCATIONCHANGE {
         let focus = FOCUS_HWND.load(Ordering::Acquire);
         let text = TEXT_KNOWN.load(Ordering::Acquire);
-        if raw != focus && !(id_object == OBJID_CARET.0 && text) {
+        let moved = Moved { hwnd: raw, id_object, time };
+        if text {
+            if raw != focus && id_object != OBJID_CARET.0 { return; }
+        } else if RECOVERY_SINCE.load(Ordering::Acquire) == 0
+            || id_object != OBJID_CARET.0
+            || !WITNESS.lock().ok().and_then(|w| *w).is_some_and(|w|
+                recovery_event(moved, RECOVERY_SINCE.load(Ordering::Acquire), w.input))
+        {
             return;
         }
-        queue.moved = Some(Moved {
-            hwnd: raw,
-            id_object,
-        });
+        queue.moved = Some(moved);
     } else {
         let kind = if event == EVENT_OBJECT_FOCUS {
             QueueKind::Focus
         } else if event == EVENT_SYSTEM_FOREGROUND {
             QueueKind::Foreground
+        } else if event == EVENT_OBJECT_INVOKED {
+            QueueKind::Invoked
         } else if event == EVENT_OBJECT_HIDE {
             QueueKind::Hide
         } else {
@@ -620,6 +821,8 @@ unsafe extern "system" fn hook_proc(
             kind,
             hwnd: raw,
             id_object,
+            child: id_child,
+            time,
         });
     }
     queue.wake = true;
@@ -782,8 +985,10 @@ fn service(auto: &Option<IUIAutomation>) {
 fn empty_pod(job: &Job) -> UiaPod {
     UiaPod {
         generation: job.generation,
-        verdict: if job.refine { V_POS } else { V_MAYBE },
+        verdict: V_MAYBE,
         refine: u8::from(job.refine),
+        input: 0,
+        external_focus: job.external_focus,
         has_rect: 0,
         x: 0,
         y: 0,
@@ -794,21 +999,23 @@ fn empty_pod(job: &Job) -> UiaPod {
 
 fn resolve(auto: &IUIAutomation, job: &Job) -> UiaPod {
     let mut pod = empty_pod(job);
-    let Some(element) = choose_element(auto, hwnd_from(job.hwnd)) else {
-        return pod;
-    };
-    let (verdict, rect) = classify(auto, &element);
-    if job.refine {
-        pod.verdict = V_POS;
-        if verdict == V_POS {
-            write_rect(&mut pod, rect);
-        }
-    } else {
-        pod.verdict = verdict;
-        if verdict == V_POS {
-            write_rect(&mut pod, rect);
-        }
-    }
+    let root = ancestor_root(hwnd_from(job.hwnd));
+    let Some(input) = foreground_input(root) else { return pod; };
+    pod.input = input.0 as isize;
+    if !event_can_describe_input(job.hwnd, root.0 as isize, Some(pod.input))
+        || (job.external_focus != 0 && job.external_focus != pod.input) { return pod; }
+    let Ok(element) = (unsafe { auto.GetFocusedElement() }) else { return pod; };
+    let host = hwnd_from(element_host(auto, &element));
+    if host.0.is_null() || ancestor_root(host) != root
+        || (host != input && !unsafe { IsChild(host, input) }.as_bool()) { return pod; }
+    let external = job.external_focus != 0;
+    let (verdict, rect) = classify(auto, &element, external);
+    let rect = if external && explicit_password(&element) != Some(false) { None } else { rect };
+    // Provider queries can cross a virtual button/editor change within one HWND.
+    if !unsafe { auto.GetFocusedElement().and_then(|now| auto.CompareElements(&now, &element)) }
+        .is_ok_and(|same| same.as_bool()) || foreground_input(root) != Some(input) { return pod; }
+    pod.verdict = verdict;
+    if verdict == V_POS { write_rect(&mut pod, rect); }
     pod
 }
 
@@ -822,20 +1029,7 @@ fn write_rect(pod: &mut UiaPod, rect: Option<Rect>) {
     }
 }
 
-fn choose_element(auto: &IUIAutomation, hwnd: HWND) -> Option<IUIAutomationElement> {
-    if hwnd.0.is_null() {
-        return None;
-    }
-    let event_root = ancestor_root(hwnd).0 as isize;
-    if let Ok(focused) = unsafe { auto.GetFocusedElement() } {
-        if event_root != 0 && element_root(auto, &focused) == event_root {
-            return Some(focused);
-        }
-    }
-    unsafe { auto.ElementFromHandle(hwnd) }.ok()
-}
-
-fn element_root(auto: &IUIAutomation, element: &IUIAutomationElement) -> isize {
+fn element_host(auto: &IUIAutomation, element: &IUIAutomationElement) -> isize {
     let walker = unsafe { auto.ControlViewWalker() }.ok();
     nearest_native_root(element.clone(), native_root, |node| {
         unsafe { walker.as_ref()?.GetParentElement(node) }.ok()
@@ -872,34 +1066,50 @@ fn native_root(element: &IUIAutomationElement) -> isize {
     if hwnd.0.is_null() {
         return 0;
     }
-    ancestor_root(hwnd).0 as isize
+    hwnd.0 as isize
 }
 
-fn classify(auto: &IUIAutomation, element: &IUIAutomationElement) -> (u8, Option<Rect>) {
-    let text2 = pattern::<IUIAutomationTextPattern2>(element, UIA_TextPattern2Id);
-    let text = text2.is_some()
-        || pattern::<IUIAutomationTextPattern>(element, UIA_TextPatternId).is_some();
-    let anchor = text2.as_ref().and_then(caret_from).or_else(|| element_anchor(element));
-    if text {
-        return (V_POS, anchor);
+fn explicit_bool(value: &VARIANT) -> Option<bool> {
+    // A provider's reserved "not supported" is VT_UNKNOWN; do not coerce it.
+    let data = unsafe { &*value.Anonymous.Anonymous };
+    (data.vt == VT_BOOL).then(|| unsafe { data.Anonymous.boolVal.0 != 0 })
+}
+
+fn explicit_password(element: &IUIAutomationElement) -> Option<bool> {
+    unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
+        .ok().and_then(|v| explicit_bool(&v))
+}
+
+fn classify(auto: &IUIAutomation, element: &IUIAutomationElement, external: bool) -> (u8, Option<Rect>) {
+    let Ok(kind) = (unsafe { element.CurrentControlType() }) else { return (V_MAYBE, None); };
+    if is_negative_type(kind) || is_desktop(auto, element) { return (V_NEG, None); }
+    // TextPattern exposes readable text on many non-editors. Only an active
+    // insertion range can supply caret geometry, never its inactive selection.
+    let caret = pattern::<IUIAutomationTextPattern2>(element, UIA_TextPattern2Id)
+        .as_ref().and_then(active_range);
+    let read_only = value_readonly(element).or_else(|| caret.as_ref().and_then(|range|
+        unsafe { range.GetAttributeValue(UIA_IsReadOnlyAttributeId) }.ok().and_then(|v| explicit_bool(&v))));
+    let verdict = text_verdict(kind, read_only, caret.is_some());
+    if verdict != V_POS { return (verdict, None); }
+    let rect = caret.as_ref().and_then(bounds);
+    (verdict, if external { rect } else { rect.or_else(|| element_anchor(element)) })
+}
+
+fn text_verdict(kind: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+    readonly: Option<bool>, active_caret: bool) -> u8 {
+    if is_negative_type(kind) || readonly == Some(true) { return V_NEG; }
+    if kind == UIA_EditControlTypeId || (kind == UIA_ComboBoxControlTypeId && readonly == Some(false)) {
+        return V_POS;
     }
-    let Ok(kind) = (unsafe { element.CurrentControlType() }) else {
-        return (V_MAYBE, None);
-    };
-    if kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId {
-        return (V_POS, anchor);
-    }
-    if kind == UIA_ComboBoxControlTypeId && value_editable(element) {
-        return (V_POS, anchor);
-    }
-    if is_desktop(auto, element) || is_negative_type(kind) {
-        return (V_NEG, None);
-    }
-    (V_MAYBE, None)
+    if active_caret && readonly == Some(false) { return V_POS; }
+    V_MAYBE
 }
 
 fn is_negative_type(kind: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) -> bool {
-    kind == UIA_ButtonControlTypeId
+    kind == UIA_CheckBoxControlTypeId || kind == UIA_RadioButtonControlTypeId
+        || kind == UIA_SplitButtonControlTypeId || kind == UIA_ToolBarControlTypeId
+        || kind == UIA_ThumbControlTypeId || kind == UIA_SliderControlTypeId || kind == UIA_MenuControlTypeId
+        || kind == UIA_ButtonControlTypeId
         || kind == UIA_HyperlinkControlTypeId
         || kind == UIA_ListItemControlTypeId
         || kind == UIA_MenuItemControlTypeId
@@ -918,14 +1128,9 @@ fn is_desktop(auto: &IUIAutomation, element: &IUIAutomationElement) -> bool {
     }
 }
 
-fn value_editable(element: &IUIAutomationElement) -> bool {
-    let Some(value) = pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId) else {
-        return false;
-    };
-    match unsafe { value.CurrentIsReadOnly() } {
-        Ok(read_only) => !read_only.as_bool(),
-        Err(_) => false,
-    }
+fn value_readonly(element: &IUIAutomationElement) -> Option<bool> {
+    let value = pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)?;
+    unsafe { value.CurrentIsReadOnly() }.ok().map(|v| v.as_bool())
 }
 
 fn pattern<T: Interface>(element: &IUIAutomationElement, id: UIA_PATTERN_ID) -> Option<T> {
@@ -933,10 +1138,10 @@ fn pattern<T: Interface>(element: &IUIAutomationElement, id: UIA_PATTERN_ID) -> 
     unknown.cast().ok()
 }
 
-fn caret_from(pattern: &IUIAutomationTextPattern2) -> Option<Rect> {
+fn active_range(pattern: &IUIAutomationTextPattern2) -> Option<IUIAutomationTextRange> {
     let mut active = BOOL(0);
     let range = unsafe { pattern.GetCaretRange(&mut active) }.ok()?;
-    bounds(&range)
+    active.as_bool().then_some(range)
 }
 
 fn bounds(range: &IUIAutomationTextRange) -> Option<Rect> {
@@ -981,7 +1186,7 @@ fn read_doubles(array: *mut c_void) -> Option<Rect> {
 
 fn first_positive(values: &[f64]) -> Option<Rect> {
     for chunk in values.chunks_exact(4) {
-        if chunk.iter().all(|value| value.is_finite()) && chunk[2] > 0.0 && chunk[3] > 0.0 {
+        if chunk.iter().all(|value| value.is_finite()) && chunk[2] >= 0.0 && chunk[3] > 0.0 {
             return Some(Rect {
                 x: phys(chunk[0]),
                 y: phys(chunk[1]),
@@ -1041,7 +1246,72 @@ use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, Tra
 
 #[cfg(test)]
 mod tests {
-    use super::{first_positive, hide_due, nearest_native_root, supersedes};
+    use super::{external_reveal_allowed, first_positive, hide_due, hwnd_from, nearest_native_root, supersedes};
+
+    #[test]
+    fn action_surfaces_never_win_even_with_text_and_stale_caret() {
+        use super::*;
+        for kind in [UIA_ButtonControlTypeId, UIA_SplitButtonControlTypeId, UIA_MenuItemControlTypeId,
+            UIA_HyperlinkControlTypeId, UIA_CheckBoxControlTypeId, UIA_TabItemControlTypeId] {
+            assert_eq!(text_verdict(kind, Some(false), true), V_NEG);
+        }
+        use windows::Win32::UI::Accessibility::UIA_DocumentControlTypeId as Doc;
+        assert_ne!(text_verdict(Doc, None, false), V_POS);
+        assert_ne!(text_verdict(Doc, None, true), V_POS);
+        assert_eq!(text_verdict(Doc, Some(true), true), V_NEG);
+        assert_eq!(text_verdict(Doc, Some(false), true), V_POS);
+        assert_eq!(text_verdict(UIA_EditControlTypeId, None, false), V_POS);
+        assert_eq!(text_verdict(UIA_EditControlTypeId, Some(true), true), V_NEG);
+        let (root, editor, button) = (10, 11, 12);
+        assert!(event_can_describe_input(root, root, Some(editor)));
+        assert!(!event_can_describe_input(button, root, Some(editor)));
+        assert!(!native_caret_matches(hwnd_from(button), hwnd_from(button), hwnd_from(editor)));
+        assert!(!native_caret_matches(hwnd_from(editor), hwnd_from(button), hwnd_from(editor)));
+        assert!(native_caret_matches(hwnd_from(editor), hwnd_from(editor), hwnd_from(editor)));
+    }
+
+    #[test]
+    fn action_dismissal_only_rearms_on_new_same_input_caret_activity() {
+        use super::*;
+        let input = 11;
+        let t = u32::MAX - 39;
+        let armed = u64::from(t) + 1;
+        let moved = Moved { hwnd: input, id_object: OBJID_CARET.0, time: 41 };
+        assert!(recovery_event(moved, armed, input)); // wrap + quiet interval
+        assert!(!recovery_event(moved, 0, input));
+        assert!(!recovery_event(moved, armed, 12));
+        for time in [t - 1, t, 39] {
+            assert!(!recovery_event(Moved { time, ..moved }, armed, input));
+        }
+        assert!(!recovery_event(Moved { id_object: OBJID_CLIENT.0, ..moved }, armed, input));
+    }
+
+    #[test]
+    fn dormant_same_field_can_observe_but_only_fresh_safe_evidence_can_reveal() {
+        use super::*;
+        let old = Witness { root: 10, input: 11, thread: 12 };
+        assert!(keep_witness(Some(old), Some(old)));
+        for changed in [None, Some(Witness { root: 14, ..old }), Some(Witness { input: 13, ..old }),
+            Some(Witness { thread: 13, ..old })] { assert!(!keep_witness(Some(old), changed)); }
+        assert!(!keep_witness(None, Some(old))); // definite button/loss revoked the witness
+        let input = hwnd_from(old.input);
+        for unsupported in [VARIANT::default(), VARIANT::from(0i32)] {
+            assert!(!external_reveal_allowed(Some(input), input, explicit_bool(&unsupported)));
+        }
+        assert!(!external_reveal_allowed(Some(input), input, explicit_bool(&VARIANT::from(true))));
+        assert!(external_reveal_allowed(Some(input), input, explicit_bool(&VARIANT::from(false))));
+        assert!(first_positive(&[10., 20., 0., 15.]).is_some()); // zero-width active insertion caret
+    }
+
+    #[test]
+    fn external_change_only_reveals_the_same_proven_nonpassword_focus() {
+        let focused = hwnd_from(1);
+        assert!(external_reveal_allowed(Some(focused), focused, Some(false)));
+        assert!(!external_reveal_allowed(Some(focused), focused, Some(true)));
+        assert!(!external_reveal_allowed(Some(focused), focused, None));
+        assert!(!external_reveal_allowed(Some(hwnd_from(2)), focused, Some(false)));
+        assert!(!external_reveal_allowed(None, focused, Some(false)));
+    }
 
     #[test]
     fn stale_hide_tick_cannot_hide_newly_classified_focus() {

@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE};
 use windows::Win32::UI::WindowsAndMessaging::{WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_ENABLE, WM_KEYDOWN, WM_SHOWWINDOW};
 use std::mem::ManuallyDrop;
@@ -49,7 +49,7 @@ use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_R
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
-    SetCursor, SetTimer, ShowWindow, UpdateLayeredWindow, HCURSOR, HICON, HTCLIENT, HTTRANSPARENT,
+    SetCursor, SetTimer, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, HCURSOR, HICON, HTCLIENT, HTTRANSPARENT,
     IDC_ARROW, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WNDCLASS_STYLES,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
     WM_NCHITTEST, WM_SETCURSOR, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -67,8 +67,10 @@ pub const WM_APP_ACCENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP +
 
 const WM_PREVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 7;
 const WM_MOUSELEAVE_LOCAL: u32 = 0x02A3;
-const SHOW_MS: u64 = 140;
-const HIDE_MS: u64 = 100;
+const SHOW_MS: u64 = 165;
+const HIDE_MS: u64 = 115;
+const SPRING_APPROACH_MS: u64 = 135;
+const SPRING_RETURN_MS: u64 = 100;
 const MOVE_MS: u64 = 160;
 const FILL: (u8, u8, u8) = (0xF4, 0xF4, 0xF5);
 const INACTIVE: (u8, u8, u8) = (0x6B, 0x6B, 0x70);
@@ -198,6 +200,34 @@ pub fn on_anim_frame() {
     });
 }
 
+fn animations_enabled() -> bool {
+    let mut enabled = BOOL(0);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION, 0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }.is_ok() && enabled.as_bool()
+}
+
+pub fn on_motion_settings_change() {
+    let enabled = animations_enabled();
+    let _ = with_presenter(|presenter| {
+        if presenter.animate == enabled { return; }
+        presenter.animate = enabled;
+        if enabled { return; }
+        if presenter.hiding {
+            presenter.hide_now();
+        } else if presenter.on_screen {
+            let now = ticks();
+            presenter.snap_motion(now);
+            let _ = presenter.redraw(now);
+        }
+        presenter.stop_timer();
+    });
+}
+
 pub fn on_display_change() {
     let _ = with_presenter(|presenter| {
         if presenter.on_screen && presenter.anchor_owner.is_some() {
@@ -319,7 +349,7 @@ impl Default for BodyLayout {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 struct HitSnap {
     owner: FocusOwner,
     origin_x: i32,
@@ -328,9 +358,17 @@ struct HitSnap {
     segs: Vec<HitSeg>,
     active: usize,
     request_hkls: Vec<Option<isize>>,
+    capsule: CapsulePose,
+    track: Track,
 }
 
 impl HitSnap {
+    fn same_targets(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.origin_x == other.origin_x && self.origin_y == other.origin_y
+            && self.pill == other.pill && self.segs == other.segs && self.active == other.active
+            && self.request_hkls == other.request_hkls && self.track == other.track
+    }
+
     fn segment_for(&self, current: Option<FocusOwner>, x: i32, y: i32) -> Option<usize> {
         if current != Some(self.owner) {
             return None;
@@ -345,24 +383,136 @@ impl HitSnap {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CapsulePose { center: f64, width: f64 }
+
+impl CapsulePose {
+    fn from_edges(left: f64, width: f64) -> Self { Self { center: left + width * 0.5, width } }
+    fn left(self) -> f64 { self.center - self.width * 0.5 }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Track { left: f64, right: f64 }
+
+impl Track {
+    fn clamp(&self, pose: CapsulePose) -> CapsulePose {
+        let width = pose.width.clamp(0.0, (self.right - self.left).max(0.0));
+        let min = self.left + width * 0.5;
+        let max = (self.right - width * 0.5).max(min);
+        CapsulePose { center: pose.center.clamp(min, max), width }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CapsuleSpring {
+    from: CapsulePose,
+    to: CapsulePose,
+    peak: f64,
+    velocity: f64, // physical pixels per millisecond
+    start: u64,
+    duration: u64,
+}
+
+impl CapsuleSpring {
+    fn snap(pose: CapsulePose, now: u64) -> Self {
+        Self { from: pose, to: pose, peak: pose.center, velocity: 0.0, start: now, duration: 0 }
+    }
+
+    fn settle(from: CapsulePose, to: CapsulePose, speed: f64, now: u64, bounce: f64, animate: bool) -> Self {
+        if !animate || ((from.center - to.center).abs() < 0.01 && (from.width - to.width).abs() < 0.01) {
+            return Self::snap(to, now);
+        }
+        // Single bounded damped arc, followed by a zero-slope return (no
+        // repeated oscillation). Limit velocity to avoid a thrown capsule.
+        let d = to.center - from.center;
+        let peak = to.center + d.signum() * (d.abs() * 0.15).min(bounce);
+        let sign = d.signum();
+        let average = d.abs() / SPRING_APPROACH_MS as f64;
+        let progress_speed = (speed * sign).clamp(-0.25 * average, 2.0 * average);
+        Self { from, to, peak, velocity: sign * progress_speed, start: now,
+            duration: SPRING_APPROACH_MS + SPRING_RETURN_MS }
+    }
+
+    fn arrived(self, now: u64) -> bool { now.saturating_sub(self.start) >= self.duration }
+
+    fn sample(self, now: u64) -> (CapsulePose, f64) {
+        if self.arrived(now) { return (self.to, 0.0); }
+        let elapsed = now.saturating_sub(self.start);
+        let (center, speed) = if elapsed < SPRING_APPROACH_MS {
+            let dt = SPRING_APPROACH_MS as f64;
+            let t = elapsed as f64 / dt;
+            let v = self.velocity * dt;
+            // Cubic Hermite: preserve the incoming velocity at the exact
+            // last painted center; ease to zero velocity at the peak.
+            let center = self.from.center + (self.peak - self.from.center) * smoothstep(t)
+                + v * t * (1.0 - t) * (1.0 - t);
+            let speed = ((self.peak - self.from.center) * 6.0 * t * (1.0 - t)
+                + v * (1.0 - 4.0 * t + 3.0 * t * t)) / dt;
+            (center, speed)
+        } else {
+            let dt = SPRING_RETURN_MS as f64;
+            let t = (elapsed - SPRING_APPROACH_MS) as f64 / dt;
+            let d = self.to.center - self.peak;
+            (self.peak + d * smoothstep(t), d * 6.0 * t * (1.0 - t) / dt)
+        };
+        let t = elapsed as f64 / self.duration as f64;
+        let width = self.from.width + (self.to.width - self.from.width) * smoothstep(t);
+        (CapsulePose { center, width }, speed)
+    }
+}
+
+fn smoothstep(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+
 // UI-thread only. No OS capture calls while the cell is borrowed: capture
 // changes can synchronously re-enter the window procedure.
-thread_local! { static DRAG: RefCell<Option<Slide>> = const { RefCell::new(None) }; }
+thread_local! {
+    static DRAG: RefCell<Option<Slide>> = const { RefCell::new(None) };
+    static LIFT: Cell<Option<Lift>> = const { Cell::new(None) };
+    static PREVIEW_POSTED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy)]
+struct Lift { owner: FocusOwner, pose: CapsulePose, speed: f64 }
 
 struct Slide {
     initial: HitSnap,
-    preview: Option<usize>,
+    grab: f64,
+    pose: CapsulePose,
+    moved_at: u64,
+    speed: f64,
 }
 
 impl Slide {
-    fn begin(snap: &HitSnap, current: Option<FocusOwner>, x: i32, y: i32) -> Option<Self> {
+    fn begin(snap: &HitSnap, current: Option<FocusOwner>, x: i32, y: i32, now: u64) -> Option<Self> {
         let index = snap.segment_for(current, x, y)?;
         (index == snap.active && snap.request_hkls.get(index).copied().flatten().is_some())
-            .then(|| Self { initial: snap.clone(), preview: None })
+            .then(|| Self { initial: snap.clone(), grab: f64::from(x) - snap.capsule.center,
+                pose: snap.capsule, moved_at: now, speed: 0.0 })
     }
 
     fn valid(&self, frame: &HitSnap, current: Option<FocusOwner>) -> bool {
-        self.initial == *frame && current == Some(frame.owner)
+        self.initial.same_targets(frame) && current == Some(frame.owner)
+    }
+
+    fn follow(&mut self, x: i32, now: u64) -> bool {
+        let proposed = CapsulePose { center: f64::from(x) - self.grab, width: self.pose.width };
+        // If grabbed while a spring is overshooting the drag lane by a pixel,
+        // the very first sample stays put. Only movement applies the clamp.
+        if (proposed.center - self.pose.center).abs() < 0.0001 { return false; }
+        let next = self.initial.track.clamp(proposed);
+        if next == self.pose { return false; }
+        let dt = now.saturating_sub(self.moved_at).max(8) as f64;
+        self.speed = (next.center - self.pose.center) / dt;
+        self.pose = next;
+        self.moved_at = now;
+        true
+    }
+
+    fn lift(&self, painted: &HitSnap, now: u64, carry: bool) {
+        if self.initial.same_targets(painted) {
+            let speed = if carry && now.saturating_sub(self.moved_at) < 85 { self.speed } else { 0.0 };
+            LIFT.with(|lift| lift.set(Some(Lift { owner: painted.owner, pose: painted.capsule, speed })));
+        }
     }
 
     fn destination(&self, frame: &HitSnap, current: Option<FocusOwner>, x: i32, y: i32) -> Option<usize> {
@@ -379,7 +529,10 @@ impl Slide {
 
 fn preview_wake() {
     let hwnd = pill_hwnd();
-    if !hwnd.0.is_null() { let _ = unsafe { PostMessageW(Some(hwnd), WM_PREVIEW, WPARAM(0), LPARAM(0)) }; }
+    PREVIEW_POSTED.with(|posted| {
+        if hwnd.0.is_null() || posted.replace(true) { return; }
+        if unsafe { PostMessageW(Some(hwnd), WM_PREVIEW, WPARAM(0), LPARAM(0)) }.is_err() { posted.set(false); }
+    });
 }
 
 fn release_local_capture() {
@@ -388,13 +541,14 @@ fn release_local_capture() {
 }
 
 pub(crate) fn cancel_interaction() {
-    if DRAG.with(|slot| slot.borrow_mut().take()).is_some() {
+    if let Some(slide) = DRAG.with(|slot| slot.borrow_mut().take()) {
+        if let Some(snap) = hit_snapshot() { slide.lift(&snap, ticks(), false); }
         release_local_capture();
         preview_wake();
     }
 }
 
-fn motion(x: i32, y: i32, left: bool) {
+fn motion(x: i32, _y: i32, left: bool) {
     if !DRAG.with(|slot| slot.borrow().is_some()) { return; }
     if !left || unsafe { GetCapture() } != pill_hwnd() { cancel_interaction(); return; }
     let Some(snap) = hit_snapshot() else { cancel_interaction(); return; };
@@ -404,17 +558,20 @@ fn motion(x: i32, y: i32, left: bool) {
     let changed = DRAG.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(slide) = slot.as_mut() else { return false; };
-        let next = slide.destination(&snap, current, x, y);
-        std::mem::replace(&mut slide.preview, next) != next
+        slide.follow(x, ticks())
     });
     if changed { preview_wake(); }
 }
 
 fn finish_slide(x: i32, y: i32) {
     let Some(slide) = DRAG.with(|slot| slot.borrow_mut().take()) else { return; };
-    let request = if unsafe { GetCapture() } == pill_hwnd() {
-        hit_snapshot().and_then(|snap| slide.finish(&snap, switch_layout::active_owner(), x, y))
-    } else { None };
+    let request = hit_snapshot().and_then(|snap| {
+        let held = unsafe { GetCapture() } == pill_hwnd();
+        let current = switch_layout::active_owner();
+        let can_commit = held && slide.destination(&snap, current, x, y).is_some();
+        slide.lift(&snap, ticks(), can_commit);
+        if held { slide.finish(&snap, current, x, y) } else { None }
+    });
     release_local_capture();
     preview_wake();
     if let Some((owner, hkl)) = request { switch_layout::request(owner, hkl); }
@@ -474,8 +631,8 @@ struct Presenter {
     last_center: Option<(f64, f64)>,
     opacity: Travel,
     rise: Travel,
-    cap_x: Travel,
-    cap_w: Travel,
+    capsule: CapsuleSpring,
+    animate: bool,
     win_x: Travel,
     win_y: Travel,
     hiding: bool,
@@ -543,8 +700,8 @@ impl Presenter {
             last_center: None,
             opacity: Travel::snap(0.0, now),
             rise: Travel::snap(0.0, now),
-            cap_x: Travel::snap(0.0, now),
-            cap_w: Travel::snap(0.0, now),
+            capsule: CapsuleSpring::snap(CapsulePose::default(), now),
+            animate: animations_enabled(),
             win_x: Travel::snap(0.0, now),
             win_y: Travel::snap(0.0, now),
             hiding: false,
@@ -572,14 +729,17 @@ impl Presenter {
         let now = ticks();
         let (tx, ty) = self.target_xy;
         let (cx, cw) = self.target_cap;
-        if fresh {
+        if !self.animate {
+            self.snap_motion(now);
+            self.hiding = false;
+        } else if fresh {
             let rise = self.metrics.rise.max(0) as f64;
             self.opacity = Travel::new(0.0, 1.0, now, SHOW_MS);
             self.rise = Travel::new(rise, 0.0, now, SHOW_MS);
             self.win_x = Travel::snap(tx, now);
             self.win_y = Travel::snap(ty, now);
-            self.cap_x = Travel::snap(cx, now);
-            self.cap_w = Travel::snap(cw, now);
+            self.capsule = CapsuleSpring::snap(CapsulePose::from_edges(cx, cw), now);
+            LIFT.with(|lift| lift.set(None));
             self.hiding = false;
         } else if reversing {
             self.opacity.retarget(now, 1.0, SHOW_MS);
@@ -610,8 +770,31 @@ impl Presenter {
         };
         aim(&mut self.win_x, now, tx, MOVE_MS, snap);
         aim(&mut self.win_y, now, ty, MOVE_MS, snap);
-        aim(&mut self.cap_x, now, cx, MOVE_MS, false);
-        aim(&mut self.cap_w, now, cw, MOVE_MS, false);
+        self.aim_capsule(now, CapsulePose::from_edges(cx, cw));
+    }
+
+    fn snap_motion(&mut self, now: u64) {
+        let (x, y) = self.target_xy;
+        let (cx, cw) = self.target_cap;
+        self.win_x = Travel::snap(x, now);
+        self.win_y = Travel::snap(y, now);
+        self.opacity = Travel::snap(1.0, now);
+        self.rise = Travel::snap(0.0, now);
+        self.capsule = CapsuleSpring::snap(CapsulePose::from_edges(cx, cw), now);
+        LIFT.with(|lift| lift.set(None));
+    }
+
+    fn aim_capsule(&mut self, now: u64, to: CapsulePose) {
+        let lift = LIFT.with(|lift| lift.take()).filter(|lift| self.placed_owner == Some(lift.owner));
+        if lift.is_none() && self.capsule.to == to { return; }
+        let (model, model_speed) = self.capsule.sample(now);
+        let (from, speed) = lift.map_or_else(|| {
+            let from = hit_snapshot().filter(|snap| self.placed_owner == Some(snap.owner))
+                .map_or(model, |snap| snap.capsule);
+            (from, model_speed)
+        }, |lift| (lift.pose, lift.speed));
+        self.capsule = CapsuleSpring::settle(from, to, speed, now,
+            f64::from(pill_geom::px(7, self.metrics.dpi)), self.animate);
     }
 
     fn begin_hide(&mut self) {
@@ -622,7 +805,7 @@ impl Presenter {
         }
         let now = ticks();
         let current = self.opacity.sample(now);
-        if current <= 0.001 {
+        if !self.animate || current <= 0.001 {
             self.hide_now();
             self.sync_timer(now);
             return;
@@ -645,6 +828,7 @@ impl Presenter {
         self.on_screen = false;
         self.hiding = false;
         self.placed_owner = None;
+        LIFT.with(|lift| lift.set(None));
         free_hit();
     }
 
@@ -785,7 +969,9 @@ impl Presenter {
         let origin_x = self.win_x.sample(now).round() as i32;
         let origin_y = self.win_y.sample(now).round() as i32;
         let (pill, segs) = hit_ranges(pad, pad + rise_px, &self.layout, metrics.gap);
-        let snap = HitSnap {
+        let track = Track { left: f64::from(pad + metrics.inset),
+            right: f64::from(pad + self.layout.body_w - metrics.inset) };
+        let mut snap = HitSnap {
             owner,
             origin_x,
             origin_y,
@@ -793,16 +979,24 @@ impl Presenter {
             segs,
             active: self.active,
             request_hkls: self.labels.iter().map(|label| label.request_hkl).collect(),
+            capsule: CapsulePose::default(),
+            track,
         };
-        let (invalid, preview) = DRAG.with(|slot| match slot.borrow().as_ref() {
-            Some(slide) if slide.valid(&snap, switch_layout::active_owner()) => (false, slide.preview),
+        let (invalid, drag_pose) = DRAG.with(|slot| match slot.borrow().as_ref() {
+            Some(slide) if slide.valid(&snap, switch_layout::active_owner()) => (false, Some(slide.pose)),
             Some(_) => (true, None),
             None => (false, None),
         });
         if invalid { cancel_interaction(); }
-        let (cap_x, cap_w) = preview.map(|i| capsule_target(&self.layout, i, pad))
-            .unwrap_or((self.cap_x.sample(now), self.cap_w.sample(now)));
-        let Some(mut pixels) = self.render_pixels(w, h, cap_x as f32, cap_w.max(0.0) as f32) else { return false; };
+        let (cx, cw) = self.target_cap;
+        self.aim_capsule(now, CapsulePose::from_edges(cx, cw));
+        // Let the spring use a little of the side inset, never leave the
+        // pill body. Pointer movement itself stays inside the tighter lane.
+        let spring_track = Track { left: f64::from(pad + 1),
+            right: f64::from(pad + self.layout.body_w - 1) };
+        snap.capsule = drag_pose.unwrap_or_else(|| spring_track.clamp(self.capsule.sample(now).0));
+        let cap = snap.capsule;
+        let Some(mut pixels) = self.render_pixels(w, h, cap.left() as f32, cap.width as f32) else { return false; };
         shift_rows(&mut pixels, (w as usize) * 4, h as usize, rise_px.max(0) as usize);
         scale_premul(&mut pixels, opacity);
         let hiding = self.hiding;
@@ -911,7 +1105,7 @@ impl Presenter {
     }
 
     fn sync_timer(&mut self, now: u64) {
-        let want = self.on_screen && !self.settled(now);
+        let want = self.animate && self.on_screen && !self.settled(now);
         if want == self.timer_on {
             return;
         }
@@ -934,8 +1128,7 @@ impl Presenter {
     fn settled(&self, now: u64) -> bool {
         self.opacity.arrived(now)
             && self.rise.arrived(now)
-            && self.cap_x.arrived(now)
-            && self.cap_w.arrived(now)
+            && self.capsule.arrived(now)
             && self.win_x.arrived(now)
             && self.win_y.arrived(now)
     }
@@ -1803,7 +1996,7 @@ fn on_primary_click(x: i32, y: i32) {
     let current = switch_layout::active_owner();
     if let Some((owner, hkl)) = snap.switch_for(current, x, y) {
         switch_layout::request(owner, hkl); // Existing single-click behavior.
-    } else if let Some(slide) = Slide::begin(&snap, current, x, y) {
+    } else if let Some(slide) = Slide::begin(&snap, current, x, y, ticks()) {
         let hwnd = pill_hwnd();
         if hwnd.0.is_null() { return; }
         unsafe { SetCapture(hwnd); }
@@ -1858,7 +2051,14 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         return LRESULT(0);
     }
     if msg == WM_PREVIEW {
-        let _ = with_presenter(|p| { if p.on_screen && !p.hiding { let _ = p.redraw(ticks()); } });
+        PREVIEW_POSTED.with(|posted| posted.set(false));
+        let _ = with_presenter(|p| {
+            if p.on_screen && !p.hiding {
+                let now = ticks();
+                let _ = p.redraw(now);
+                p.sync_timer(now);
+            }
+        });
         return LRESULT(0);
     }
     if msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED || msg == WM_MOUSELEAVE_LOCAL
@@ -1941,16 +2141,30 @@ mod tests {
         let body = layout_body(&[20, 20, 20], &metrics);
         let (pill, segs) = hit_ranges(12, 12, &body, metrics.gap);
         let frame = HitSnap { owner: a, origin_x: 200, origin_y: 300, pill, segs, active: 0,
-            request_hkls: vec![Some(10), Some(20), None] };
-        let begin = || Slide::begin(&frame, Some(a), 30, 28).unwrap();
-        assert!(Slide::begin(&frame, Some(a), 70, 28).is_none()); // ordinary inactive click
+            request_hkls: vec![Some(10), Some(20), None],
+            capsule: CapsulePose { center: 35.0, width: 40.0 }, track: Track { left: 15.0, right: 147.0 } };
+        let begin = || Slide::begin(&frame, Some(a), 30, 28, 100).unwrap();
+        assert!(Slide::begin(&frame, Some(a), 70, 28, 100).is_none()); // ordinary inactive click
         assert_eq!(frame.switch_for(Some(a), 70, 28), Some((a, 20)));
         assert!(frame.switch_for(Some(a), 30, 28).is_none());
         let mut gesture = begin();
-        gesture.preview = gesture.destination(&frame, Some(a), 70, 28);
-        assert_eq!(gesture.preview, Some(1));
+        assert!(!gesture.follow(30, 100)); // preserve the exact painted grab offset
+        assert!(gesture.follow(31, 116));
+        assert_eq!(gesture.pose.center, 36.0);
+        assert!(gesture.follow(32, 132)); // subsegment motion is continuous
+        assert_eq!(gesture.pose.center, 37.0);
+        assert!(gesture.follow(-20, 148));
+        assert_eq!(gesture.pose.left(), frame.track.left);
+        assert!(gesture.follow(150, 164));
+        assert_eq!(gesture.pose.left() + gesture.pose.width, frame.track.right);
+        assert!(gesture.follow(70, 180));
+        let repainted = HitSnap { capsule: gesture.pose, ..frame.clone() };
+        assert_eq!(gesture.destination(&repainted, Some(a), 70, 28), Some(1));
         assert_eq!(frame.active, 0); // untouched until button-up
-        assert_eq!(gesture.finish(&frame, Some(a), 70, 28), Some((a, 20)));
+        let mut gesture = Some(gesture);
+        let mut finish = || gesture.take().and_then(|s| s.finish(&repainted, Some(a), 70, 28));
+        assert_eq!(finish(), Some((a, 20)));
+        assert_eq!(finish(), None);
         assert!(begin().finish(&frame, Some(a), 30, 28).is_none()); // click on active
         assert!(begin().finish(&frame, Some(a), -3, 28).is_none());
         assert!(begin().finish(&frame, Some(a), 125, 28).is_none()); // display-only
@@ -1962,7 +2176,76 @@ mod tests {
             HitSnap { request_hkls: vec![Some(10), Some(30), None], ..frame.clone() }
         ] { assert!(begin().finish(&changed, Some(a), 70, 28).is_none()); }
         let unknown = HitSnap { active: 2, ..frame };
-        assert!(Slide::begin(&unknown, Some(a), 125, 28).is_none());
+        assert!(Slide::begin(&unknown, Some(a), 125, 28, 100).is_none());
+    }
+
+    #[test]
+    fn spring_starts_at_the_painted_pose_with_velocity_and_returns_once() {
+        let from = CapsulePose { center: 27.0, width: 40.0 };
+        let to = CapsulePose { center: 83.0, width: 46.0 };
+        let start = 1_000;
+        let s = CapsuleSpring::settle(from, to, 0.27, start, 7.0, true);
+        assert_eq!(s.sample(start), (from, 0.27));
+        let one_ms = s.sample(start + 1).0;
+        assert!((one_ms.center - from.center - 0.27).abs() < 0.02);
+        let peak_time = start + SPRING_APPROACH_MS;
+        let (peak, speed) = s.sample(peak_time);
+        assert!(peak.center > to.center && peak.center <= to.center + 7.0);
+        assert_eq!(speed, 0.0);
+        for offset in 1..=SPRING_RETURN_MS {
+            let previous = s.sample(peak_time + offset - 1).0.center;
+            let pose = s.sample(peak_time + offset).0;
+            assert!(pose.center <= previous + 1e-9 && pose.center >= to.center);
+            assert!(pose.width >= from.width && pose.width <= to.width);
+        }
+        assert!(!s.arrived(peak_time));
+        assert!(s.arrived(peak_time + SPRING_RETURN_MS));
+        assert_eq!(s.sample(peak_time + SPRING_RETURN_MS), (to, 0.0));
+        let cancel = CapsuleSpring::settle(peak, from, 0.0, peak_time, 7.0, true);
+        assert_eq!(cancel.sample(peak_time).0, peak);
+        assert_eq!(cancel.sample(peak_time + SPRING_APPROACH_MS + SPRING_RETURN_MS).0, from);
+        let reduced = CapsuleSpring::settle(from, to, 0.27, start, 7.0, false);
+        assert!(reduced.arrived(start));
+        assert_eq!(reduced.sample(start), (to, 0.0));
+    }
+
+    #[test]
+    fn direct2d_replay_renders_pointer_intermediate_and_respects_the_exact_lift_frame() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        struct Com;
+        impl Drop for Com { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
+        let _com = Com;
+        let mut p = Presenter::open();
+        p.accent = (0x28, 0x5b, 0xd8);
+        p.letters_black = false;
+        p.labels = vec![
+            PillLabel { text: "EN".into(), request_hkl: Some(1) },
+            PillLabel { text: "RU".into(), request_hkl: Some(2) },
+        ];
+        let metrics = p.metrics;
+        p.layout = layout_body(&[20, 20], &metrics);
+        assert!(p.ensure_format(metrics.font_px));
+        let pad = metrics.shadow_pad;
+        let w = p.layout.body_w + pad * 2;
+        let h = p.layout.body_h + pad * 2;
+        let (left, width) = capsule_target(&p.layout, 0, pad);
+        let a = CapsulePose::from_edges(left, width);
+        let b = CapsulePose { center: a.center + 18.0, width: a.width };
+        let y = (pad + p.layout.capsule_y + 3) as usize;
+        let probe = |v: &[u8], x: usize| v[(y * w as usize + x) * 4 .. (y * w as usize + x) * 4 + 4] == [0xd8, 0x5b, 0x28, 0xff];
+        let one = p.render_pixels(w, h, a.left() as f32, a.width as f32).unwrap();
+        let two = p.render_pixels(w, h, b.left() as f32, b.width as f32).unwrap();
+        let x_old = (a.center - 10.0) as usize;
+        let x_new = (b.center + 7.0) as usize;
+        assert!(probe(&one, x_old) && !probe(&two, x_old));
+        assert!(!probe(&one, x_new) && probe(&two, x_new));
+        let (right, width) = capsule_target(&p.layout, 1, pad);
+        let to = CapsulePose::from_edges(right, width);
+        let settle = CapsuleSpring::settle(b, to, 0.12, 100, 7.0, true);
+        let lift_pose = settle.sample(100).0;
+        let lift_frame = p.render_pixels(w, h, lift_pose.left() as f32, lift_pose.width as f32).unwrap();
+        assert_eq!(two, lift_frame); // no pixel jump at button-up
     }
 
     #[test]
@@ -1982,6 +2265,7 @@ mod tests {
                 segs,
                 active: 0,
                 request_hkls: vec![Some(0x0409), Some(0x0419), None],
+                capsule: CapsulePose::default(), track: Track::default(),
             }
         };
         let mut visible = None;
@@ -2004,8 +2288,8 @@ mod tests {
 
     #[test]
     fn travel_follows_ease_out_cubic_and_retargets_from_now() {
-        assert_eq!(SHOW_MS, 140);
-        assert_eq!(HIDE_MS, 100);
+        assert_eq!(SHOW_MS, 165);
+        assert_eq!(HIDE_MS, 115);
         assert_eq!(MOVE_MS, 160);
         let travel = Travel::new(10.0, 18.0, 1_000, MOVE_MS);
         assert_eq!(travel.sample(1_000), 10.0);
@@ -2017,7 +2301,7 @@ mod tests {
         let at = fading.sample(70);
         fading.retarget(70, 0.0, HIDE_MS);
         assert!((fading.sample(70) - at).abs() < 1e-9);
-        assert!((at - pill_geom::ease_out_cubic(0.5)).abs() < 1e-9);
+        assert!((at - pill_geom::ease_out_cubic(70.0 / SHOW_MS as f64)).abs() < 1e-9);
     }
 
     #[test]

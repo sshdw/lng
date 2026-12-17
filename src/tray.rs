@@ -225,6 +225,9 @@ unsafe extern "system" fn tray_wnd_proc(
             replace_icon(session);
             return LRESULT(0);
         }
+        if msg == WM_SETTINGCHANGE {
+            present::on_motion_settings_change();
+        }
         if msg == WM_SETTINGCHANGE && immersive_color_set(lparam) {
             let _ = PostMessageW(
                 Some(hwnd),

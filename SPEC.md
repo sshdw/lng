@@ -39,7 +39,7 @@ Show happens immediately after a positive classification. Hide happens only if n
 
 Click:
 
-The active, installed segment also supports a local press-and-slide. Hold it, slide the capsule preview over another installed segment, and release to request that segment once. Press or motion alone does not switch layouts. Releasing on the initial/unknown segment or outside the pill, a changed focus/paint layout, capture loss, hide or cancellation sends nothing. The overlay never activates and does not move with the pointer. There is no system-wide mouse/keyboard listener.
+The active, installed segment also supports a local press-and-slide. Hold it and move the capsule continuously with the pointer, maintaining the original grab offset and clamping to the horizontal capsule track. Releasing over another installed segment requests that segment once and springs from the last painted position to its stop. Cancellation settles back without requesting a change. Press or motion alone does not switch layouts. Releasing on the initial/unknown segment or outside the pill, a changed focus/paint layout, capture loss, hide or cancellation sends nothing. The overlay never activates and does not move with the pointer. There is no system-wide mouse/keyboard listener.
 
 1. The segment index is taken from the click coordinates.
 2. If there is no index (shadow, bitmap margin), the click passes through the window.
@@ -74,12 +74,12 @@ If the full window width or height including the shadow is larger than the monit
 
 Animation is only Direct2D redraws on the UI thread. Easing: for `t` from 0 to 1, the value is `1 - (1 - t)^3`.
 
-- Show: opacity 0 → 1 and a rise of `px(4)` over 140 ms. The window is already at the final point; on the first frame the drawing is shifted down by `px(4)` inside the shadow margin and travels to zero.
-- Hide: opacity down to 0 over 100 ms, then `ShowWindow(SW_HIDE)`. An invisible window does not remain a click target. There is no downward travel on hide.
-- The capsule moves between segments over 160 ms. Both `x` and width are interpolated. Labels stay in place. Text that intersects the current capsule rectangle is drawn in the contrast color and clipped to the capsule; the rest of the text is gray.
+- Show: opacity 0 → 1 and a rise of `px(4)` over 165 ms. The window is already at the final point; on the first frame the drawing is shifted down by `px(4)` inside the shadow margin and travels to zero.
+- Hide: opacity down to 0 over 115 ms, then `ShowWindow(SW_HIDE)`. An invisible window does not remain a click target. There is no downward travel on hide.
+- The capsule settles in one damped arc (135 ms approach, 100 ms return). Center starts at the last painted position and can carry a bounded pointer velocity. There is at most one restrained overshoot inside the pill, with width easing independently. Labels stay in place. Text that intersects the current capsule rectangle is drawn in the contrast color and clipped to the capsule; the rest of the text is gray.
 - If the anchor center moved less than `px(80)` by Euclidean distance in physical pixels, the window position travels over 160 ms. Otherwise the position jumps immediately. The first show does not travel from `(0, 0)`; it is placed immediately.
 - A new target of the same quantity starts from the current interpolated value, and that quantity's clock is reset.
-- A hide in the middle of a show fades opacity from the current value over 100 ms and freezes the current rise. A show in the middle of a hide shows the window again with `SW_SHOWNOACTIVATE` and brings opacity to 1 over 140 ms.
+- A hide in the middle of a show fades from the current value and freezes rise. A show in the middle of a hide reverses from the current opacity without activating. Windows client-area animation preferences are read at startup and on settings change: when animations are off, show, hide, placement, and settling snap immediately. Direct pointer movement remains responsive without any autonomous animation.
 
 An animation frame is a 16 ms timer, only while at least one quantity has not arrived. The deadline is measured from `GetTickCount64` at the start of the quantity, not by summing frames. When nothing is left to travel, the timer is killed. At rest there is no animation redraw. The process sleeps in `GetMessage` between notifications and, only during classified text focus, layout samples.
 
@@ -233,7 +233,7 @@ The hit test does not include `WS_EX_TRANSPARENT`. In `WM_NCHITTEST` the point i
 
 The shadow does not take a click away from the text field. `WM_SETCURSOR` over the client sets `IDC_ARROW` and returns `TRUE`.
 
-The click is handled on `WM_LBUTTONDOWN`. `WM_LBUTTONDBLCLK` is ignored, so the second strike does not send a second message. The right button on the pill does not open a menu. Press and release on different segments are not tracked: the decision is made at press time, for the segment under the cursor.
+The click is handled on `WM_LBUTTONDOWN`. `WM_LBUTTONDBLCLK` is ignored, so the second strike does not send a second message. The right button on the pill does not open a menu. An ordinary press on an inactive segment still switches at press time. A press on an installed active segment captures only this window and previews movement; it selects a different installed segment only on valid release.
 
 Frame assembly:
 

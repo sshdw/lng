@@ -51,9 +51,9 @@ impl FocusOwner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InputTarget {
-    focus: isize,
-    thread: u32,
+pub(crate) struct InputTarget {
+    pub(crate) focus: isize,
+    pub(crate) thread: u32,
 }
 
 struct Saved {
@@ -425,6 +425,10 @@ fn keyboard_list() -> Option<Vec<HKL>> {
     } else {
         Some(list)
     }
+}
+
+pub(crate) fn active_input(owner: FocusOwner) -> Option<InputTarget> {
+    (active_owner() == Some(owner)).then(|| current_input(owner)).flatten()
 }
 
 fn current_input(owner: FocusOwner) -> Option<InputTarget> {

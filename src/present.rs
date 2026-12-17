@@ -4,8 +4,10 @@
 
 use std::ffi::c_void;
 use std::cell::{Cell, RefCell};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_LBUTTON, VK_RBUTTON};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetMessageTime, GetSystemMetrics, PeekMessageW, WindowFromPoint, MSG, PM_NOREMOVE, SM_SWAPBUTTON, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_ENABLE, WM_KEYDOWN, WM_SHOWWINDOW};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VIRTUAL_KEY, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetMessageTime, GetSystemMetrics, PeekMessageW, MSG, PM_NOREMOVE, SM_SWAPBUTTON, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_ENABLE, WM_KEYDOWN, WM_SHOWWINDOW, WM_TIMER, WM_SETTINGCHANGE, SPI_SETMOUSEBUTTONSWAP};
+use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
@@ -13,7 +15,7 @@ use windows::core::{w, BOOL, IInspectable, IUnknown, Interface};
 use windows::Foundation::TypedEventHandler;
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
@@ -61,12 +63,15 @@ use windows::core::PCWSTR;
 use crate::accent;
 use crate::layout_codes;
 use crate::pill_geom::{self, HitSeg, Rect};
-use crate::switch_layout::{self, FocusOwner};
+use crate::switch_layout::{self, FocusOwner, InputTarget};
 
 pub const WM_APP_ACCENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 4;
 
 const WM_PREVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 7;
 const WM_MOUSELEAVE_LOCAL: u32 = 0x02A3;
+const TIMER_DRAG: usize = 1; // pill HWND only; independent of tray timers
+const DRAG_POLL_MS: u32 = 16;
+const DRAG_CUTOFF_MS: u64 = 12_000;
 const SHOW_MS: u64 = 165;
 const HIDE_MS: u64 = 115;
 const SPRING_APPROACH_MS: u64 = 135;
@@ -479,6 +484,22 @@ thread_local! {
 #[derive(Clone, Copy)]
 struct Lift { owner: FocusOwner, pose: CapsulePose, speed: f64 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Edge { First, Last }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DragRegion { Segment(usize), Edge(Edge), Corner }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DragStep { Continue, Release, Cancel }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PhysicalScope {
+    input: InputTarget,
+    desktop: isize,
+    primary: VIRTUAL_KEY,
+}
+
 struct Slide {
     initial: HitSnap,
     grab: f64,
@@ -486,6 +507,11 @@ struct Slide {
     moved_at: u64,
     speed: f64,
     down_message: Option<u32>,
+    input: Option<InputTarget>,
+    desktop: Option<isize>,
+    primary: VIRTUAL_KEY,
+    started_at: u64,
+    held_edge: Option<Edge>,
 }
 
 impl Slide {
@@ -493,11 +519,59 @@ impl Slide {
         let index = snap.segment_for(current, x, y)?;
         (index == snap.active && snap.request_hkls.get(index).copied().flatten().is_some())
             .then(|| Self { initial: snap.clone(), grab: f64::from(x) - snap.capsule.center,
-                pose: snap.capsule, moved_at: now, speed: 0.0, down_message: None })
+                pose: snap.capsule, moved_at: now, speed: 0.0, down_message: None,
+                input: None, desktop: None, primary: VK_LBUTTON, started_at: now, held_edge: None })
     }
 
     fn valid(&self, frame: &HitSnap, current: Option<FocusOwner>) -> bool {
         self.initial.same_targets(frame) && current == Some(frame.owner)
+    }
+
+    fn owns_input(&self, current: Option<InputTarget>) -> bool {
+        self.input.is_some() && self.input == current
+    }
+
+    fn same_primary(&self, mapped: VIRTUAL_KEY) -> bool { self.primary == mapped }
+
+    fn sampling_scope(&self, input: InputTarget, desktop: isize, mapped: VIRTUAL_KEY) -> Option<PhysicalScope> {
+        (self.owns_input(Some(input)) && self.desktop == Some(desktop) && self.same_primary(mapped))
+            .then_some(PhysicalScope { input, desktop, primary: self.primary })
+    }
+
+    fn region(&self, frame: &HitSnap, current: Option<FocusOwner>, x: i32, y: i32) -> Option<DragRegion> {
+        if !self.valid(frame, current) || y < frame.pill.y || y >= frame.pill.y.saturating_add(frame.pill.h) {
+            return None;
+        }
+        if let Some(index) = frame.painted_segment(current, x, y) {
+            return Some(DragRegion::Segment(index));
+        }
+        // Only an actual horizontal overrun extends a terminal slot.
+        // A transparent rounded corner can be crossed while held, but is
+        // never an authorized destination when the button goes up.
+        if x < frame.pill.x {
+            Some(DragRegion::Edge(Edge::First))
+        } else if x >= frame.pill.x.saturating_add(frame.pill.w) {
+            Some(DragRegion::Edge(Edge::Last))
+        } else {
+            Some(DragRegion::Corner)
+        }
+    }
+
+    fn step(&mut self, region: Option<DragRegion>, down: Option<bool>, async_sample: bool, now: u64) -> DragStep {
+        if now.saturating_sub(self.started_at) >= DRAG_CUTOFF_MS { return DragStep::Cancel; }
+        match (region, down) {
+            (Some(DragRegion::Edge(edge)), Some(false)) if async_sample && self.held_edge == Some(edge) => DragStep::Release,
+            (Some(region), Some(true)) => {
+                // A native motion can paint, but only a successful async
+                // held sample proves this exact fallback channel at the edge.
+                self.held_edge = match region {
+                    DragRegion::Edge(edge) if async_sample || self.held_edge == Some(edge) => Some(edge),
+                    _ => None,
+                };
+                DragStep::Continue
+            }
+            _ => DragStep::Cancel,
+        }
     }
 
     fn follow(&mut self, x: i32, now: u64) -> bool {
@@ -522,8 +596,12 @@ impl Slide {
     }
 
     fn destination(&self, frame: &HitSnap, current: Option<FocusOwner>, x: i32, y: i32) -> Option<usize> {
-        if !self.valid(frame, current) { return None; }
-        let i = frame.painted_segment(current, x, y)?;
+        let i = match self.region(frame, current, x, y)? {
+            DragRegion::Segment(i) => i,
+            DragRegion::Edge(Edge::First) => frame.segs.first()?.index,
+            DragRegion::Edge(Edge::Last) => frame.segs.last()?.index,
+            DragRegion::Corner => return None,
+        };
         (i != frame.active && frame.request_hkls.get(i).copied().flatten().is_some()).then_some(i)
     }
 
@@ -543,7 +621,11 @@ fn preview_wake() {
 
 fn release_local_capture() {
     let hwnd = pill_hwnd();
-    if !hwnd.0.is_null() && unsafe { GetCapture() } == hwnd { let _ = unsafe { ReleaseCapture() }; }
+    if hwnd.0.is_null() { return; }
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_DRAG);
+        if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+    }
 }
 
 pub(crate) fn cancel_interaction() {
@@ -560,12 +642,6 @@ fn monitor_leave(hwnd: HWND) -> bool {
     unsafe { TrackMouseEvent(&mut track) }.is_ok()
 }
 
-fn is_stale_leave(slide: &Slide, frame: &HitSnap, current: Option<FocusOwner>, x: i32, y: i32,
-    still_captured: bool, button_held: bool) -> bool {
-    still_captured && button_held && slide.valid(frame, current)
-        && frame.painted_segment(current, x, y).is_some()
-}
-
 fn is_pending_local_up(slide: &Slide, frame: &HitSnap, current: Option<FocusOwner>,
     hwnd: HWND, still_captured: bool, next: Option<&MSG>) -> bool {
     let (Some(down), Some(next)) = (slide.down_message, next) else { return false; };
@@ -573,7 +649,7 @@ fn is_pending_local_up(slide: &Slide, frame: &HitSnap, current: Option<FocusOwne
         || next.hwnd != hwnd || next.message != WM_LBUTTONUP || next.wParam.0 & 1 != 0
         || next.time.wrapping_sub(down) >= (1 << 31) { return false; }
     let (x, y) = signed_point(next.lParam);
-    frame.painted_segment(current, x, y).is_some()
+    matches!(slide.region(frame, current, x, y), Some(DragRegion::Segment(_) | DragRegion::Edge(_)))
 }
 
 fn peek_primary_button(hwnd: HWND) -> Option<MSG> {
@@ -584,72 +660,139 @@ fn peek_primary_button(hwnd: HWND) -> Option<MSG> {
         .as_bool().then_some(next)
 }
 
-fn pending_local_up(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() || unsafe { GetCapture() } != hwnd { return false; }
-    let Some(next) = peek_primary_button(hwnd) else { return false; };
-    let Some(snap) = hit_snapshot() else { return false; };
-    let current = switch_layout::active_owner();
-    let captured = unsafe { GetCapture() } == hwnd;
-    DRAG.with(|slot| slot.borrow().as_ref().is_some_and(|slide|
-        is_pending_local_up(slide, &snap, current, hwnd, captured, Some(&next))))
+fn active_input_desktop() -> Option<isize> {
+    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.ok()?;
+    let mut active = BOOL(0);
+    // GetThreadDesktop returns a borrowed handle; don't close it. UOI_IO
+    // confirms this desktop can receive input, e.g. not a locked desktop.
+    unsafe {
+        GetUserObjectInformationW(HANDLE(desktop.0), UOI_IO, Some((&mut active as *mut BOOL).cast()),
+            std::mem::size_of::<BOOL>() as u32, None)
+    }.ok()?;
+    active.as_bool().then_some(desktop.0 as isize)
 }
 
-fn on_pointer_leave(hwnd: HWND) {
-    // A queued leave can lag behind the latest pointer position. Ignore it
-    // only if the same captured gesture is demonstrably still on the paint.
-    // A real exit cancels immediately, including when a background window
-    // would never see the eventual button-up. No hooks or polling.
-    let keep = || -> Option<bool> {
-        let snap = hit_snapshot()?;
-        let current = switch_layout::active_owner();
-        let mut p = POINT::default();
-        unsafe { GetCursorPos(&mut p) }.ok()?;
-        let captured = unsafe { GetCapture() == hwnd && WindowFromPoint(p) == hwnd };
-        let key = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
-        let held = captured && unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0;
-        Some(DRAG.with(|slot| slot.borrow().as_ref().is_some_and(|slide| is_stale_leave(
-            slide, &snap, current, p.x - snap.origin_x, p.y - snap.origin_y, captured, held))))
-    };
+fn button_for_mapping(swapped: bool) -> VIRTUAL_KEY {
+    if swapped { VK_RBUTTON } else { VK_LBUTTON }
+}
+
+fn mapped_primary() -> VIRTUAL_KEY {
+    button_for_mapping(unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0)
+}
+
+fn sampling_scope(hwnd: HWND, snap: &HitSnap) -> Option<PhysicalScope> {
+    if hwnd.0.is_null() || unsafe { GetCapture() } != hwnd { return None; }
+    let desktop = active_input_desktop()?;
+    let current = switch_layout::active_owner();
+    let input = switch_layout::active_input(snap.owner)?;
+    let mapped = mapped_primary();
+    DRAG.with(|slot| {
+        let slot = slot.borrow();
+        let slide = slot.as_ref().filter(|slide| slide.valid(snap, current)
+            && ticks().saturating_sub(slide.started_at) < DRAG_CUTOFF_MS)?;
+        slide.sampling_scope(input, desktop, mapped)
+    })
+}
+
+fn physical_primary(hwnd: HWND, snap: &HitSnap) -> Option<bool> {
+    let before = sampling_scope(hwnd, snap)?;
+    // GetAsyncKeyState has no independent error/status channel. Only treat
+    // zero as a potential release with unchanged valid desktop/capture/input
+    // on both sides of the call and a prior proven held sample at this edge.
+    let down = unsafe { GetAsyncKeyState(i32::from(before.primary.0)) } < 0;
+    (sampling_scope(hwnd, snap) == Some(before)).then_some(down)
+}
+
+fn drag_scope(hwnd: HWND) -> Option<HitSnap> {
+    if hwnd.0.is_null() || unsafe { GetCapture() } != hwnd { return None; }
+    let snap = hit_snapshot()?;
+    let current = switch_layout::active_owner();
+    let input = switch_layout::active_input(snap.owner);
+    DRAG.with(|slot| slot.borrow().as_ref().is_some_and(|slide| slide.valid(&snap, current)
+        && slide.owns_input(input) && slide.same_primary(mapped_primary())
+        && ticks().saturating_sub(slide.started_at) < DRAG_CUTOFF_MS))
+        .then_some(snap)
+}
+
+fn observe_drag(snap: &HitSnap, x: i32, y: i32, down: Option<bool>, async_sample: bool) {
+    let current = switch_layout::active_owner();
+    let now = ticks();
+    let (step, changed) = DRAG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(slide) = slot.as_mut() else { return (DragStep::Cancel, false); };
+        let region = slide.region(snap, current, x, y);
+        let step = slide.step(region, down, async_sample, now);
+        let changed = step == DragStep::Continue && slide.follow(x, now);
+        (step, changed)
+    });
+    match step {
+        DragStep::Continue => if changed { preview_wake(); },
+        DragStep::Release if sampling_scope(pill_hwnd(), snap).is_some() => finish_slide(x, y),
+        DragStep::Release => cancel_interaction(),
+        DragStep::Cancel => cancel_interaction(),
+    }
+}
+
+fn defer_to_native(hwnd: HWND, snap: &HitSnap) -> bool {
+    let Some(next) = peek_primary_button(hwnd) else { return false; };
+    let current = switch_layout::active_owner();
+    let captured = unsafe { GetCapture() } == hwnd;
+    let valid_up = DRAG.with(|slot| slot.borrow().as_ref().is_some_and(|slide|
+        is_pending_local_up(slide, snap, current, hwnd, captured, Some(&next))));
+    // A native button-up (or new press) is authoritative. Never
+    // infer a different result from the post-release pointer position.
+    if !valid_up { cancel_interaction(); }
+    true
+}
+
+fn poll_drag(hwnd: HWND) {
     if !DRAG.with(|slot| slot.borrow().is_some()) { return; }
-    // A posted leave can run after the physical switch is up but before
-    // its input message. Preserve only a matching, already queued local
-    // up; no up or a newer press is immediate cancellation, not a wait.
-    if pending_local_up(hwnd) { return; }
-    if keep() != Some(true) || !monitor_leave(hwnd) { cancel_interaction(); }
+    let Some(snap) = drag_scope(hwnd) else { cancel_interaction(); return; };
+    if defer_to_native(hwnd, &snap) { return; }
+    let down = physical_primary(hwnd, &snap);
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.is_err() { cancel_interaction(); return; }
+    // An actual up can arrive between the first peek and sampling. Prefer
+    // its authoritative coordinates whenever it has entered the queue.
+    if down == Some(false) && defer_to_native(hwnd, &snap) { return; }
+    let x = point.x.saturating_sub(snap.origin_x);
+    let y = point.y.saturating_sub(snap.origin_y);
+    // A nonforeground HWND can lose move/up outside its visible portion.
+    // The fallback exists only for this exact local drag: no hook, no keyboard,
+    // no idle polling, and never an up inferred without a prior held edge.
+    observe_drag(&snap, x, y, down, true);
 }
 
 fn motion(x: i32, y: i32, left: bool) {
     if !DRAG.with(|slot| slot.borrow().is_some()) { return; }
     let hwnd = pill_hwnd();
-    if unsafe { GetCapture() } != hwnd { cancel_interaction(); return; }
-    if !left {
-        if !pending_local_up(hwnd) { cancel_interaction(); }
-        return;
-    }
-    let Some(snap) = hit_snapshot() else { cancel_interaction(); return; };
-    let current = switch_layout::active_owner();
-    let valid = DRAG.with(|slot| slot.borrow().as_ref().is_some_and(|g| g.valid(&snap, current)));
-    if !valid || snap.painted_segment(current, x, y).is_none() { cancel_interaction(); return; }
-    let changed = DRAG.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(slide) = slot.as_mut() else { return false; };
-        slide.follow(x, ticks())
-    });
-    if changed { preview_wake(); }
+    if !left { poll_drag(hwnd); return; }
+    let Some(snap) = drag_scope(hwnd) else { cancel_interaction(); return; };
+    observe_drag(&snap, x, y, Some(true), false);
 }
 
 fn finish_slide(x: i32, y: i32) {
     let Some(slide) = DRAG.with(|slot| slot.borrow_mut().take()) else { return; };
+    let primary = slide.primary;
+    let desktop = slide.desktop;
     let request = hit_snapshot().and_then(|snap| {
+        let now = ticks();
         let held = unsafe { GetCapture() } == pill_hwnd();
         let current = switch_layout::active_owner();
-        let can_commit = held && slide.destination(&snap, current, x, y).is_some();
-        slide.lift(&snap, ticks(), can_commit);
-        if held { slide.finish(&snap, current, x, y) } else { None }
+        let valid = held && now.saturating_sub(slide.started_at) < DRAG_CUTOFF_MS
+            && slide.owns_input(switch_layout::active_input(snap.owner)) && slide.same_primary(mapped_primary())
+            && slide.desktop.is_none_or(|started| active_input_desktop() == Some(started));
+        let can_commit = valid && slide.destination(&snap, current, x, y).is_some();
+        slide.lift(&snap, now, can_commit);
+        if valid { slide.finish(&snap, current, x, y) } else { None }
     });
     release_local_capture();
     preview_wake();
-    if let Some((owner, hkl)) = request { switch_layout::request(owner, hkl); }
+    if let Some((owner, hkl)) = request {
+        if primary == mapped_primary() && desktop.is_none_or(|started| active_input_desktop() == Some(started)) {
+            switch_layout::request(owner, hkl);
+        }
+    }
 }
 
 struct Dib {
@@ -2075,12 +2218,20 @@ fn on_primary_click(x: i32, y: i32) {
     if let Some((owner, hkl)) = snap.switch_for(current, x, y) {
         switch_layout::request(owner, hkl); // Existing single-click behavior.
     } else if let Some(mut slide) = Slide::begin(&snap, current, x, y, ticks()) {
+        let Some(input) = switch_layout::active_input(snap.owner) else { return; };
+        slide.input = Some(input);
+        slide.desktop = active_input_desktop();
+        slide.primary = mapped_primary();
         slide.down_message = Some(unsafe { GetMessageTime() } as u32);
         let hwnd = pill_hwnd();
         if hwnd.0.is_null() { return; }
         unsafe { SetCapture(hwnd); }
         if unsafe { GetCapture() } != hwnd { return; }
-        if !monitor_leave(hwnd) { release_local_capture(); return; }
+        if unsafe { SetTimer(Some(hwnd), TIMER_DRAG, DRAG_POLL_MS, None) } == 0 {
+            release_local_capture();
+            return;
+        }
+        let _ = monitor_leave(hwnd);
         DRAG.with(|slot| *slot.borrow_mut() = Some(slide));
     }
 }
@@ -2138,11 +2289,12 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         });
         return LRESULT(0);
     }
-    if msg == WM_MOUSELEAVE_LOCAL {
-        on_pointer_leave(hwnd);
+    if msg == WM_MOUSELEAVE_LOCAL || (msg == WM_TIMER && wparam.0 == TIMER_DRAG) {
+        poll_drag(hwnd);
         return LRESULT(0);
     }
     if msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED
+        || (msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETMOUSEBUTTONSWAP.0 as usize)
         || (msg == WM_ENABLE && wparam.0 == 0) || (msg == WM_SHOWWINDOW && wparam.0 == 0)
         || (msg == WM_KEYDOWN && wparam.0 == 0x1b)
     {
@@ -2288,25 +2440,45 @@ mod tests {
             let mut slide = Slide::begin(&frame, Some(owner), x_from, y, 100).unwrap();
             assert!(slide.follow(x_to, 130));
             let visible = HitSnap { capsule: slide.pose, ..frame.clone() };
-            assert!(is_stale_leave(&slide, &visible, Some(owner), x_to, y, true, true));
-            assert!(!is_stale_leave(&slide, &visible, Some(owner), x_to, y, false, true));
-            assert!(!is_stale_leave(&slide, &visible, Some(owner), x_to, y, true, false));
-            assert!(!is_stale_leave(&slide, &visible, None, x_to, y, true, true));
-            assert!(!is_stale_leave(&slide, &visible, Some(owner), x_to, pill.y, true, true));
-            for outside in [left - 1, right + 1] {
-                assert_eq!(slide.destination(&visible, Some(owner), outside, y), None);
+            let outside_x = if active == 0 { right + 900 } else { left - 900 };
+            let corner_x = if active == 0 { right } else { left };
+            assert_eq!(slide.region(&visible, Some(owner), corner_x, pill.y), Some(DragRegion::Corner));
+            assert_eq!(slide.destination(&visible, Some(owner), corner_x, pill.y), None);
+            assert_eq!(slide.step(Some(DragRegion::Corner), Some(true), true, 131), DragStep::Continue);
+            assert_eq!(slide.step(Some(DragRegion::Corner), Some(false), true, 132), DragStep::Cancel);
+            let expected_edge = if active == 0 { Edge::Last } else { Edge::First };
+            assert_eq!(slide.region(&visible, Some(owner), outside_x, y), Some(DragRegion::Edge(expected_edge)));
+            assert_eq!(slide.region(&visible, None, outside_x, y), None);
+            for outside_y in [pill.y - 1, pill.y + pill.h] {
+                assert_eq!(slide.destination(&visible, Some(owner), outside_x, outside_y), None);
             }
-            assert_eq!(slide.destination(&visible, Some(owner), x_to, pill.y), None);
+            assert_eq!(slide.destination(&visible, Some(owner), outside_x, y), Some(if active == 0 { 2 } else { 0 }));
+            let region = slide.region(&visible, Some(owner), outside_x, y);
+            assert_eq!(slide.step(region, Some(false), true, 132), DragStep::Cancel); // no invented hold
+            assert_eq!(slide.step(region, Some(true), false, 134), DragStep::Continue); // native preview
+            assert_eq!(slide.step(region, Some(false), true, 135), DragStep::Cancel); // no verified async hold
+            assert_eq!(slide.step(region, Some(true), true, 136), DragStep::Continue); // crossing never commits
+            assert_eq!(slide.step(region, Some(false), true, 138), DragStep::Release);
+            let opposite = if active == 0 { Edge::First } else { Edge::Last };
+            assert_eq!(slide.step(Some(DragRegion::Edge(opposite)), Some(false), true, 138), DragStep::Cancel);
+            assert_eq!(slide.step(None, Some(false), true, 138), DragStep::Cancel);
+            assert_eq!(slide.step(region, None, true, 138), DragStep::Cancel); // inactive/unavailable desktop
+            assert_eq!(slide.step(region, Some(false), true, 100 + DRAG_CUTOFF_MS), DragStep::Cancel);
             slide.down_message = Some((ticks() as u32).wrapping_sub(50));
             let paint_point = |x: i32, y: i32| LPARAM(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize);
+            slide.input = Some(InputTarget { focus: 5, thread: 11 });
+            assert!(slide.owns_input(slide.input));
+            assert!(!slide.owns_input(None));
+            assert!(!slide.owns_input(Some(InputTarget { focus: 5, thread: 12 })));
+            assert!(!slide.owns_input(Some(InputTarget { focus: 7, thread: 11 })));
             let mut msg = MSG::default();
             let next = || peek_primary_button(receiver);
             let preserves = |msg: Option<&MSG>| is_pending_local_up(&slide, &visible, Some(owner), receiver, true, msg);
             assert!(!preserves(next().as_ref())); // no up: never park a gesture
             unsafe {
-                PostMessageW(Some(receiver), WM_LBUTTONUP, WPARAM(0), paint_point(right + 1, y)).unwrap();
+                PostMessageW(Some(receiver), WM_LBUTTONUP, WPARAM(0), paint_point(outside_x, pill.y - 1)).unwrap();
             }
-            assert!(!preserves(next().as_ref())); // genuine outside release
+            assert!(!preserves(next().as_ref())); // genuine vertical abandon
             assert!(unsafe { PeekMessageW(&mut msg, Some(receiver), WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) }.as_bool());
             unsafe {
                 PostMessageW(Some(receiver), WM_LBUTTONDOWN, WPARAM(1), paint_point(x_to, y)).unwrap();
@@ -2317,13 +2489,15 @@ mod tests {
             assert!(unsafe { PeekMessageW(&mut msg, Some(receiver), WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) }.as_bool());
             unsafe {
                 PostMessageW(Some(receiver), WM_MOUSELEAVE_LOCAL, WPARAM(0), LPARAM(0)).unwrap();
-                PostMessageW(Some(receiver), WM_LBUTTONUP, WPARAM(0), paint_point(x_to, y)).unwrap();
+                PostMessageW(Some(receiver), WM_LBUTTONUP, WPARAM(0), paint_point(outside_x, y)).unwrap();
             }
             assert!(unsafe { PeekMessageW(&mut msg, Some(receiver), 0, 0, PM_REMOVE) }.as_bool());
             assert_eq!(msg.message, WM_MOUSELEAVE_LOCAL);
             let queued = next().expect("leave can be dequeued before the actual button-up");
             assert!(preserves(Some(&queued))); // even if the physical switch is already up
             assert!(!is_pending_local_up(&slide, &visible, Some(owner), receiver, false, Some(&queued)));
+            let corner = MSG { lParam: paint_point(corner_x, pill.y), ..queued };
+            assert!(!preserves(Some(&corner)));
             let older = MSG { time: slide.down_message.unwrap().wrapping_sub(1), ..queued };
             assert!(!preserves(Some(&older)));
             assert!(unsafe { PeekMessageW(&mut msg, Some(receiver), WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) }.as_bool());
@@ -2335,7 +2509,7 @@ mod tests {
             // Win32 delivery is real, but this message-only fixture never
             // dispatches the request or changes a system/application HKL.
             unsafe { PostMessageW(Some(receiver), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl)).unwrap() };
-            assert_eq!(release(), None);
+            assert_eq!(release(), None); // e.g. native up following fallback, or a duplicate up
             let mut msg = MSG::default();
             assert!(unsafe { PeekMessageW(&mut msg, Some(receiver), WM_INPUTLANGCHANGEREQUEST,
                 WM_INPUTLANGCHANGEREQUEST, PM_REMOVE) }.as_bool());
@@ -2344,6 +2518,37 @@ mod tests {
                 WM_INPUTLANGCHANGEREQUEST, PM_REMOVE) }.as_bool());
         }
         unsafe { DestroyWindow(receiver).unwrap(); }
+    }
+
+    #[test]
+    fn captured_primary_never_rebases_or_reads_a_different_desktop() {
+        let owner = FocusOwner { hwnd: 8, epoch: 5 };
+        let m = frame_metrics(96);
+        let body = layout_body(&[20, 20], &m);
+        let (pill, segs) = hit_ranges(m.shadow_pad, m.shadow_pad, &body, m.gap);
+        let (x, width) = capsule_target(&body, 0, m.shadow_pad);
+        let frame = HitSnap { owner, origin_x: 0, origin_y: 0, pill, segs, active: 0,
+            request_hkls: vec![Some(1), Some(2)], capsule: CapsulePose::from_edges(x, width),
+            track: Track { left: f64::from(pill.x + m.inset), right: f64::from(pill.x + pill.w - m.inset) } };
+        let input = InputTarget { focus: 9, thread: 10 };
+        let desktop = 21;
+        for (starts_swapped, physical) in [(false, VK_LBUTTON), (true, VK_RBUTTON)] {
+            let mut slide = Slide::begin(&frame, Some(owner), pill.x + 20, pill.y + 15, 100).unwrap();
+            slide.primary = button_for_mapping(starts_swapped);
+            slide.desktop = Some(desktop);
+            slide.input = Some(input);
+            let correct = slide.sampling_scope(input, desktop, button_for_mapping(starts_swapped)).unwrap();
+            assert_eq!(correct.primary, physical); // a valid swapped-at-start gesture still reads Right
+            let held = Some(DragRegion::Edge(Edge::Last));
+            assert_eq!(slide.step(held, Some(true), true, 116), DragStep::Continue);
+            let during_swap = button_for_mapping(!starts_swapped);
+            assert!(!slide.same_primary(during_swap)); // native-up path must also reject
+            let refused_sample = slide.sampling_scope(input, desktop, during_swap).map(|_| false);
+            assert_eq!(refused_sample, None); // the now-primary idle button isn't a release
+            assert_eq!(slide.step(held, refused_sample, true, 132), DragStep::Cancel);
+            assert!(slide.sampling_scope(input, desktop + 1, slide.primary).is_none());
+            assert!(slide.sampling_scope(InputTarget { thread: 12, ..input }, desktop, slide.primary).is_none());
+        }
     }
 
     #[test]

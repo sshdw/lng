@@ -1,148 +1,148 @@
-# Раскладка у каретки
+# Layout at the caret
 
-Спека для реализации, 2026-12-16. Класс: Complex Heavy (Win32 hook, UIA, per-window input, two threads). Не компонент, критичный для безопасности. Правило букв на капсуле зафиксировано владельцем: белые, если контраст белого с акцентом не ниже 4.5.
+Implementation spec, 2026-12-16. Class: Complex Heavy (Win32 hook, UIA, per-window input, two threads). Not a security-critical component. The capsule letter rule is fixed by the owner: white when the contrast of white against the accent is at least 4.5.
 
-Документ — единственный источник решений по реализации. Имена констант Win32, структур, сообщений, путей крейта и идентификаторов кода остаются английскими. Поведение, которое ниже названо явно, не выбирается заново в коде.
+This document is the only source of implementation decisions. Win32 constant names, structure names, message names, crate paths, and code identifiers stay in English. Behavior named explicitly below is not chosen again in code.
 
-## 1. Назначение и границы
+## 1. Purpose and boundaries
 
-Утилита для личного рабочего стола Windows. Пока фокус ввода находится в текстовом поле, у каретки висит узкая светлая пилюля с короткими кодами установленных раскладок. Активная раскладка стоит на капсуле цвета системного акцента. Щелчок по другому коду меняет раскладку только у того окна, которому принадлежало поле, и не забирает фокус. Когда фокус уходит с текста, пилюля исчезает.
+A utility for a personal Windows desktop. While input focus is in a text field, a narrow light pill hangs at the caret with the short codes of the installed layouts. The active layout sits on a capsule in the system accent color. A click on another code changes the layout only for the window that owned the field, and does not take focus. When focus leaves text, the pill disappears.
 
-Пилюля повторяет устройство эталона: одна светлая внешняя капсула; неактивный код — серый текст без подложки; активный код — на насыщенной капсуле внутри; жирный плотный прописной латинский шрифт; мягкая тень; без флагов, без полных названий языков, без иконок. Серо-синий эталон здесь заменён так: серый остаётся нейтральным, синий эталона заменён системным акцентом Windows. Светлый хром пилюли не темнеет в тёмной теме Windows.
+The pill follows the reference arrangement: one light outer capsule; an inactive code is gray text with no backing; the active code sits on a saturated capsule inside; bold dense uppercase Latin type; a soft shadow; no flags, no full language names, no icons. The reference gray-blue is replaced as follows: gray stays neutral, and the reference blue is replaced by the Windows system accent. The pill's light chrome does not darken in the Windows dark theme.
 
-Текстовое поле включает поле пароля: пилюля на пароле показывается. Рабочий стол, кнопки и прочие нетекстовые поверхности молчат. Полноэкранная игра, которая не является текстовым полем, молчит по тому же правилу классификации, без отдельного списка игр.
+A text field includes a password field: the pill is shown on a password. The desktop, buttons, and other non-text surfaces stay silent. A fullscreen game that is not a text field stays silent by the same classification rule, with no separate game list.
 
-Системные сочетания Win+Space и Alt+Shift не перехватываются и не подменяются. Процесс их не регистрирует.
+The system shortcuts Win+Space and Alt+Shift are not intercepted and not replaced. The process does not register them.
 
-Минимальная система: Windows 10 версии 1809 и Windows 11. Стек: Rust, официальный крейт `windows`, Direct2D. Процесс средний по целостности, манифест не просит администратора. После простоя цель рабочего набора — около 5–10 МБ. Отклик на фокус, щелчок и смену раскладки должен ощущаться сразу.
+Minimum system: Windows 10 version 1809 and Windows 11. Stack: Rust, the official `windows` crate, Direct2D. The process is medium integrity, and the manifest does not ask for administrator. After idle, the working-set target is about 5–10 MB. The response to focus, a click, and a layout change should feel immediate.
 
-## 2. Зафиксированные решения
+## 2. Fixed decisions
 
-- Пилюля видна всё время, пока текстовое поле в фокусе. Это не вспышка на 1,5 с и не показ только в момент переключения.
-- Капсула следует за фактической раскладкой целевого окна, в том числе после системного сочетания.
-- Щелчок по другому коду переключает. Щелчок по уже активному коду ничего не делает.
-- Якорь — над кареткой или над однострочным полем. Если это текст, но координат нет, пилюля ставится чуть выше курсора мыши. Если это не текст, пилюля скрывается и к курсору не прилипает.
-- Раскладка читается и меняется у окна, а не глобально.
-- На машине владельца стоят русский, казахский и английский: `RU`, `KZ`, `EN`. Список на пилюле каждый раз берётся из системы. Три языка не зашиты.
-- Светлая пилюля. Акцент — из системы. Буквы на капсуле белые, если контраст белого с акцентом ≥ 4.5, иначе чёрные. Неактивный текст — нейтральный серый `#6B6B70`.
-- Личный инструмент: без телеметрии, без сети, без обновлятора, без окна настроек.
-- Переключение — `PostMessage` с `WM_INPUTLANGCHANGEREQUEST`. `SetForegroundWindow`, `SetFocus`, `AttachThreadInput`, `SendInput` и `keybd_event` для смены раскладки и для щелчка по пилюле не вызываются.
-- Осведомлённость о DPI: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` до любого `HWND` и любого запроса DPI.
-- Потоки ровно два: UI и UI Automation. Доставка хука — поток ОС, не наш третий поток.
-- Таймер в покое запрещён. Одноразовые 80 мс на скрытие и период кадра только на время анимации — единственные таймеры.
+- The pill stays visible the whole time a text field has focus. It is not a 1.5 s flash, and it is not shown only at the moment of a switch.
+- The capsule follows the target window's actual layout, including after a system shortcut.
+- A click on another code switches. A click on the already active code does nothing.
+- The anchor is above the caret or above a single-line field. If it is text but there are no coordinates, the pill is placed slightly above the mouse cursor. If it is not text, the pill hides and does not stick to the cursor.
+- The layout is read and changed for a window, not globally.
+- The owner's machine has Russian, Kazakh, and English: `RU`, `KZ`, `EN`. The list on the pill is taken from the system every time. The three languages are not hard-coded.
+- Light pill. The accent comes from the system. Letters on the capsule are white when the contrast of white against the accent is ≥ 4.5, otherwise black. Inactive text is neutral gray `#6B6B70`.
+- A personal tool: no telemetry, no network, no updater, no settings window.
+- Switching is `PostMessage` with `WM_INPUTLANGCHANGEREQUEST`. `SetForegroundWindow`, `SetFocus`, `AttachThreadInput`, `SendInput`, and `keybd_event` are not called to change the layout or to click the pill.
+- DPI awareness: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` before any `HWND` and any DPI query.
+- Exactly two threads: UI and UI Automation. Hook delivery is an OS thread, not a third thread of ours.
+- A timer while idle is forbidden. A one-shot 80 ms hide and a frame period only while an animation is running are the only timers.
 
-## 3. Поведение
+## 3. Behavior
 
-Пока текстовое поле держит фокус, пилюля остаётся на экране. Смена каретки внутри того же поля двигает пилюлю, а не прячет её. Смена раскладки с клавиатуры сдвигает капсулу и не меняет видимость.
+While a text field holds focus, the pill stays on screen. A caret move inside the same field moves the pill; it does not hide it. A layout change from the keyboard moves the capsule and does not change visibility.
 
-Появление — сразу после положительной классификации. Скрытие — только если за 80 мс не пришла новая положительная классификация: фокус часто мигает через родителя. Пока таймер 80 мс идёт и приходит текст, таймер снимается и пилюля остаётся или показывается сразу.
+Show happens immediately after a positive classification. Hide happens only if no new positive classification arrives within 80 ms: focus often blinks through the parent. While the 80 ms timer is running and text arrives, the timer is cancelled and the pill stays or is shown immediately.
 
-Щелчок:
+Click:
 
-1. Индекс сегмента берётся из координат щелчка.
-2. Если индекса нет (тень, поле битмапа) — щелчок уходит сквозь окно.
-3. Если индекс равен активному — вызов заканчивается.
-4. Иначе в запомненный `target_hwnd` уходит `PostMessage(target_hwnd, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)hkl)`. `hkl` — значение из последнего `GetKeyboardLayoutList`, не результат `GetKeyboardLayout(0)`.
-5. Успех `PostMessage` сразу запускает сдвиг капсулы на выбранный сегмент.
-6. Ошибка `PostMessage` оставляет капсулу на месте. Обходного пути нет.
+1. The segment index is taken from the click coordinates.
+2. If there is no index (shadow, bitmap margin), the click passes through the window.
+3. If the index equals the active one, the call ends.
+4. Otherwise the remembered `target_hwnd` receives `PostMessage(target_hwnd, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)hkl)`. `hkl` is a value from the latest `GetKeyboardLayoutList`, not the result of `GetKeyboardLayout(0)`.
+5. A successful `PostMessage` immediately starts moving the capsule to the chosen segment.
+6. A failed `PostMessage` leaves the capsule where it is. There is no fallback path.
 
-`target_hwnd` запоминается в момент фокуса: верхнее окно, которому принадлежал текстовый контрол (`GetAncestor(focus_hwnd, GA_ROOT)`, при неудаче сам `focus_hwnd`). После щелчка `GetForegroundWindow` не вызывается.
+`target_hwnd` is remembered at focus time: the top-level window that owned the text control (`GetAncestor(focus_hwnd, GA_ROOT)`, or `focus_hwnd` itself on failure). After the click, `GetForegroundWindow` is not called.
 
-Системное сочетание не приходит через `SetWinEventHook`. Его сообщает TSF. Обработчик читает `GetKeyboardLayout` потока `target_hwnd` и двигает капсулу. Если оптимистичный сегмент после нашего `PostMessage` расходится с этим чтением, побеждает чтение, запущенное из TSF. Пока оптимистичный сдвиг ещё играется, повтор того же запрошенного `HKL` лишь подтверждает цель; сообщение TSF с прежним `HKL` до конца этого сдвига игнорируется, чтобы одно и то же нажатие не дёргало капсулу туда и обратно; третий, иной `HKL` перенацеливает сдвиг сразу. После конца сдвига любое другое значение `GetKeyboardLayout` целевого потока побеждает.
+A system shortcut does not arrive through `SetWinEventHook`. TSF reports it. The handler reads `GetKeyboardLayout` for the `target_hwnd` thread and moves the capsule. If the optimistic segment after our `PostMessage` disagrees with that read, the read started from TSF wins. While the optimistic move is still playing, a repeat of the same requested `HKL` only confirms the target; a TSF message with the previous `HKL` is ignored until that move ends, so the same keypress does not jerk the capsule back and forth; a third, different `HKL` retargets the move immediately. After the move ends, any other `GetKeyboardLayout` value of the target thread wins.
 
-На экране входа и сразу после автозапуска пилюли нет, пока пользователь сам не поставит фокус в текст.
+On the sign-in screen and immediately after startup there is no pill until the user puts focus in text.
 
-Второе копирование процесса застаёт мьютекс `Local\LngPill` и завершается без второй иконки в трее.
+A second copy of the process finds the mutex `Local\LngPill` and exits without a second tray icon.
 
-## 4. Внешний вид и анимация
+## 4. Appearance and animation
 
-Числа ниже заданы при 96 DPI. В физические пиксели их переводит `px(logical, dpi) = (logical * dpi + 48) / 96` при положительном `logical`. DPI — эффективный DPI монитора, на котором лежит точка якоря (`GetDpiForMonitor`, `MDT_EFFECTIVE_DPI`, берётся горизонтальное значение; при ошибке 96). Исключение, которое не масштабируется: порог «однострочное поле» в 80 физических пикселей высоты. Он уже задан как физический. Порог прыжка якоря в 80 px из этого раздела масштабируется: сравнение идёт с `px(80, dpi)`.
+The numbers below are specified at 96 DPI. `px(logical, dpi) = (logical * dpi + 48) / 96` converts them to physical pixels when `logical` is positive. DPI is the effective DPI of the monitor that contains the anchor point (`GetDpiForMonitor`, `MDT_EFFECTIVE_DPI`, the horizontal value; 96 on failure). One threshold is not scaled: the "single-line field" threshold of 80 physical pixels of height. It is already specified as physical. The anchor-jump threshold of 80 px from this section is scaled: the comparison uses `px(80, dpi)`.
 
-Внешняя пилюля: высота `px(32)`, радиус половины высоты, заливка `#F4F4F5`. Тяжёлой обводки нет. Допустима волосяная линия в `px(1)` физический пиксель, но не тоньше 1, цвет чёрный с альфой 0,12, внутри края.
+Outer pill: height `px(32)`, radius half the height, fill `#F4F4F5`. No heavy stroke. A hairline of `px(1)` physical pixels is allowed, but not thinner than 1, color black with alpha 0.12, inside the edge.
 
-Шрифт: семейство `Segoe UI`, размер `px(12)` в координатах цели рисования, насыщенность `DWRITE_FONT_WEIGHT_SEMI_BOLD`. Если у семейства нет начертания 600, используется `DWRITE_FONT_WEIGHT_BOLD` того же семейства. Другое семейство не подставляется. Если не создаётся и жирное начертание, кадр пилюли не показывается, трей остаётся. Строки уже в верхнем регистре ASCII, дополнительный трекинг нулевой.
+Font: family `Segoe UI`, size `px(12)` in the drawing target's coordinates, weight `DWRITE_FONT_WEIGHT_SEMI_BOLD`. If the family has no 600 face, `DWRITE_FONT_WEIGHT_BOLD` of the same family is used. Another family is not substituted. If the bold face cannot be created either, the pill frame is not shown and the tray stays. Strings are already uppercase ASCII, and extra tracking is zero.
 
-Капсула активного кода: высота `px(26)`, по вертикали по центру внешней пилюли, радиус половины своей высоты, горизонтальный паддинг `px(10)` вокруг подписи. Зазор между капсулой и соседней подписью `px(6)`. Внешний отступ содержимого от края пилюли `px(3)`. Неактивная подпись использует тот же шрифт и тот же горизонтальный паддинг `px(10)`, поэтому ширина капсулы совпадает с шириной своего сегмента. Неактивный цвет ровно `#6B6B70`, без примеси акцента.
+Active-code capsule: height `px(26)`, vertically centered in the outer pill, radius half its own height, horizontal padding `px(10)` around the label. The gap between the capsule and a neighboring label is `px(6)`. The outer content margin from the pill edge is `px(3)`. An inactive label uses the same font and the same horizontal padding `px(10)`, so the capsule width matches the width of its segment. Inactive color is exactly `#6B6B70`, with no accent mixed in.
 
-Ширина сегмента равна ширине текста, округлённой вверх до целого физического пикселя, плюс два паддинга. Порядок сегментов — порядок `GetKeyboardLayoutList`, слева направо. Показаны все установленные раскладки. При трёх кодах геометрия считается по этим же формулам, без отдельной ветки. При одной раскладке рисуется один код и его капсула, без пустого соседа. Потолка в три штуки нет.
+Segment width equals the text width, rounded up to a whole physical pixel, plus two paddings. Segment order is the order of `GetKeyboardLayoutList`, left to right. Every installed layout is shown. With three codes the geometry is computed by these same formulas, with no separate branch. With one layout, one code and its capsule are drawn, with no empty neighbor. There is no ceiling of three.
 
-Тень рисуется в битмап, не стилем `CS_DROPSHADOW`. Смещение `(0, px(2))`, размытие около `px(8)`, чёрный с альфой 0,20. Поле вокруг пилюли — `px(16)` с каждой стороны. Шестнадцать, а не нижняя граница 12: смещение 2, радиус размытия 8 и подъём при появлении 4 в сумме дают 14, ещё 2 пикселя остаются запасом, иначе тень на старте анимации обрежется.
+The shadow is drawn into the bitmap, not with the `CS_DROPSHADOW` style. Offset `(0, px(2))`, blur about `px(8)`, black with alpha 0.20. The margin around the pill is `px(16)` on every side. Sixteen, not the lower bound of 12: offset 2, blur radius 8, and the 4-pixel rise on show add up to 14, and 2 more pixels remain as slack, otherwise the shadow is clipped at the start of the animation.
 
-Если полная ширина или высота окна вместе с тенью больше рабочей области монитора, ужатой на `px(4)` с каждой стороны, вся геометрия пилюли, кроме уже нарисованной волосяной линии не тоньше 1 px, равномерно уменьшается, пока окно не влезет в этот прямоугольник. Позиция после этого всё равно зажимается внутрь. Пилюля не остаётся наполовину за краем монитора.
+If the full window width or height including the shadow is larger than the monitor work area inset by `px(4)` on every side, the entire pill geometry, except an already drawn hairline no thinner than 1 px, is scaled down uniformly until the window fits in that rectangle. The position is still clamped inside afterward. The pill does not remain halfway off the monitor edge.
 
-Анимация только перерисовкой Direct2D на UI-потоке. Функция хода: при `t` от 0 до 1 значение `1 - (1 - t)^3`.
+Animation is only Direct2D redraws on the UI thread. Easing: for `t` from 0 to 1, the value is `1 - (1 - t)^3`.
 
-- Появление: прозрачность 0 → 1 и подъём на `px(4)` за 140 мс. Окно сразу стоит в конечной точке; на первом кадре рисунок смещён вниз на `px(4)` внутри поля тени и доезжает до нуля.
-- Скрытие: прозрачность до 0 за 100 мс, затем `ShowWindow(SW_HIDE)`. Невидимое окно не остаётся целью щелчка. Увод вниз при скрытии не делается.
-- Капсула переезжает между сегментами за 160 мс. Интерполируются и `x`, и ширина. Подписи остаются на местах. Текст, который пересекает текущий прямоугольник капсулы, рисуется цветом контраста и клипуется капсулой; остальной текст серый.
-- Если центр якоря сдвинулся меньше чем на `px(80)` по евклидову расстоянию в физических пикселях, позиция окна доезжает за 160 мс. Иначе позиция прыгает сразу. Первое появление не едет из `(0, 0)`, а ставится сразу.
-- Новая цель той же величины начинается от текущего интерполированного значения, часы этой величины обнуляются.
-- Скрытие в середине появления гасит прозрачность от текущего значения за 100 мс и замораживает текущий подъём. Появление в середине скрытия снова показывает окно через `SW_SHOWNOACTIVATE` и за 140 мс доводит прозрачность до 1.
+- Show: opacity 0 → 1 and a rise of `px(4)` over 140 ms. The window is already at the final point; on the first frame the drawing is shifted down by `px(4)` inside the shadow margin and travels to zero.
+- Hide: opacity down to 0 over 100 ms, then `ShowWindow(SW_HIDE)`. An invisible window does not remain a click target. There is no downward travel on hide.
+- The capsule moves between segments over 160 ms. Both `x` and width are interpolated. Labels stay in place. Text that intersects the current capsule rectangle is drawn in the contrast color and clipped to the capsule; the rest of the text is gray.
+- If the anchor center moved less than `px(80)` by Euclidean distance in physical pixels, the window position travels over 160 ms. Otherwise the position jumps immediately. The first show does not travel from `(0, 0)`; it is placed immediately.
+- A new target of the same quantity starts from the current interpolated value, and that quantity's clock is reset.
+- A hide in the middle of a show fades opacity from the current value over 100 ms and freezes the current rise. A show in the middle of a hide shows the window again with `SW_SHOWNOACTIVATE` and brings opacity to 1 over 140 ms.
 
-Кадр анимации — таймер 16 мс, только пока хотя бы одна величина не доехала. Срок считается от `GetTickCount64` на старте величины, а не суммой кадров. Когда ехать больше нечему, таймер снимается. В покое, даже если пилюля видна, перерисовки нет и процесс спит в `GetMessage`.
+An animation frame is a 16 ms timer, only while at least one quantity has not arrived. The deadline is measured from `GetTickCount64` at the start of the quantity, not by summing frames. When nothing is left to travel, the timer is killed. At rest, even if the pill is visible, there is no redraw and the process sleeps in `GetMessage`.
 
-Текст на слое рисуется с `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`. ClearType на премультиплированной прозрачности не используется. Цель Direct2D имеет DPI 96×96, а размеры шрифта и фигур уже заданы в физических пикселях. Второй раз на DPI монитора геометрия не умножается.
+Text on the layer is drawn with `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`. ClearType is not used on premultiplied alpha. The Direct2D target has DPI 96×96, and font sizes and shape sizes are already in physical pixels. Geometry is not multiplied by the monitor DPI a second time.
 
-Прозрачность появления умножается на альфу уже собранного кадра. `SourceConstantAlpha` остаётся 255.
+Show opacity multiplies the alpha of the already composed frame. `SourceConstantAlpha` stays 255.
 
-## 5. Архитектура и потоки
+## 5. Architecture and threads
 
-Один бинарник `lng`, `#![windows_subsystem = "windows"]`. Зависимость одна: крейт `windows` версии 0.61. Своих потоков два, оба STA (`CoInitializeEx` с `COINIT_APARTMENTTHREADED`). Пула, `async` и таймера покоя нет.
+One binary, `lng`, `#![windows_subsystem = "windows"]`. One dependency: the `windows` crate version 0.61. Two threads of our own, both STA (`CoInitializeEx` with `COINIT_APARTMENTTHREADED`). No pool, no `async`, and no idle timer.
 
-UI-поток владеет циклом сообщений, хуком, треем, слоистым окном, Direct2D, DirectWrite, WIC и подпиской TSF. Поток UIA только отвечает на запросы классификации и прямоугольников и не создаёт окна, не рисует и не шлёт `WM_INPUTLANGCHANGEREQUEST`.
+The UI thread owns the message loop, the hook, the tray, the layered window, Direct2D, DirectWrite, WIC, and the TSF subscription. The UIA thread only answers classification and rectangle requests. It creates no windows, draws nothing, and does not send `WM_INPUTLANGCHANGEREQUEST`.
 
-Порядок старта `main`:
+`main` startup order:
 
-1. `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`. Ошибка из-за манифеста не прерывает запуск.
-2. Мьютекс одиночного экземпляра. Если экземпляр уже есть, процесс выходит с кодом 0 до COM и до иконки.
-3. `CoInitializeEx` UI-потока.
-4. Окно трея, затем окно пилюли, оба сохранены в атомиках до установки хука.
-5. Фабрики Direct2D, DirectWrite и WIC.
-6. Поток UIA, барьер готовности его очереди сообщений.
+1. `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`. A failure caused by the manifest does not abort startup.
+2. Single-instance mutex. If an instance already exists, the process exits with code 0 before COM and before the icon.
+3. `CoInitializeEx` on the UI thread.
+4. The tray window, then the pill window, both stored in atomics before the hook is installed.
+5. Direct2D, DirectWrite, and WIC factories.
+6. The UIA thread, and a barrier for its message-queue readiness.
 7. `SetWinEventHook`.
-8. Подписка TSF и подписка на акцент.
+8. The TSF subscription and the accent subscription.
 9. `GetMessage`.
 
-Завершение по пункту меню «Выход»: снять хук, остановить поток UIA и дождаться его, снять совет TSF, `NIM_DELETE`, уничтожить окна, `CloseHandle` мьютекса, `PostQuitMessage`. На выходе из `main` — `CoUninitialize`.
+Shutdown from the "Quit" menu item: remove the hook, stop the UIA thread and wait for it, unadvise the TSF sink, `NIM_DELETE`, destroy the windows, `CloseHandle` the mutex, `PostQuitMessage`. On the way out of `main`: `CoUninitialize`.
 
-Хук с флагами `WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS` ставится двумя вызовами, потому что идентификаторы не образуют один тесный диапазон:
+The hook with flags `WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS` is installed with two calls, because the identifiers do not form one tight range:
 
 - `EVENT_SYSTEM_FOREGROUND` … `EVENT_SYSTEM_FOREGROUND`
 - `EVENT_OBJECT_DESTROY` … `EVENT_OBJECT_LOCATIONCHANGE`
 
-Колбэк оставляет только `EVENT_OBJECT_FOCUS`, `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_HIDE`, `EVENT_OBJECT_DESTROY`. Чужое отбрасывается до очереди. Событие нашего `HWND` (пилюля или трей) отбрасывается. `LOCATIONCHANGE` пишется в одну ячейку «последний сдвиг», а не в растущий список, и только если `hwnd` совпал с атомиком текущего фокуса или `idObject == OBJID_CARET` при уже известном текстовом фокусе. Остальные четыре типа кладутся в очередь. Колбэк будит UI через `PostMessage` на окно трея (`WM_APP_WAKE`) и сразу возвращается. В колбэке нет UI Automation, Direct2D, `GetKeyboardLayout` и `GetKeyboardLayoutList`.
+The callback keeps only `EVENT_OBJECT_FOCUS`, `EVENT_OBJECT_LOCATIONCHANGE`, `EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_HIDE`, and `EVENT_OBJECT_DESTROY`. Anything else is dropped before the queue. An event for our own `HWND` (pill or tray) is dropped. `LOCATIONCHANGE` is written into one "last move" cell, not a growing list, and only if `hwnd` matches the current-focus atomic or `idObject == OBJID_CARET` while a text focus is already known. The other four types are queued. The callback wakes the UI with `PostMessage` to the tray window (`WM_APP_WAKE`) and returns immediately. The callback does not call UI Automation, Direct2D, `GetKeyboardLayout`, or `GetKeyboardLayoutList`.
 
-Чтобы событие не потерялось между флагом «уже разбудили» и разбором очереди, обработчик `WM_APP_WAKE` повторяет съём, пока после сброса флага очередь и ячейка сдвига пусты. Отравление мьютекса очереди в колбэке не роняет процесс: событие пропускается.
+So that an event is not lost between the "already woke" flag and queue draining, the `WM_APP_WAKE` handler repeats the drain until, after the flag is cleared, the queue and the move cell are empty. A poisoned queue mutex in the callback does not kill the process: the event is skipped.
 
-Поток UIA создаёт свою очередь (`PeekMessage`), сигналит барьер и дальше блокируется в `GetMessage`. Глубина его работы — один запрос: более новый `Resolve` заменяет ещё не начатый. Пока вызов UIA идёт, UI только ставит флаг «нужен ещё один проход» с последним поколением. Результат — POD, отправленный на UI как `WM_APP_UIA`. Интерфейсы UIA через границу потока не передаются.
+The UIA thread creates its queue (`PeekMessage`), signals the barrier, and then blocks in `GetMessage`. Its work depth is one request: a newer `Resolve` replaces one that has not started. While a UIA call is in progress, the UI only sets a "one more pass needed" flag with the latest generation. The result is a POD sent to the UI as `WM_APP_UIA`. UIA interfaces are not passed across the thread boundary.
 
-Сообщения UI, все на окне трея, кроме мыши и `WM_NCHITTEST` пилюли:
+UI messages, all on the tray window, except the pill's mouse input and `WM_NCHITTEST`:
 
-| Сообщение | Значение | Кто шлёт |
+| Message | Value | Who sends it |
 | --- | --- | --- |
-| `WM_APP_WAKE` | `WM_APP + 1` | колбэк хука |
-| `WM_APP_UIA` | `WM_APP + 2` | поток UIA |
-| `WM_APP_LAYOUT` | `WM_APP + 3` | сток TSF |
-| `WM_APP_ACCENT` | `WM_APP + 4` | обработчик `ColorValuesChanged` |
+| `WM_APP_WAKE` | `WM_APP + 1` | hook callback |
+| `WM_APP_UIA` | `WM_APP + 2` | UIA thread |
+| `WM_APP_LAYOUT` | `WM_APP + 3` | TSF sink |
+| `WM_APP_ACCENT` | `WM_APP + 4` | `ColorValuesChanged` handler |
 | `WM_TRAYICON` | `WM_APP + 5` | `Shell_NotifyIcon` |
 
-На очереди потока UIA свой `WM_APP + 1` (`UIA_WAKE`), он не пересекается с окном трея. Таймеры окна трея: `TIMER_HIDE = 1` на 80 мс, `TIMER_ANIM = 2` на 16 мс.
+The UIA thread queue has its own `WM_APP + 1` (`UIA_WAKE`). It does not overlap the tray window. Tray-window timers: `TIMER_HIDE = 1` for 80 ms, `TIMER_ANIM = 2` for 16 ms.
 
-Модули бинарника:
+Binary modules:
 
-| Модуль | Роль | Крейт `windows` |
+| Module | Role | `windows` crate |
 | --- | --- | --- |
-| `layout_codes` | коды, суффикс столкновения, решение щелчка | нет |
-| `pill_geom` | масштаб, раскладка сегментов, зажим, хит-тест, ease-out | нет |
-| `accent` | яркость, выбор чёрного или белого, разбор `0xAABBGGRR` | нет |
-| `present` | Direct2D, тень, `UpdateLayeredWindow`, анимация | да |
-| `focus_track` | хук, поток UIA, классификация, конвейер позиции | да |
-| `switch_layout` | список `HKL`, локали, `PostMessage`, совет TSF | да |
-| `tray` | мьютекс, иконка, меню, автозапуск | да |
+| `layout_codes` | codes, collision suffix, click decision | no |
+| `pill_geom` | scale, segment layout, clamp, hit test, ease-out | no |
+| `accent` | luminance, black or white choice, parsing `0xAABBGGRR` | no |
+| `present` | Direct2D, shadow, `UpdateLayeredWindow`, animation | yes |
+| `focus_track` | hook, UIA thread, classification, position pipeline | yes |
+| `switch_layout` | `HKL` list, locales, `PostMessage`, TSF advise | yes |
+| `tray` | mutex, icon, menu, run at startup | yes |
 
-`main.rs` только собирает их. Чтение акцента из WinRT и реестра лежит в `present`: модуль `accent` остаётся чистым, а `present` вызывает его функции над уже полученными байтами.
+`main.rs` only wires them together. Reading the accent from WinRT and the registry lives in `present`: the `accent` module stays pure, and `present` calls its functions on bytes it has already obtained.
 
-Эскиз зависимостей, который реализация переносит в `Cargo.toml` и больше ничем не расширяет:
+Dependency sketch, which the implementation copies into `Cargo.toml` and does not extend:
 
 ```toml
 [package]
@@ -159,7 +159,6 @@ strip = true
 [dependencies.windows]
 version = "0.61"
 features = [
-  "implement",
   "Foundation",
   "UI_ViewManagement",
   "Win32_Foundation",
@@ -183,9 +182,9 @@ features = [
 ]
 ```
 
-Мега-фича `Win32` не включается. Имена фич совпадают с путём пространства имён. Отдельного запасного API под эти пути нет.
+The `Win32` mega feature is not enabled. Feature names match the namespace path. There is no separate fallback API for these paths.
 
-Манифест, вшитый в бинарник:
+Manifest embedded in the binary:
 
 ```xml
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -211,167 +210,167 @@ features = [
 </assembly>
 ```
 
-Вызов `SetProcessDpiAwarenessContext` в `main` обязателен даже при этом манифесте.
+The `SetProcessDpiAwarenessContext` call in `main` is required even with this manifest.
 
-## 6. Окно
+## 6. Window
 
-Класс пилюли `LngPill`, класс трея `LngTray`. У пилюли нет `CS_DROPSHADOW`. Курсор класса — `IDC_ARROW`. Фоновая кисть пустая.
+Pill class `LngPill`, tray class `LngTray`. The pill has no `CS_DROPSHADOW`. The class cursor is `IDC_ARROW`. The background brush is null.
 
-Расширенный стиль пилюли ровно `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`. Обычный стиль — `WS_POPUP`. `WS_EX_TRANSPARENT`, `WS_EX_APPWINDOW` и заголовок не ставятся. Окно не входит в Alt+Tab и не получает кнопку на панели задач. Владелец — `NULL`.
+The pill extended style is exactly `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`. The ordinary style is `WS_POPUP`. `WS_EX_TRANSPARENT`, `WS_EX_APPWINDOW`, and a title are not set. The window is not in Alt+Tab and gets no taskbar button. The owner is `NULL`.
 
-`WM_MOUSEACTIVATE` возвращает `MA_NOACTIVATE`. Показ — `ShowWindow(SW_SHOWNOACTIVATE)`. `SetForegroundWindow` на `HWND` пилюли не вызывается никогда.
+`WM_MOUSEACTIVATE` returns `MA_NOACTIVATE`. Showing is `ShowWindow(SW_SHOWNOACTIVATE)`. `SetForegroundWindow` is never called on the pill `HWND`.
 
-Показ кадра: Direct2D рисует в закадровый премультиплированный BGRA (битмап WIC `GUID_WICPixelFormat32bppPBGRA` либо буфер, который тот же формат заполняет). Затем `UpdateLayeredWindow` с `ULW_ALPHA`, без цветового ключа. `BLENDFUNCTION`: `BlendOp = AC_SRC_OVER`, `BlendFlags = 0`, `SourceConstantAlpha = 255`, `AlphaFormat = AC_SRC_ALPHA`. Координаты `pptDst` и размер — физические пиксели экрана. Источник DC — DIB 32 bpp top-down, выбранный в DC, совместимый с `GetDC(NULL)`. После вызова DC и DC экрана освобождаются. Кэш DIB пересоздаётся при смене размера.
+Showing a frame: Direct2D draws into an offscreen premultiplied BGRA (a WIC bitmap `GUID_WICPixelFormat32bppPBGRA`, or a buffer that the same format fills). Then `UpdateLayeredWindow` with `ULW_ALPHA`, with no color key. `BLENDFUNCTION`: `BlendOp = AC_SRC_OVER`, `BlendFlags = 0`, `SourceConstantAlpha = 255`, `AlphaFormat = AC_SRC_ALPHA`. `pptDst` coordinates and the size are physical screen pixels. The source DC is a 32 bpp top-down DIB, selected into a DC compatible with `GetDC(NULL)`. After the call, the DC and the screen DC are released. The DIB cache is recreated when the size changes.
 
-Позицию и размер на экране задаёт только `UpdateLayeredWindow`. Параллельный `SetWindowPos` каждый кадр не шлётся. `WM_DPICHANGED` не принимает предложенный системой прямоугольник: геометрия заново считается от якоря и DPI его монитора. `WM_DISPLAYCHANGE` делает то же.
+Only `UpdateLayeredWindow` sets the on-screen position and size. A parallel `SetWindowPos` is not sent every frame. `WM_DPICHANGED` does not accept the rectangle the system suggests: geometry is recomputed from the anchor and the DPI of its monitor. `WM_DISPLAYCHANGE` does the same.
 
-Хит-тест не включает `WS_EX_TRANSPARENT`. В `WM_NCHITTEST` точка переводится в пиксель битмапа. Дальше решает `pill_geom::hit_segment`, а не порог альфы тени:
+The hit test does not include `WS_EX_TRANSPARENT`. In `WM_NCHITTEST` the point is converted to a bitmap pixel. Then `pill_geom::hit_segment` decides, not a shadow-alpha threshold:
 
-- точка вне скруглённого тела пилюли, включая нулевую альфу полей и ненулевую альфу размытой тени, даёт `HTTRANSPARENT`;
-- точка внутри тела даёт `HTCLIENT`, даже если она попала в зазор между подписями: зазоры заранее поделены между сегментами.
+- a point outside the rounded pill body, including zero alpha in the margins and nonzero alpha of the blurred shadow, yields `HTTRANSPARENT`;
+- a point inside the body yields `HTCLIENT`, even if it landed in a gap between labels: gaps are divided between segments in advance.
 
-Тень не отнимает щелчок у текстового поля. `WM_SETCURSOR` над клиентом ставит `IDC_ARROW` и возвращает `TRUE`.
+The shadow does not take a click away from the text field. `WM_SETCURSOR` over the client sets `IDC_ARROW` and returns `TRUE`.
 
-Щелчок обрабатывается на `WM_LBUTTONDOWN`. `WM_LBUTTONDBLCLK` игнорируется, чтобы второй удар не слал второе сообщение. Правая кнопка на пилюле меню не открывает. Нажатие и отпускание на разных сегментах не отслеживаются: решение принимается в момент нажатия по сегменту под курсором.
+The click is handled on `WM_LBUTTONDOWN`. `WM_LBUTTONDBLCLK` is ignored, so the second strike does not send a second message. The right button on the pill does not open a menu. Press and release on different segments are not tracked: the decision is made at press time, for the segment under the cursor.
 
-Сборка кадра:
+Frame assembly:
 
-1. Аналитическая маска внешней пилюли (центр пикселя внутри капсулы — 255, иначе 0).
-2. Маска сдвигается на `(0, px(2))` и размывается тремя проходами разделимого box blur радиуса `px(8)`.
-3. Из маски собирается премультиплированная чёрная тень с альфой 0,20.
-4. Direct2D поверх прозрачного буфера рисует заливку, волосяную линию, капсулу и текст.
-5. Кадр пилюли кладётся поверх тени (`C over S`).
-6. Буфер сдвигается вниз на текущий подъём анимации и умножается на прозрачность появления или скрытия.
+1. An analytical mask of the outer pill (pixel center inside the capsule is 255, otherwise 0).
+2. The mask is shifted by `(0, px(2))` and blurred with three passes of a separable box blur of radius `px(8)`.
+3. A premultiplied black shadow with alpha 0.20 is built from the mask.
+4. Direct2D, over a transparent buffer, draws the fill, the hairline, the capsule, and the text.
+5. The pill frame is placed over the shadow (`C over S`).
+6. The buffer is shifted down by the current show animation rise and multiplied by the show or hide opacity.
 
-`WM_SETTINGCHANGE` со строкой `ImmersiveColorSet` обрабатывает только окно трея, чтобы два окна не красили акцент дважды.
+`WM_SETTINGCHANGE` with the string `ImmersiveColorSet` is handled only by the tray window, so the two windows do not paint the accent twice.
 
-## 7. Фокус, каретка, позиция
+## 7. Focus, caret, position
 
-UI на каждом значимом событии увеличивает поколение фокуса. Ответ UIA с чужим поколением выбрасывается.
+On every significant event the UI increments the focus generation. A UIA answer with a foreign generation is discarded.
 
-Классификация положительна, если выполнено любое условие:
+Classification is positive if any condition holds:
 
-- тип UIA — Edit (`UIA_EditControlTypeId`) или Document (`UIA_DocumentControlTypeId`);
-- тип — ComboBox (`UIA_ComboBoxControlTypeId`), и у элемента есть TextPattern, либо ValuePattern с `CurrentIsReadOnly == FALSE`;
-- на элементе есть TextPattern или TextPattern2, независимо от типа;
-- `GetGUIThreadInfo` даёт непустой `rcCaret`, либо выставлен `GUI_CARETBLINKING`, и класс `hwndCaret` — это `Edit` или имя с префиксом `RichEdit` (сравнение без регистра).
+- the UIA type is Edit (`UIA_EditControlTypeId`) or Document (`UIA_DocumentControlTypeId`);
+- the type is ComboBox (`UIA_ComboBoxControlTypeId`), and the element has TextPattern, or ValuePattern with `CurrentIsReadOnly == FALSE`;
+- the element has TextPattern or TextPattern2, regardless of type;
+- `GetGUIThreadInfo` gives a nonempty `rcCaret`, or `GUI_CARETBLINKING` is set, and the `hwndCaret` class is `Edit` or a name with the prefix `RichEdit` (case-insensitive comparison).
 
-Поле пароля остаётся Edit и не отфильтровывается по признаку пароля. Отказ ValuePattern на пароле не мешает: достаточно типа Edit.
+A password field remains Edit and is not filtered out by the password property. A ValuePattern refusal on a password does not matter: the Edit type is enough.
 
-Отрицательна классификация для Button, Hyperlink, ListItem, MenuItem, TreeItem, TabItem, рабочего стола и обычной панели без текстового паттерна. Полноэкранная игра попадает сюда сама: у неё нет текстового паттерна и нет каретки настоящего поля ввода. Отдельный список процессов игр не заводится.
+Classification is negative for Button, Hyperlink, ListItem, MenuItem, TreeItem, TabItem, the desktop, and an ordinary pane with no text pattern. A fullscreen game lands here on its own: it has no text pattern and no caret of a real input field. A separate list of game processes is not kept.
 
-Порядок проверки: сначала паттерн текста (он побеждает необычный тип), затем Edit и Document, затем редактируемый ComboBox, затем явный отрицательный тип без паттерна, затем каретка `GetGUIThreadInfo`, иначе отрицательно. Отрицательный тип без паттерна не становится текстом из-за чужого флага каретки.
+Check order: first the text pattern (it wins over an unusual type), then Edit and Document, then an editable ComboBox, then an explicit negative type with no pattern, then the `GetGUIThreadInfo` caret, otherwise negative. A negative type with no pattern does not become text because of someone else's caret flag.
 
-Конвейер позиции запускается только после положительной классификации, строго в этом порядке:
+The position pipeline runs only after a positive classification, strictly in this order:
 
-1. Если есть TextPattern2: `IUIAutomationTextPattern2::GetCaretRange`, затем `GetBoundingRectangles`. Берётся первый прямоугольник с ненулевой шириной и высотой. Прямоугольники UIA считаются физическими пикселями экрана, потому что процесс объявлен per-monitor DPI v2, и второй раз на DPI не умножаются.
-2. Иначе, если высота ограничивающего прямоугольника элемента ≤ 80 физических пикселей, якорь — этот прямоугольник. Порог 80 не масштабируется.
-3. Иначе `GetGUIThreadInfo` потока верхнего окна. `rcCaret` — клиентские координаты `hwndCaret`; в экран переводятся обе точки, `ClientToScreen` левого-верхнего и правого-нижнего угла. Непустой прямоугольник используется.
-4. Иначе пилюля ставится над `GetCursorPos`: низ тела пилюли (без тени) на `px(12)` выше точки курсора.
-5. Если классификации текста нет, пилюля скрывается. Курсор сам по себе якорем не является.
+1. If TextPattern2 is present: `IUIAutomationTextPattern2::GetCaretRange`, then `GetBoundingRectangles`. The first rectangle with nonzero width and height is used. UIA rectangles are physical screen pixels, because the process is declared per-monitor DPI v2, and they are not multiplied by DPI a second time.
+2. Otherwise, if the element bounding rectangle height is ≤ 80 physical pixels, that rectangle is the anchor. The threshold of 80 is not scaled.
+3. Otherwise `GetGUIThreadInfo` for the top-level window's thread. `rcCaret` is in `hwndCaret` client coordinates; both points are converted to screen, `ClientToScreen` of the top-left and bottom-right corners. A nonempty rectangle is used.
+4. Otherwise the pill is placed above `GetCursorPos`: the bottom of the pill body (without the shadow) is `px(12)` above the cursor point.
+5. If there is no text classification, the pill hides. The cursor by itself is not an anchor.
 
-Непустой прямоугольник каретки — ширина или высота больше нуля. Каретка шириной в один физический пиксель годится.
+A nonempty caret rectangle has width or height greater than zero. A caret one physical pixel wide is valid.
 
-Пока UIA ещё не ответила, UI может показать пилюлю раньше только по положительной каретке из `GetGUIThreadInfo` (шаги 3–4). Для Chrome и других полей, где каретка Win32 пуста, показ ждёт положительный ответ UIA. Смена переднего плана с пустой кареткой Win32 сразу запускает таймер скрытия 80 мс и не ждёт UIA: зависший провайдер игры не оставляет пилюлю на экране. Если запоздалый ответ UIA того же поколения всё же положительный, пилюля показывается сразу.
+While UIA has not answered yet, the UI may show the pill early only from a positive caret in `GetGUIThreadInfo` (steps 3–4). For Chrome and other fields where the Win32 caret is empty, showing waits for a positive UIA answer. A foreground change with an empty Win32 caret immediately starts the 80 ms hide timer and does not wait for UIA: a stuck game provider does not leave the pill on screen. If a late UIA answer of the same generation is still positive, the pill is shown immediately.
 
-Запрос к потоку UIA на фокусе и на переднем плане: сначала `GetFocusedElement`. Результат принимается, если его корень совпадает с корнем `hwnd` события. Иначе `ElementFromHandle`. На `LOCATIONCHANGE` уже классифицированного текста в очередь UIA уходит не больше одного ожидающего уточнения каретки; промежуточные события схлопываются. Прямоугольник Win32, если он есть, UI применяет сразу, не дожидаясь UIA.
+The request to the UIA thread on focus and on foreground: first `GetFocusedElement`. The result is accepted if its root matches the root of the event `hwnd`. Otherwise `ElementFromHandle`. On `LOCATIONCHANGE` of text that is already classified, at most one pending caret refinement is queued to UIA; intermediate events collapse. A Win32 rectangle, if there is one, is applied by the UI immediately, without waiting for UIA.
 
-`EVENT_OBJECT_HIDE` и `EVENT_OBJECT_DESTROY` текущего фокуса запускают таймер скрытия. `EVENT_OBJECT_LOCATIONCHANGE` скрытие не запускает. События фильтруются по текущему элементу или его `hwnd`. Позиция применяется один раз на разбор очереди, даже если за это время пришло много сдвигов.
+`EVENT_OBJECT_HIDE` and `EVENT_OBJECT_DESTROY` of the current focus start the hide timer. `EVENT_OBJECT_LOCATIONCHANGE` does not start a hide. Events are filtered by the current element or its `hwnd`. The position is applied once per queue drain, even if many moves arrived in that time.
 
-Поколение увеличивается на фокусе, переднем плане, скрытии и уничтожении, которые UI вообще рассматривает.
+The generation increments on focus, foreground, hide, and destroy events that the UI considers at all.
 
-Размещение, все величины уже в физических пикселях:
+Placement, with every quantity already in physical pixels:
 
-- По горизонтали центр тела пилюли совпадает с центром прямоугольника якоря. Для курсора центр — сама точка.
-- Зазор между низом тела пилюли, без тени, и верхом якоря — `px(8)`. Для курсора — `px(12)` над точкой, как шаг 4.
-- Прямоугольник всего окна, включая тень, зажимается в `rcWork` монитора `MonitorFromPoint(якорь, MONITOR_DEFAULTTONEAREST)` с полем `px(4)`.
-- Если над якорем окно не входит в `rcWork`, оно переворачивается под якорь: верх тела = низ якоря + `px(8)`. Для курсора верх тела = `y + px(12)`.
-- Если и так не входит, окно прижимается к ближайшему краю уже ужатой рабочей области.
-- Горизонталь зажимается так же. После равномерного уменьшения из раздела 4 окно обязано помещаться; зажим — последняя страховка.
+- Horizontally, the center of the pill body matches the center of the anchor rectangle. For the cursor, the center is the point itself.
+- The gap between the bottom of the pill body, without the shadow, and the top of the anchor is `px(8)`. For the cursor it is `px(12)` above the point, as in step 4.
+- The whole window rectangle, including the shadow, is clamped into `rcWork` of the monitor from `MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST)` with a margin of `px(4)`.
+- If the window does not fit above the anchor in `rcWork`, it flips below the anchor: top of the body = bottom of the anchor + `px(8)`. For the cursor, top of the body = `y + px(12)`.
+- If it still does not fit, the window is pressed against the nearest edge of the already inset work area.
+- The horizontal axis is clamped the same way. After the uniform shrink in section 4 the window must fit; the clamp is the last safety net.
 
-Целочисленный центр считается через пол, асимметрия в один пиксель допустима. Монитор выбирается по точке якоря до зажима, и пилюля не растягивается на два монитора.
+The integer center is computed by floor; a one-pixel asymmetry is acceptable. The monitor is chosen from the anchor point before clamping, and the pill is not stretched across two monitors.
 
-Прямоугольник элемента UIA читается через `get_CurrentBoundingRectangle`. Кэш-запрос UIA не используется.
+The UIA element rectangle is read through `get_CurrentBoundingRectangle`. A UIA cache request is not used.
 
-Таймер скрытия — `SetTimer` на 80 мс. В обработчике он сразу снимается. Это один выстрел, не период опроса. Положительная классификация снимает его до срабатывания.
+The hide timer is `SetTimer` for 80 ms. The handler kills it immediately. It is one shot, not a polling period. A positive classification kills it before it fires.
 
-## 8. Раскладки и переключение
+## 8. Layouts and switching
 
-На каждом применённом фокусе и на каждом `WM_APP_LAYOUT` UI вызывает `GetKeyboardLayoutList`: первый вызов узнаёт число, второй заполняет буфер. Три `HKL` не зашиты. Пустой список прячет пилюлю.
+On every applied focus and on every `WM_APP_LAYOUT`, the UI calls `GetKeyboardLayoutList`: the first call learns the count, the second fills the buffer. Three `HKL` values are not hard-coded. An empty list hides the pill.
 
-Активный `HKL` — `GetWindowThreadProcessId(target_hwnd)`, затем `GetKeyboardLayout(этот_поток)`. `GetKeyboardLayout(0)` для рисуемого состояния запрещён: это поток пилюли. Сравнение идёт по младшим 32 битам `HKL`. Если активного значения нет в списке, оно дописывается в конец, чтобы у капсулы был сегмент. Если `GetKeyboardLayout` не удался, активен индекс 0.
+The active `HKL` is `GetWindowThreadProcessId(target_hwnd)`, then `GetKeyboardLayout(that thread)`. `GetKeyboardLayout(0)` is forbidden for the drawn state: that is the pill's thread. Comparison uses the low 32 bits of `HKL`. If the active value is not in the list, it is appended at the end so the capsule has a segment. If `GetKeyboardLayout` fails, index 0 is active.
 
-Короткий код считает чистая функция. Рядом с ней системный адаптер в `switch_layout` делает следующее: `LANGID = LOWORD` младших 32 бит `HKL`, затем `GetLocaleInfoW(langId, LOCALE_SISO639LANGNAME)`. Пустая двухбуквенная строка заменяется чтением `LOCALE_SISO639LANGNAME2`. Страна для суффикса — `LOCALE_SISO3166CTRYNAME`. В чистую функцию уходят уже полученные строки, без типов Win32.
+A pure function computes the short code. Next to it, the system adapter in `switch_layout` does the following: `LANGID = LOWORD` of the low 32 bits of `HKL`, then `GetLocaleInfoW(langId, LOCALE_SISO639LANGNAME)`. An empty two-letter string is replaced by a read of `LOCALE_SISO639LANGNAME2`. The country for the suffix is `LOCALE_SISO3166CTRYNAME`. Already obtained strings go into the pure function, with no Win32 types.
 
-Правило кода:
+Code rule:
 
-1. ASCII приводится к верхнему регистру. Не-ASCII выбрасывается.
-2. Таблица замен: `KK` → `KZ`. Других замен нет.
-3. Пустая строка становится четырьмя шестнадцатеричными цифрами `LANGID` в верхнем регистре.
-4. Если после этого два или больше пунктов делят один код, каждому из них добавляется дефис и страна ISO 3166 в верхнем регистре.
-5. Если страны нет, вместо неё сразу младшие 32 бита `HKL`, восемь шестнадцатеричных цифр.
-6. Если код со страной всё ещё столкнулся, добавляется дефис и те же восемь цифр.
-7. Если и это столкнулось, по порядку списка добавляется `-2`, `-3` и далее. У каждого сегмента уникальная подпись.
+1. ASCII is uppercased. Non-ASCII is discarded.
+2. Replacement table: `KK` → `KZ`. There are no other replacements.
+3. An empty string becomes four hexadecimal digits of `LANGID` in uppercase.
+4. If two or more items then share one code, each of them gets a hyphen and the ISO 3166 country in uppercase.
+5. If there is no country, the low 32 bits of `HKL` are used instead, eight hexadecimal digits.
+6. If the code with the country still collided, a hyphen and the same eight digits are appended.
+7. If that still collided, `-2`, `-3`, and so on are appended in list order. Every segment has a unique label.
 
-У владельца `0x0419` → `ru` → `RU`, `0x043F` → `kk` → `KZ`, `0x0409` → `en` → `EN`. Суффикса страны у этой тройки нет. Форма `EN-US` возникает только при реальном столкновении, например у `0x0409` и `0x0809`.
+On the owner's machine `0x0419` → `ru` → `RU`, `0x043F` → `kk` → `KZ`, `0x0409` → `en` → `EN`. This trio has no country suffix. The form `EN-US` appears only on a real collision, for example `0x0409` and `0x0809`.
 
-Щелчок вызывает `switch_layout::request(target_hwnd, hkl)`. Функция проверяет `IsWindow`. Сообщение уходит верхнему окну, не контролу и не нашему `HWND`:
+A click calls `switch_layout::request(target_hwnd, hkl)`. The function checks `IsWindow`. The message goes to the top-level window, not to the control and not to our `HWND`:
 
 ```text
 PostMessage(target_hwnd, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)hkl)
 ```
 
-`ActivateKeyboardLayout` не вызывается. Успех — ненулевой результат `PostMessage`. Неуспех не меняет капсулу и не повышает целостность процесса.
+`ActivateKeyboardLayout` is not called. Success is a nonzero `PostMessage` result. Failure does not move the capsule and does not raise the process integrity.
 
-Подписка TSF на UI-потоке: `CoCreateInstance(CLSID_TF_InputProcessorProfiles, ..., CLSCTX_INPROC_SERVER)` как `ITfInputProcessorProfileMgr`, затем `ITfSource::AdviseSink` на `ITfInputProcessorProfileActivationSink`. Сток реализован через `windows::core::implement`. `OnActivated` только делает `PostMessage(WM_APP_LAYOUT)` и возвращает успех, без UIA и без Direct2D. Уже UI-обработчик читает `GetKeyboardLayout` потока запомненного `target_hwnd`. Аргумент `hkl` у `OnActivated` сам по себе на капсулу не выводится. Если `IsWindow(target_hwnd)` ложен, запускается скрытие, а раскладка нашего потока не читается.
+TSF subscription on the UI thread: `CoCreateInstance(CLSID_TF_InputProcessorProfiles, ..., CLSCTX_INPROC_SERVER)` as `ITfInputProcessorProfileMgr`, then `ITfSource::AdviseSink` on `ITfInputProcessorProfileActivationSink`. The sink is implemented through `windows::core::implement`. `OnActivated` only does `PostMessage(WM_APP_LAYOUT)` and returns success, with no UIA and no Direct2D. The UI handler then reads `GetKeyboardLayout` for the remembered `target_hwnd` thread. The `hkl` argument of `OnActivated` is not by itself applied to the capsule. If `IsWindow(target_hwnd)` is false, a hide starts, and our thread's layout is not read.
 
-Если совет TSF не установился, пилюля всё равно обновляет раскладку на следующем фокусе. Опроса взамен совета нет.
+If the TSF advise did not install, the pill still updates the layout on the next focus. There is no poll in place of the advise.
 
-Оптимистичный сдвиг после успешного `PostMessage` описан в разделе 3. Чтение внутри обработчика TSF обязательно и происходит на UI-потоке, не в колбэке хука и не через `sleep`.
+The optimistic move after a successful `PostMessage` is described in section 3. The read inside the TSF handler is mandatory and happens on the UI thread, not in the hook callback and not through `sleep`.
 
-## 9. Акцентный цвет
+## 9. Accent color
 
-Источник по порядку:
+Source, in order:
 
-1. `Windows.UI.ViewManagement.UISettings::GetColorValue(UIColorType::Accent)`. Берутся каналы R, G и B. Альфа цвета системы отбрасывается.
-2. Если вызов не удался: значение реестра `HKCU\Software\Microsoft\Windows\DWM\AccentColor`, `DWORD` в порядке `0xAABBGGRR`. Младший байт — R, следующий — G, затем B. Старший байт не используется.
-3. Если нет и реестра: запасной цвет `RGB(0x00, 0x78, 0xD4)`, чтобы капсула всё равно была залита. Это единственный запасной цвет.
+1. `Windows.UI.ViewManagement.UISettings::GetColorValue(UIColorType::Accent)`. The R, G, and B channels are taken. The system color's alpha is discarded.
+2. If the call fails: the registry value `HKCU\Software\Microsoft\Windows\DWM\AccentColor`, a `DWORD` in `0xAABBGGRR` order. The low byte is R, the next is G, then B. The high byte is not used.
+3. If the registry value is missing too: the fallback color `RGB(0x00, 0x78, 0xD4)`, so the capsule is still filled. This is the only fallback color.
 
-Экземпляр `UISettings` живёт до выхода. Подписка `ColorValuesChanged` в обработчике только шлёт `WM_APP_ACCENT`. Снятие — `RemoveColorValuesChanged` при выходе. Параллельно окно трея слушает `WM_SETTINGCHANGE`: если `lParam` — строка `ImmersiveColorSet`, цвет читается заново. Опроса акцента нет. Смена цвета перекрашивает текущий кадр без отдельной анимации и пересобирает иконку трея.
+The `UISettings` instance lives until exit. The `ColorValuesChanged` subscription only sends `WM_APP_ACCENT` from its handler. Removal is `RemoveColorValuesChanged` on exit. In parallel the tray window listens for `WM_SETTINGCHANGE`: if `lParam` is the string `ImmersiveColorSet`, the color is read again. There is no accent poll. A color change repaints the current frame with no separate animation and rebuilds the tray icon.
 
-Цвет букв на капсуле считается в `accent` на `f64`. Канал sRGB `c` в диапазоне 0..1: при `c ≤ 0.04045` линейное значение `c / 12.92`, иначе `((c + 0.055) / 1.055)^2.4`. Относительная яркость `L = 0.2126 R + 0.7152 G + 0.0722 B`. Контраст двух яркостей — `(Lсветлее + 0.05) / (Lтемнее + 0.05)`. Буквы белые, если контраст белого (`L = 1`) с акцентом больше или равен 4.5. Иначе буквы чёрные. Порог 4.5 — отношение контраста, не яркость. Выбор «у кого контраст выше» запрещён: он покрасил бы `#0078D4` в чёрный.
+Capsule letter color is computed in `accent` on `f64`. An sRGB channel `c` in the range 0..1: when `c ≤ 0.04045` the linear value is `c / 12.92`, otherwise `((c + 0.055) / 1.055)^2.4`. Relative luminance `L = 0.2126 R + 0.7152 G + 0.0722 B`. The contrast of two luminances is `(Llighter + 0.05) / (Ldarker + 0.05)`. Letters are white when the contrast of white (`L = 1`) against the accent is greater than or equal to 4.5. Otherwise the letters are black. The 4.5 threshold is a contrast ratio, not a luminance cutoff. Choosing whichever of white or black has the higher contrast is not allowed: that choice would paint `#0078D4` black.
 
-Из этого следует конкретный край: системный синий `#0078D4` имеет `L ≈ 0.182` и контраст белого ≈ 4.53, поэтому буквы белые, хотя контраст чёрного чуть выше (≈ 4.64). Тёмный акцент `#004E8C` тоже получает белые буквы. Жёлтый `#FFB900` получает чёрные: контраст белого ≈ 1.72. Чёрный акцент даёт белые буквы, белый акцент — чёрные. Неактивные подписи этот расчёт не проходят и остаются `#6B6B70`.
+A concrete edge follows: system blue `#0078D4` has `L ≈ 0.182` and a white contrast of about 4.53, so the letters are white, even though the contrast of black is slightly higher (about 4.64). Dark accent `#004E8C` also gets white letters. Yellow `#FFB900` gets black letters: the contrast of white is about 1.72. A black accent gives white letters, and a white accent gives black letters. Inactive labels do not go through this calculation and stay `#6B6B70`.
 
-## 10. Трей и автозапуск
+## 10. Tray and startup
 
-Мьютекс `Local\LngPill` создаётся `CreateMutexW` на всю жизнь процесса. `ERROR_ALREADY_EXISTS` означает немедленный выход без иконки и без окна.
+The mutex `Local\LngPill` is created with `CreateMutexW` for the life of the process. `ERROR_ALREADY_EXISTS` means an immediate exit with no icon and no window.
 
-Окно трея — скрытый `WS_POPUP` с `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, нулевого размера, не показанный. Оно принимает колбэк значка и меню. Класс `LngTray`.
+The tray window is a hidden `WS_POPUP` with `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, zero size, not shown. It receives the icon callback and the menu. Class `LngTray`.
 
-Значок ставится `Shell_NotifyIconW`: `NIM_ADD`, `uID = 1`, флаги `NIF_MESSAGE | NIF_ICON | NIF_TIP`, колбэк `WM_TRAYICON`, затем `NIM_SETVERSION` на `NOTIFYICON_VERSION_4`. Подсказка — «Раскладка у каретки».
+The icon is added with `Shell_NotifyIconW`: `NIM_ADD`, `uID = 1`, flags `NIF_MESSAGE | NIF_ICON | NIF_TIP`, callback `WM_TRAYICON`, then `NIM_SETVERSION` to `NOTIFYICON_VERSION_4`. The tooltip is "Layout at the caret".
 
-Иконка 16×16 и 32×32 собирается в рантайме: светлый скруглённый силуэт `#F4F4F5` и меньшая капсула текущего акцента, без букв, через DIB и `CreateIconIndirect`. При смене акцента иконка заменяется (`NIM_MODIFY`, старый `HICON` уничтожается). Если собрать иконку не удалось, берётся `LoadIconW(NULL, IDI_APPLICATION)`, чтобы пункт выхода всё равно существовал.
+The 16×16 and 32×32 icon is built at runtime: a light rounded silhouette `#F4F4F5` and a smaller capsule of the current accent, with no letters, through a DIB and `CreateIconIndirect`. On an accent change the icon is replaced (`NIM_MODIFY`, the old `HICON` is destroyed). If the icon cannot be built, `LoadIconW(NULL, IDI_APPLICATION)` is used, so the quit item still exists.
 
-Если `NIM_ADD` не удался, процесс не завершается: пилюля работает, а значок добавляется снова по широковещательному `RegisterWindowMessageW("TaskbarCreated")` и ещё один раз на первом `EVENT_SYSTEM_FOREGROUND`, если значка всё ещё нет. Периодического повтора нет. Тот же `TaskbarCreated` восстанавливает значок после перезапуска оболочки.
+If `NIM_ADD` fails, the process does not exit: the pill works, and the icon is added again on the broadcast `RegisterWindowMessageW("TaskbarCreated")` and once more on the first `EVENT_SYSTEM_FOREGROUND` if the icon is still missing. There is no periodic retry. The same `TaskbarCreated` restores the icon after Explorer restarts.
 
-Меню из трёх пунктов, других пунктов и окна настроек нет:
+A menu of three entries, with no other items and no settings window:
 
-- «Запускать при входе» — отмечаемый;
-- разделитель;
-- «Выход».
+- "Run at startup" — checkable;
+- a separator;
+- "Quit".
 
-Меню открывают `NIN_SELECT`, `NIN_KEYSELECT` и `WM_CONTEXTMENU`. Координаты берутся из `lParam` колбэка. Если точка в нижней половине `rcWork`, у меню `TPM_BOTTOMALIGN`, иначе `TPM_TOPALIGN`. Если точка в правой половине, `TPM_RIGHTALIGN`, иначе `TPM_LEFTALIGN`. Сразу перед `TrackPopupMenu` разрешён единственный `SetForegroundWindow`, и только на окно трея; сразу после — `PostMessage(WM_NULL)`. На пилюлю и ради смены раскладки этот вызов по-прежнему запрещён.
+`NIN_SELECT`, `NIN_KEYSELECT`, and `WM_CONTEXTMENU` open the menu. Coordinates come from the callback `lParam`. If the point is in the lower half of `rcWork`, the menu uses `TPM_BOTTOMALIGN`, otherwise `TPM_TOPALIGN`. If the point is in the right half, `TPM_RIGHTALIGN`, otherwise `TPM_LEFTALIGN`. Immediately before `TrackPopupMenu` the only allowed `SetForegroundWindow` is permitted, and only on the tray window; immediately after, `PostMessage(WM_NULL)`. That call stays forbidden on the pill and for a layout change.
 
-Автозапуск: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, имя значения `Lng`, тип `REG_SZ`. Данные — путь exe из `GetModuleFileNameW` в кавычках. Пока пользователь не отметил пункт, значение не создаётся, в том числе при первом запуске. Галочка стоит только если значение есть и после снятия одной пары кавычек путь совпадает с текущим exe без учёта регистра. Включение перезаписывает значение текущим путём. Выключение удаляет значение `RegDeleteValueW`.
+Run at startup: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value name `Lng`, type `REG_SZ`. The data is the exe path from `GetModuleFileNameW` in quotes. Until the user checks the item, the value is not created, including on the first launch. The check mark is present only if the value exists and, after one pair of quotes is removed, the path matches the current exe case-insensitively. Turning it on overwrites the value with the current path. Turning it off deletes the value with `RegDeleteValueW`.
 
-«Выход» выполняет порядок остановки из раздела 5.
+"Quit" runs the shutdown order from section 5.
 
-На входе в систему процесс молчит, пока фокус не окажется в тексте.
+At sign-in the process stays silent until focus is in text.
 
-## 11. Чистая логика и тесты
+## 11. Pure logic and tests
 
-`layout_codes`, `pill_geom` и `accent` не импортируют `windows` и проверяются `cargo test`. Ниже подписи, которые реализация обязана покрыть. Ожидаемые значения — часть контракта.
+`layout_codes`, `pill_geom`, and `accent` do not import `windows` and are checked with `cargo test`. The signatures below are ones the implementation must cover. The expected values are part of the contract.
 
 `layout_codes`:
 
@@ -392,23 +391,23 @@ pub fn assign_labels(items: &[LayoutIn]) -> Vec<LayoutLabel>;
 pub fn click_target(clicked: usize, active: usize) -> Option<usize>;
 ```
 
-`click_target` возвращает `None`, если индексы равны, иначе `Some(clicked)`.
+`click_target` returns `None` when the indices are equal, otherwise `Some(clicked)`.
 
-Тесты `assign_labels`:
+`assign_labels` tests:
 
-| Вход | Ожидание |
+| Input | Expected |
 | --- | --- |
-| один `0x0419`, `iso639 = ru` | `RU` |
-| один `0x043F`, `iso639 = kk` | `KZ` |
-| один `0x0409`, `iso639 = en` | `EN` |
-| тройка владельца в порядке `0x0419`, `0x043F`, `0x0409` | `RU`, `KZ`, `EN` без суффиксов |
-| `0x0409` / `US` и `0x0809` / `GB`, оба `en` | `EN-US`, `EN-GB` |
-| один `en` без пары | `EN`, страна не добавляется |
-| `iso639` пустой, `lang = 0x043F` | `043F` |
-| два одинаковых `en` / `US` с разными `hkl_low` `0x00000409` и `0x00010409` | `EN-US-00000409` и `EN-US-00010409` |
-| пустой `iso3166` при столкновении `en` | суффикс из восьми цифр `HKL`, без выдуманной страны |
+| one `0x0419`, `iso639 = ru` | `RU` |
+| one `0x043F`, `iso639 = kk` | `KZ` |
+| one `0x0409`, `iso639 = en` | `EN` |
+| the owner's trio in order `0x0419`, `0x043F`, `0x0409` | `RU`, `KZ`, `EN` with no suffixes |
+| `0x0409` / `US` and `0x0809` / `GB`, both `en` | `EN-US`, `EN-GB` |
+| one `en` with no pair | `EN`, the country is not added |
+| empty `iso639`, `lang = 0x043F` | `043F` |
+| two identical `en` / `US` with different `hkl_low` `0x00000409` and `0x00010409` | `EN-US-00000409` and `EN-US-00010409` |
+| empty `iso3166` on an `en` collision | a suffix of eight `HKL` digits, with no invented country |
 
-Регистр входного `kk` и `KK` оба дают `KZ`. Порядок результата равен порядку входа.
+Input case `kk` and `KK` both yield `KZ`. The result order equals the input order.
 
 `accent`:
 
@@ -420,9 +419,9 @@ pub fn relative_luminance(rgb: Rgb) -> f64;
 pub fn capsule_text_is_black(rgb: Rgb) -> bool;
 ```
 
-Тесты разбора `DWORD`: `0x000000FF` → `(255, 0, 0)`; `0x0000FF00` → `(0, 255, 0)`; `0x00FF0000` → `(0, 0, 255)`; `0xA1B2C3D4` → `(0xD4, 0xC3, 0xB2)`, старший байт `0xA1` никуда не попадает.
+`DWORD` parsing tests: `0x000000FF` → `(255, 0, 0)`; `0x0000FF00` → `(0, 255, 0)`; `0x00FF0000` → `(0, 0, 255)`; `0xA1B2C3D4` → `(0xD4, 0xC3, 0xB2)`, and the high byte `0xA1` goes nowhere.
 
-Тесты букв: `(0, 78, 140)` → белые (`capsule_text_is_black` ложь); `(255, 185, 0)` → чёрные; `(0, 120, 212)` → белые, потому что контраст белого ≈ 4.53 и порог пройден, хотя контраст чёрного чуть выше; `(0, 0, 0)` → белые; `(255, 255, 255)` → чёрные. Порог — контраст белого ≥ 4.5. Литерал яркости `0.179` и сравнение «чей контраст больше» в эту функцию не входят.
+Letter tests: `(0, 78, 140)` → white (`capsule_text_is_black` is false); `(255, 185, 0)` → black; `(0, 120, 212)` → white, because the contrast of white is about 4.53 and the threshold is met, even though the contrast of black is slightly higher; `(0, 0, 0)` → white; `(255, 255, 255)` → black. The threshold is the contrast of white ≥ 4.5. The luminance literal `0.179` and a "whose contrast is greater" comparison do not belong in this function.
 
 `pill_geom`:
 
@@ -449,77 +448,77 @@ pub fn hit_segment(x: i32, y: i32, pill: Rect, segs: &[HitSeg]) -> Option<usize>
 
 `ease_out_cubic(0) = 0`, `ease_out_cubic(1) = 1`, `ease_out_cubic(0.5) = 0.875`. `px(32, 96) = 32`, `px(32, 144) = 48`, `px(1, 144) = 2`.
 
-`place` на рабочей области `(0, 0, 1920, 1080)`, поле зажима уже передано как ужатый прямоугольник `(4, 4, 1912, 1072)`, тело `120×32`, тень 12, окно `144×56`:
+`place` on a work area `(0, 0, 1920, 1080)`, with the clamp field already passed as the inset rectangle `(4, 4, 1912, 1072)`, body `120×32`, shadow 12, window `144×56`:
 
-| Якорь | gap | Курсор | Левый верх окна |
+| Anchor | gap | Cursor | Window top-left |
 | --- | --- | --- | --- |
-| `(500, 400, 2, 18)` | 8 | нет | `(429, 348)` |
-| `(500, 10, 2, 18)` | 8 | нет | `(429, 24)` — над полем не вошло, переворот под якорь |
-| `(100, 30, 0, 0)` | 12 | да | `(28, 30)` — над точкой не вошло, переворот под курсор |
-| центр якоря по x = 1900, якорь `(1899, 400, 2, 18)` | 8 | нет | x прижат к `1916 - 144 = 1772`, y как у свободного размещения сверху |
+| `(500, 400, 2, 18)` | 8 | no | `(429, 348)` |
+| `(500, 10, 2, 18)` | 8 | no | `(429, 24)` — it did not fit above, flip under the anchor |
+| `(100, 30, 0, 0)` | 12 | yes | `(28, 30)` — it did not fit above the point, flip under the cursor |
+| anchor center x = 1900, anchor `(1899, 400, 2, 18)` | 8 | no | x pressed to `1916 - 144 = 1772`, y as in the free placement above |
 
-Граница капсулы входит в попадание. Для тела `(12, 12, 92, 32)` и сегментов с границей `x = 58` (середина зазора между коробками 40 и 40 при внешнем отступе 3): точка `(0, 20)` → `None`; `(20, 28)` → `Some(0)`; `(70, 28)` → `Some(1)`; угол ограничивающего прямоугольника `(12, 12)` лежит вне радиуса и даёт `None`; верх левого колпачка на расстоянии ровно радиуса входит в сегмент 0.
+The capsule boundary counts as a hit. For a body `(12, 12, 92, 32)` and segments with the boundary `x = 58` (the middle of the gap between boxes of 40 and 40 with an outer margin of 3): point `(0, 20)` → `None`; `(20, 28)` → `Some(0)`; `(70, 28)` → `Some(1)`; the bounding-rectangle corner `(12, 12)` lies outside the radius and yields `None`; the top of the left cap at a distance of exactly the radius is inside segment 0.
 
-`present`, `focus_track`, `switch_layout` и `tray` этими тестами не подменяются. Их проверка — ручная приёмка.
+`present`, `focus_track`, `switch_layout`, and `tray` are not substituted by these tests. Their check is manual acceptance.
 
-## 12. Бюджет
+## 12. Budget
 
-Цель рабочего набора после простоя — около 5–10 МБ. Это не лимитер: в процессе нет сторожа памяти, нет перезапуска по порогу и нет собственного аллокатора. Проверка одна: релизная сборка с профилем из раздела 5, диспетчер задач, частный рабочий набор, примерно через 10 с после старта, когда фокус не в тексте и таймер анимации снят.
+The working-set target after idle is about 5–10 MB. This is not a limiter: the process has no memory watchdog, no restart on a threshold, and no custom allocator. The check is one: a release build with the profile from section 5, Task Manager, private working set, about 10 s after start, when focus is not in text and the animation timer has been killed.
 
-Чтобы в цель попасть, бинарник не тянет мега-фичу `Win32`, не рисует через WebView и не держит кэш кадров. Одновременно живы один битмап пилюли текущего размера и иконка трея. Пока анимация не идёт и каретка не двигается, `KillTimer` уже вызван, оба потока стоят в `GetMessage`, и процессорное время этого процесса около нуля.
+To land in the target, the binary does not pull in the `Win32` mega feature, does not draw through WebView, and does not keep a frame cache. One pill bitmap of the current size and the tray icon are alive at the same time. While no animation is running and the caret is not moving, `KillTimer` has already been called, both threads sit in `GetMessage`, and this process's CPU time is about zero.
 
-Зависший вызов UIA не крутит цикл на UI-потоке. Он может задержать только следующий запрос классификации. Это описано в рисках, и под него не добавляется третий поток.
+A stuck UIA call does not spin the loop on the UI thread. It can delay only the next classification request. That is described in the risks, and a third thread is not added for it.
 
-## 13. Приёмка
+## 13. Acceptance
 
-Владелец проверяет релизную сборку вручную. Каждый пункт либо проходит, либо совпадает с явно принятым ограничением раздела 14.
+The owner checks the release build by hand. Each item either passes or matches an explicitly accepted limitation in section 14.
 
-- Notepad: фокус в тексте показывает пилюлю над кареткой. Пилюля остаётся, пока фокус в поле, а не вспыхивает и не гаснет.
-- Адресная строка Chrome и поле ввода на странице показывают пилюлю. Щелчок по другому коду меняет раскладку этого окна Chrome.
-- Одно приложение на Electron, VS Code или Telegram: пилюля у текстового поля, щелчок меняет раскладку этого окна и не меняет раскладку соседнего окна Notepad.
-- Следующий набранный символ приходит уже в новой раскладке. Каретка остаётся в том же поле, фокус не уезжает на пилюлю.
-- Щелчок по уже активному коду ничего не меняет.
-- Win+Space меняет раскладку поля и капсулу на пилюле, без перезапуска утилиты.
-- Щелчок по рабочему столу и по кнопке прячет пилюлю. На кнопке и на пустом рабочем столе она не появляется у курсора.
-- Поле пароля показывает пилюлю.
-- У левого, правого, верхнего и нижнего края монитора, и у панели задач, видна вся пилюля вместе с тенью, без обрезки пополам.
-- Смена акцента Windows перекрашивает капсулу без перезапуска.
-- Светлый акцент, например жёлтый `#FFB900`, даёт чёрные буквы на капсуле. Синий `#0078D4` даёт белые буквы: контраст белого около 4.53. Тёмный акцент `#004E8C` тоже даёт белые буквы.
-- Неактивные коды серые, без своей капсулы. Флагов, полных имён и иконок нет.
-- Alt+Tab и панель задач не содержат пилюлю.
-- Второй запуск не добавляет вторую иконку трея.
-- Казахская раскладка подписана `KZ`. Русская — `RU`, английская — `EN`.
-- Win+Space и Alt+Shift продолжают работать как системные и не переопределены утилитой.
-- После простоя релизный процесс в диспетчере задач лежит около 5–10 МБ.
+- Notepad: focus in text shows the pill above the caret. The pill stays while focus is in the field; it does not flash and go out.
+- The Chrome address bar and a page input field show the pill. A click on another code changes the layout of that Chrome window.
+- One Electron app, VS Code, or Telegram: the pill is at the text field, a click changes that window's layout and does not change the layout of a neighboring Notepad window.
+- The next typed character arrives already in the new layout. The caret stays in the same field, and focus does not move to the pill.
+- A click on the already active code changes nothing.
+- Win+Space changes the field's layout and the capsule on the pill, without restarting the utility.
+- A click on the desktop and on a button hides the pill. On a button and on the empty desktop it does not appear at the cursor.
+- A password field shows the pill.
+- At the left, right, top, and bottom edges of the monitor, and at the taskbar, the whole pill is visible together with its shadow, with no half clipping.
+- Changing the Windows accent recolors the capsule without a restart.
+- A light accent, for example yellow `#FFB900`, gives black letters on the capsule. Blue `#0078D4` gives white letters: the contrast of white is about 4.53. Dark accent `#004E8C` also gives white letters.
+- Inactive codes are gray, with no capsule of their own. There are no flags, full names, or icons.
+- Alt+Tab and the taskbar do not contain the pill.
+- A second launch does not add a second tray icon.
+- The Kazakh layout is labeled `KZ`. Russian is `RU`, English is `EN`.
+- Win+Space and Alt+Shift keep working as system shortcuts and are not redefined by the utility.
+- After idle, the release process in Task Manager sits around 5–10 MB.
 
-Если Chrome или другое окно Chromium не сменило раскладку, это сверяется с первым риском, а не чинится внедрением ввода.
+If Chrome or another Chromium window did not change layout, that is checked against the first risk, and it is not fixed by injecting input.
 
-## 14. Риски
+## 14. Risks
 
-Окна Chromium и часть окон Electron принимают `WM_INPUTLANGCHANGEREQUEST` и ничего не делают. Окно с более высокой целостностью молча отбрасывает `PostMessage` от нашего среднего процесса из-за UIPI. Если `PostMessage` вернул ошибку, капсула остаётся на старом сегменте. Если сообщение ушло, но раскладка потока не изменилась, чтение `GetKeyboardLayout` после TSF возвращает капсулу назад. `SendInput`, смена фокуса и манифест администратора для этого обхода не используются.
+Chromium windows and some Electron windows accept `WM_INPUTLANGCHANGEREQUEST` and do nothing. A window at higher integrity silently drops `PostMessage` from our medium process because of UIPI. If `PostMessage` returned an error, the capsule stays on the old segment. If the message was delivered but the thread layout did not change, the `GetKeyboardLayout` read after TSF moves the capsule back. `SendInput`, a focus change, and an administrator manifest are not used to work around this.
 
-У части своих контролов UIA не даёт прямоугольник каретки. Тогда, и только если элемент уже признан текстом, якорь берётся из однострочного прямоугольника, затем из `rcCaret`, и лишь потом из точки курсора на `px(12)` выше. Отрицательная классификация к курсору не прилипает: рабочий стол, кнопка и игра остаются без пилюли. Зависший провайдер UIA не блокирует UI-поток; пилюля при пустой каретке Win32 скрывается по таймеру 80 мс, а поздний ответ применяется только к тому же поколению фокуса.
+For some controls of our own, UIA does not give a caret rectangle. Then, and only if the element is already recognized as text, the anchor is taken from the single-line rectangle, then from `rcCaret`, and only then from the cursor point `px(12)` above. A negative classification does not stick to the cursor: the desktop, a button, and a game stay without a pill. A stuck UIA provider does not block the UI thread; with an empty Win32 caret the pill hides on the 80 ms timer, and a late answer is applied only to the same focus generation.
 
-`EVENT_OBJECT_LOCATIONCHANGE` приходит часто и не только от нашего поля. Колбэк пропускает чужие `hwnd` и оставляет не больше одной ожидающей точки плюс флаг `OBJID_CARET`. UI применяет последнюю позицию один раз за разбор очереди, а поток UIA не копит промежуточные запросы. Цикла опроса и постоянного таймера из-за этого события нет.
+`EVENT_OBJECT_LOCATIONCHANGE` arrives often and not only from our field. The callback skips foreign `hwnd` values and keeps at most one pending point plus an `OBJID_CARET` flag. The UI applies the latest position once per queue drain, and the UIA thread does not accumulate intermediate requests. There is no polling loop and no permanent timer because of this event.
 
-Бюджет 5–10 МБ — цель проверки, а не поведение в рантайме. Один взгляд на релиз в диспетчере задач после простоя достаточен. Код не завершает процесс, не отключает пилюлю и не сбрасывает кэш по порогу памяти. Если цифра выше цели, урезаются зависимости и число живых битмапов, а не сценарий пользователя.
+The 5–10 MB budget is an acceptance target, not runtime behavior. One look at the release build in Task Manager after idle is enough. The code does not exit the process, disable the pill, or drop a cache on a memory threshold. If the number is above the target, dependencies and the number of live bitmaps are cut, not the user scenario.
 
-## 15. Не делаем
+## 15. Out of scope
 
-- Не встраиваем WebView, Electron, WPF, WinUI и Tauri.
-- Не меняем раскладку глобально и не вызываем `ActivateKeyboardLayout` в своём потоке.
-- Не вызываем `SendInput`, `keybd_event`, `AttachThreadInput`, `SetFocus` и `SetForegroundWindow`, чтобы переключить раскладку или нажать на пилюлю. Единственный `SetForegroundWindow` — на окно трея непосредственно перед его меню.
-- Не регистрируем и не отменяем Win+Space и Alt+Shift.
-- Не рисуем флаги, полные имена языков и иконки языков на пилюле.
-- Не красим хром пилюли в тёмную тему Windows.
-- Не делаем окно настроек, кроме одного пункта автозапуска и пункта «Выход».
-- Не пишем значение `Run` при первом запуске без явной галочки.
-- Не отправляем телеметрию, не открываем сеть, не обновляемся сами.
-- Не требуем администратора и не поднимаем целостность ради чужого окна.
-- Не используем цветовой ключ, `WS_EX_TRANSPARENT` и `CS_DROPSHADOW`.
-- Не показываем консоль.
-- Не прячем пилюлю на поле пароля.
-- Не зашиваем список из трёх `HKL` и не обрезаем список до трёх.
-- Не опрашиваем фокус и раскладку циклом со сном.
-- Не ведём блоклист игр и полноэкранных приложений.
-- Не ставим свой panic-hook.
+- Do not embed WebView, Electron, WPF, WinUI, or Tauri.
+- Do not change the layout globally and do not call `ActivateKeyboardLayout` on our thread.
+- Do not call `SendInput`, `keybd_event`, `AttachThreadInput`, `SetFocus`, or `SetForegroundWindow` to switch the layout or to click the pill. The only `SetForegroundWindow` is on the tray window immediately before its menu.
+- Do not register or cancel Win+Space and Alt+Shift.
+- Do not draw flags, full language names, or language icons on the pill.
+- Do not paint the pill chrome in the Windows dark theme.
+- Do not make a settings window, other than the one run-at-startup item and the "Quit" item.
+- Do not write the `Run` value on first launch without an explicit check.
+- Do not send telemetry, do not open the network, and do not update ourselves.
+- Do not require administrator and do not raise integrity for someone else's window.
+- Do not use a color key, `WS_EX_TRANSPARENT`, or `CS_DROPSHADOW`.
+- Do not show a console.
+- Do not hide the pill on a password field.
+- Do not hard-code a list of three `HKL` values and do not trim the list to three.
+- Do not poll focus and layout in a loop with sleep.
+- Do not keep a blocklist of games and fullscreen applications.
+- Do not install a custom panic hook.

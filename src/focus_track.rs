@@ -27,7 +27,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetCursorPos, GetGUIThreadInfo, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsChild, KillTimer, PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer,
+    GetWindowThreadProcessId, IsChild, IsWindow, KillTimer, PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer,
     ES_PASSWORD, ES_READONLY, GA_ROOT, GUI_CARETBLINKING, GUITHREADINFO, GWL_STYLE, OBJID_CARET, OBJID_CLIENT, OBJID_WINDOW,
     EVENT_OBJECT_INVOKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_SYSTEM_FOREGROUND, MSG, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
@@ -336,21 +336,24 @@ fn apply_batch(items: VecDeque<Queued>, moved: Option<Moved>) -> bool {
 fn on_focus(hwnd: isize, _foreground: bool) {
     let window = hwnd_from(hwnd);
     let root = ancestor_root(window);
-    // An outgoing queued WinEvent must not replace the current foreground target.
-    if gui_thread(0).is_some_and(|info| !info.hwndActive.0.is_null() && ancestor_root(info.hwndActive) != root) { return; }
+    // A WinEvent identifies what emitted the notification, not necessarily
+    // the input window. A late notification from an unrelated sibling or an
+    // outgoing window cannot supersede the live foreground queue's focus.
+    let Some(input) = foreground_input(root) else {
+        let _ = observation_owner(); // revoke any witness that really lost native focus
+        return;
+    };
+    if !event_can_describe_input(hwnd, root.0 as isize, Some(input.0 as isize)) {
+        let _ = observation_owner();
+        return;
+    }
     present::cancel_interaction();
     RECOVERY_SINCE.store(0, Ordering::Release);
     let generation = GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     TEXT_KNOWN.store(false, Ordering::Release);
-    FOCUS_HWND.store(hwnd, Ordering::Release);
+    FOCUS_HWND.store(input.0 as isize, Ordering::Release);
     switch_layout::remember_target(root);
-    let expected = foreground_input(root);
     if observation_owner().is_none() { drop_witness(); }
-    if !event_can_describe_input(hwnd, root.0 as isize, expected.map(|i| i.0 as isize)) {
-        cancel_pending();
-        arm_hide(false);
-        return;
-    }
     let caret = read_caret(root);
     if caret.positive {
         place_caret_or_cursor(&caret, generation);
@@ -485,13 +488,16 @@ fn reveal(anchor: Rect, cursor: bool, generation: u64) {
 }
 
 pub fn foreground_input(root: HWND) -> Option<HWND> {
-    let info = gui_thread(0)?;
-    if info.hwndFocus.0.is_null() || info.hwndActive.0.is_null()
-        || ancestor_root(info.hwndFocus) != root || ancestor_root(info.hwndActive) != root
-    {
-        return None;
-    }
-    Some(info.hwndFocus)
+    focus_in_root(root, &gui_thread(0)?)
+}
+
+fn focus_in_root(root: HWND, info: &GUITHREADINFO) -> Option<HWND> {
+    // Thread zero already selects the foreground input queue. An owned
+    // popup/transition can report a different (or empty) hwndActive; the
+    // live focused HWND, not the active caption window, owns text input.
+    (!root.0.is_null() && !info.hwndFocus.0.is_null()
+        && unsafe { IsWindow(Some(info.hwndFocus)) }.as_bool()
+        && ancestor_root(info.hwndFocus) == root).then_some(info.hwndFocus)
 }
 
 pub fn reveal_after_layout(owner: switch_layout::FocusOwner, input: HWND) {
@@ -568,8 +574,13 @@ fn same_focus(hwnd: isize) -> bool {
     foreground_input(target).is_some_and(|input| input.0 as isize == hwnd)
 }
 
+fn native_related(a: HWND, b: HWND) -> bool {
+    !a.0.is_null() && !b.0.is_null()
+        && (a == b || unsafe { IsChild(a, b).as_bool() || IsChild(b, a).as_bool() })
+}
+
 fn event_can_describe_input(event: isize, root: isize, focused: Option<isize>) -> bool {
-    root != 0 && focused.is_some_and(|input| event == root || event == input)
+    root != 0 && focused.is_some_and(|input| event == root || native_related(hwnd_from(event), hwnd_from(input)))
 }
 
 fn read_caret(root: HWND) -> CaretRead {
@@ -588,11 +599,15 @@ fn read_caret(root: HWND) -> CaretRead {
     let Some(info) = gui_thread(thread) else {
         return empty;
     };
+    classify_native_caret(input, &info)
+}
+
+fn classify_native_caret(input: HWND, info: &GUITHREADINFO) -> CaretRead {
     if !native_caret_matches(input, info.hwndFocus, info.hwndCaret) || !class_matches(input)
         || unsafe { GetWindowLongPtrW(input, GWL_STYLE) } & ES_READONLY as isize != 0 {
-        return empty;
+        return CaretRead { positive: false, rect: None };
     }
-    let rect = screen_caret(&info);
+    let rect = screen_caret(info);
     let blinking = info.flags.contains(GUI_CARETBLINKING);
     CaretRead {
         positive: rect.is_some() || blinking,
@@ -1006,8 +1021,7 @@ fn resolve(auto: &IUIAutomation, job: &Job) -> UiaPod {
         || (job.external_focus != 0 && job.external_focus != pod.input) { return pod; }
     let Ok(element) = (unsafe { auto.GetFocusedElement() }) else { return pod; };
     let host = hwnd_from(element_host(auto, &element));
-    if host.0.is_null() || ancestor_root(host) != root
-        || (host != input && !unsafe { IsChild(host, input) }.as_bool()) { return pod; }
+    if !native_related(host, input) || ancestor_root(host) != root { return pod; }
     let external = job.external_focus != 0;
     let (verdict, rect) = classify(auto, &element, external);
     let rect = if external && explicit_password(&element) != Some(false) { None } else { rect };
@@ -1247,6 +1261,76 @@ use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, Tra
 #[cfg(test)]
 mod tests {
     use super::{external_reveal_allowed, first_positive, hide_due, hwnd_from, nearest_native_root, supersedes};
+
+    #[test]
+    fn isolated_native_edit_path_never_uses_a_sibling_button_caret() {
+        use super::*;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HANDLE, HINSTANCE};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateCaret, CreateWindowExW, DestroyWindow, SetCaretPos, ShowWindow,
+            SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateDesktopW(name: PCWSTR, device: PCWSTR, mode: *mut c_void, flags: u32,
+                access: u32, attributes: *mut c_void) -> HANDLE;
+            fn SetThreadDesktop(desktop: HANDLE) -> BOOL;
+            fn CloseDesktop(desktop: HANDLE) -> BOOL;
+        }
+        let name: Vec<u16> = format!("LngNativeFixture_{}", std::process::id())
+            .encode_utf16().chain(Some(0)).collect();
+        let desktop = unsafe {
+            CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), std::ptr::null_mut(),
+                0, 0x01ff, std::ptr::null_mut())
+        };
+        assert!(!desktop.0.is_null(), "create data-free test desktop");
+        let raw = desktop.0 as usize;
+        let result = std::thread::spawn(move || unsafe {
+            assert!(SetThreadDesktop(HANDLE(raw as *mut c_void)).as_bool());
+            let instance = HINSTANCE(GetModuleHandleW(PCWSTR::null()).unwrap().0);
+            let create = |class, parent, style, y| CreateWindowExW(
+                WINDOW_EX_STYLE(0), class, w!(""), style, 12, y, 260, 120,
+                parent, None, Some(instance), None,
+            ).unwrap();
+            let root = create(w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0);
+            let host = create(w!("STATIC"), Some(root), WS_CHILD | WS_VISIBLE, 2);
+            let edit = create(w!("EDIT"), Some(host), WS_CHILD | WS_VISIBLE, 0);
+            let multi = create(w!("EDIT"), Some(host), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(4), 35);
+            let button = create(w!("BUTTON"), Some(host), WS_CHILD | WS_VISIBLE, 70);
+            let _ = ShowWindow(root, SW_SHOW);
+            let _ = SetActiveWindow(root);
+            for field in [edit, multi] {
+                let _ = SetFocus(Some(field));
+                let own = gui_thread(GetCurrentThreadId()).unwrap();
+                assert_eq!(own.hwndFocus, field);
+                assert_eq!(own.hwndCaret, field);
+                assert!(event_can_describe_input(host.0 as isize, root.0 as isize, Some(field.0 as isize)));
+                assert!(event_can_describe_input(field.0 as isize, root.0 as isize, Some(host.0 as isize)));
+                assert!(!event_can_describe_input(button.0 as isize, root.0 as isize, Some(field.0 as isize)));
+                assert_eq!(focus_in_root(root, &own), Some(field));
+                assert_eq!(focus_in_root(root, &GUITHREADINFO { hwndActive: HWND::default(), ..own }), Some(field));
+                assert_eq!(focus_in_root(button, &own), None);
+                let proof = classify_native_caret(field, &own);
+                assert!(proof.positive && proof.rect.is_some(), "real empty edit gets real caret geometry");
+            }
+            let _ = SetFocus(Some(button));
+            // Recreate a lingering but real HWND caret under the same container.
+            CreateCaret(edit, None, 1, 15).unwrap();
+            SetCaretPos(4, 4).unwrap();
+            let own = gui_thread(GetCurrentThreadId()).unwrap();
+            assert_eq!(own.hwndFocus, button);
+            assert_eq!(own.hwndCaret, edit);
+            assert!(!classify_native_caret(button, &own).positive);
+            assert!(!classify_native_caret(edit, &own).positive);
+            DestroyWindow(root).unwrap();
+        }).join();
+        unsafe { let _ = CloseDesktop(desktop); }
+        result.unwrap();
+    }
 
     #[test]
     fn action_surfaces_never_win_even_with_text_and_stale_caret() {

@@ -30,7 +30,10 @@ use crate::tray;
 
 pub const WM_APP_LAYOUT: u32 = WM_APP + 3;
 
-const SAMPLE_MS: u32 = 80;
+// Faster fallback detection while the exact foreground input witness lives.
+// Keep the independent 45 ms validation window; do not accelerate by
+// trusting one TSF event or one possibly stale HKL.
+const SAMPLE_MS: u32 = 24;
 const STABLE_FOR: Duration = Duration::from_millis(45);
 const CLICK_GRACE: Duration = Duration::from_millis(480);
 
@@ -245,6 +248,10 @@ pub fn stop_watching() {
     }
 }
 
+fn observation_matches(saved: &Saved, owner: FocusOwner, input: InputTarget) -> bool {
+    saved.owner.hwnd == owner.hwnd && saved.input.is_none_or(|seen| seen == input)
+}
+
 pub fn on_layout_msg() {
     let Some(owner) = focus_track::observation_owner() else {
         return;
@@ -256,16 +263,13 @@ pub fn on_layout_msg() {
     let Ok(mut stored) = LAYOUTS.lock() else {
         return;
     };
-    let Some(saved) = stored.as_mut().filter(|s| s.owner.hwnd == owner.hwnd) else {
-        return;
-    };
     // Native focus can move before the corresponding WinEvent is drained.
     // Do not sample a different HWND/thread against an older caret generation.
     // None is only possible when the initial focus query was unavailable;
     // bind it as a fresh baseline, never an external-layout event.
-    if saved.input.is_some_and(|previous| previous != input) {
+    let Some(saved) = stored.as_mut().filter(|s| observation_matches(s, owner, input)) else {
         return;
-    }
+    };
     let unbound = saved.input.is_none();
     let mut sync = saved.sync;
     let event = sync.observe(actual.map(hkl_low), Instant::now());
@@ -590,6 +594,31 @@ mod tests {
         assert_eq!(sync.observe(Some(3), poll), LayoutEvent::Unchanged);
         assert_eq!(sync.observe(Some(3), poll + STABLE_FOR), LayoutEvent::External);
         assert_eq!(sync.observe(Some(3), poll + STABLE_FOR), LayoutEvent::Unchanged);
+    }
+
+    #[test]
+    fn focused_external_change_starts_motion_on_the_first_stable_faster_sample() {
+        let now = Instant::now();
+        let step = Duration::from_millis(u64::from(SAMPLE_MS));
+        let owner = FocusOwner { hwnd: 10, epoch: 7 };
+        let input = InputTarget { focus: 11, thread: 12 };
+        let sync = LayoutSync { observed: Some(1), ..LayoutSync::default() };
+        let mut saved = layout_snapshot(owner, Some(input), vec![hkl(1), hkl(2), hkl(3)], Some(hkl(1)), sync).unwrap();
+        assert!(observation_matches(&saved, owner, input));
+        assert!(!observation_matches(&saved, FocusOwner { hwnd: 42, ..owner }, input));
+        assert!(!observation_matches(&saved, owner, InputTarget { focus: 13, ..input }));
+        assert!(!observation_matches(&saved, owner, InputTarget { thread: 14, ..input }));
+        // An isolated stale report and a missing sample cannot start motion.
+        assert_eq!(saved.sync.observe(Some(3), now), LayoutEvent::Unchanged);
+        assert_eq!(saved.sync.observe(None, now + step), LayoutEvent::Unchanged);
+        assert_eq!(saved.sync.observe(Some(1), now + step * 2), LayoutEvent::Unchanged);
+        let switched = now + step * 2; // OS changes just after that last read
+        assert_eq!(saved.sync.observe(Some(2), switched + step), LayoutEvent::Unchanged);
+        assert_eq!(saved.sync.observe(Some(2), switched + step * 2), LayoutEvent::Unchanged);
+        assert_eq!(saved.sync.observe(Some(2), switched + step * 3), LayoutEvent::External);
+        assert!(step * 3 <= Duration::from_millis(72));
+        assert!(step * 2 >= STABLE_FOR && step < STABLE_FOR);
+        assert_eq!(saved.sync.observed, Some(2));
     }
 
     #[test]

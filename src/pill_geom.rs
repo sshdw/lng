@@ -80,6 +80,23 @@ pub fn hit_segment(x: i32, y: i32, pill: Rect, segs: &[HitSeg]) -> Option<usize>
         .map(|seg| seg.index)
 }
 
+/// The centre of the actual raster pixel, as sampled by Direct2D's rounded
+/// rectangle. Unlike the legacy click hit helper, this is symmetric at the
+/// left/right ends and never includes shadow or a pixel past the body.
+pub fn painted_segment(x: i32, y: i32, pill: Rect, segs: &[HitSeg]) -> Option<usize> {
+    let w = f64::from(pill.w);
+    let h = f64::from(pill.h);
+    let px = f64::from(x) + 0.5 - f64::from(pill.x);
+    let py = f64::from(y) + 0.5 - f64::from(pill.y);
+    if px < 0.0 || px >= w || py < 0.0 || py >= h { return None; }
+    let ry = h * 0.5;
+    let rx = ry.min(w * 0.5);
+    let dx = (px - px.clamp(rx, w - rx)) / rx;
+    let dy = (py - ry) / ry;
+    if dx * dx + dy * dy > 1.0 { return None; }
+    segs.iter().find(|seg| x >= seg.x0 && x < seg.x1).map(|seg| seg.index)
+}
+
 fn clamp_axis(origin: i32, size: i32, work_origin: i32, work_size: i32) -> i32 {
     if origin < work_origin {
         return work_origin;

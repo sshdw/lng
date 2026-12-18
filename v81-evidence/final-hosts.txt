@@ -1,0 +1,15 @@
+child=9306990 root=1247086 owner=23488
+Host RICHEDIT50W foreground=True visiblePill=True
+Input=ghbdtn  match=True layout=1049 expected=1049
+Undo restored input
+Input=руддщ  match=True layout=1033 expected=1033
+Undo restored input
+Protected token, KZ, mixed case and disabled correction checks passed
+child=9373644 root=1640498 owner=22676
+Loaded adapter: True
+Host Scintilla foreground=True visiblePill=True
+Input=ghbdtn  match=True layout=1049 expected=1049
+Undo restored input
+Input=руддщ  match=True layout=1033 expected=1033
+Undo restored input
+Protected token, KZ, mixed case and disabled correction checks passed

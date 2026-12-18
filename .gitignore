@@ -1,2 +1,10 @@
-/target
+/target/
 .ai/
+/v81-evidence/frames/
+/lng-v8.1/
+*.exe
+*.dll
+*.zip
+*.pdb
+.env
+.env.*

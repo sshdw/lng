@@ -1,0 +1,15 @@
+TextBox text=True layout=1049 pass=True
+Undo=True
+RichTextBox text=True layout=1049 pass=True
+Undo=True
+Password text=True layout=1033 pass=True
+ReadOnly text=True layout=1033 pass=True
+Correct text=True layout=1033 pass=True
+KZ text=True layout=1087 pass=True
+Russian text=True layout=1033 pass=True
+Undo=True
+Midword text=True layout=1033 pass=True
+Fast text=True layout=1033 pass=True
+Edge textarea pass=True layout=1049
+Edge contenteditable pass=True layout=1049
+Edge password pass=True layout=1033

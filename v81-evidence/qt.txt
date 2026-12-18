@@ -1,0 +1,2 @@
+QTextEdit pass True untouched False layout 1049
+QLineEdit pass True untouched False layout 1049

@@ -1,0 +1,1 @@
+PASS: verified actual release startup, hidden no-activate tool window flags, duplicate exits 0, private clean quit; total working set after 10s=30556160 bytes; private working set startup=4177920 commit=5693440, after widgets=4182016 commit=5693440 bytes; synthetic Edit did not become visible on unswitched desktop

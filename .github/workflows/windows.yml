@@ -1,0 +1,28 @@
+name: Windows
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    name: Build, test and package x64
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select stable Rust
+        run: rustup default stable-x86_64-pc-windows-msvc
+      - name: Build native app and optional plugin
+        run: ./scripts/build.ps1
+      - name: Run release tests
+        run: cargo test --locked --release --bin lng
+      - name: Check the portable archive
+        run: ./scripts/package.ps1

@@ -1,6 +1,6 @@
 # LNG 8.1 verification
 
-The tested x64 release is in lng-v8.1. Its SHA-256 is 11af58a64dc933caf1a187ab55b9304682160a77365b7a86fccb5da318082443. The packaged plugin hash is 3cd450f5158ab407592755aa2b2b6622850efbacf3f7018bc7823b15a40ca2fb.
+The interactive tests below used the local 8.1 build. For distribution the same application code was rebuilt with versioned package metadata and local paths removed from Rust diagnostics. The release ZIP has a separate SHA-256 file. The SHA256SUMS file inside the ZIP covers the executable, optional plugin, guide and notices.
 
 ## Observations
 

@@ -54,7 +54,7 @@ The native renderer draws the same synthetic stripe with refraction off and on.
 Use stable Rust for x64 Windows MSVC, the Visual Studio C++ build tools and the Windows SDK.
 
 ```powershell
-cargo build --locked --release --bin lng --example lng_npp
+pwsh -File scripts/build.ps1
 cargo test --locked --release --bin lng
 pwsh -File scripts/package.ps1
 ```

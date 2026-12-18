@@ -1,5 +1,5 @@
 #requires -Version 7.0
-# Run after cargo build --locked --release --bin lng --example lng_npp.
+# Run after scripts/build.ps1.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root 'target'
@@ -19,6 +19,16 @@ $files = [ordered]@{
 }
 New-Item -ItemType Directory -Path "$stage/plugins/LNG", $dist -Force | Out-Null
 $manifest = foreach ($entry in $files.GetEnumerator()) {
+    if ($entry.Key -match '\.(exe|dll)$') {
+        $bytes = [IO.File]::ReadAllBytes($entry.Value)
+        $strings = [Text.Encoding]::UTF8.GetString($bytes).Replace([string][char]0, '')
+        foreach ($prefix in @($HOME, $root)) {
+            if ($strings.Contains($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+                $strings.Contains($prefix.Replace('\','/'), [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Found an absolute build path in $($entry.Key). Use scripts/build.ps1."
+            }
+        }
+    }
     Copy-Item -LiteralPath $entry.Value -Destination (Join-Path $stage $entry.Key)
     "$((Get-FileHash -LiteralPath $entry.Value).Hash.ToLowerInvariant())  $($entry.Key)"
 }

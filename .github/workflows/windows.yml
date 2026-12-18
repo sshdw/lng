@@ -21,7 +21,7 @@ jobs:
       - name: Select stable Rust
         run: rustup default stable-x86_64-pc-windows-msvc
       - name: Build native app and optional plugin
-        run: cargo build --locked --release --bin lng --example lng_npp
+        run: ./scripts/build.ps1
       - name: Run release tests
         run: cargo test --locked --release --bin lng
       - name: Check the portable archive

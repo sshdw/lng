@@ -10,7 +10,7 @@
 
 </div>
 
-> **Release status:** v9.0.0 is the Windows x64 release candidate on `feature/lng-v9-intelligent-correction` (draft PR #2). Final dev/sealed evaluation results and release notes will be published in [docs/benchmarks/evaluation.md](docs/benchmarks/evaluation.md) and [docs/V9-DEVLOG.md](docs/V9-DEVLOG.md); the verified `LNG-v9.0-Windows-x64.zip` archive and SHA-256 checksum are added after CI packaging and release approval. The download link above remains `releases/latest` until v9.0 is published. The 8.1 user guide and evidence remain unchanged in [V81.md](V81.md) and [v81-evidence](v81-evidence/RESULTS.md) for rollback reference.
+> **Release status:** v9.0.0 is the Windows x64 release candidate on `feature/lng-v9-intelligent-correction` (draft PR #2). Final dev/sealed evaluation results are published in [docs/benchmarks/evaluation.md](docs/benchmarks/evaluation.md) with methodology in [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md); the verified `LNG-v9.0-Windows-x64.zip` archive and SHA-256 checksum are recorded in [docs/release/v9.0-release-candidate.md](docs/release/v9.0-release-candidate.md) and will be attached to the release after approval. The download link above remains `releases/latest` until v9.0 is published. The 8.1 user guide and evidence remain unchanged in [V81.md](V81.md) and [v81-evidence](v81-evidence/RESULTS.md) for rollback reference.
 
 LNG puts a small keyboard layout switcher next to the text caret. Click a language or drag the active lens and release. Your editor keeps focus. The switcher follows Windows layout changes and disappears when you leave the field.
 
@@ -79,4 +79,4 @@ cargo build --locked --manifest-path crates/lng-core/Cargo.toml --release --bin 
 
 The application is `target/release/lng.exe`. The packaging script includes the optional plugin, `V9.md`, notices and SHA-256 checksums in `target/dist`. Language tables and evaluation datasets are regenerated at build/research time with Python 3's standard library (plus Node only for the legacy 8.1 trigram script); the application does not need Python, Qt, Node or a web runtime.
 
-See the [v9 user guide](V9.md), [development log](docs/V9-DEVLOG.md), [evaluation methodology](docs/benchmarks/methodology.md), [release candidate checklist](docs/release/v9.0-release-candidate.md), [v8.1 guide](V81.md), [v8.1 verification and interactive fixtures](v81-evidence/RESULTS.md) and [third-party credits](THIRD-PARTY-NOTICES.txt).
+See the [v9 user guide](V9.md), [development log](docs/V9-DEVLOG.md), [evaluation results](docs/benchmarks/evaluation.md), [evaluation methodology](docs/benchmarks/methodology.md), [performance audit](docs/benchmarks/performance.md), [release candidate checklist](docs/release/v9.0-release-candidate.md), [v8.1 guide](V81.md), [v8.1 verification and interactive fixtures](v81-evidence/RESULTS.md) and [third-party credits](THIRD-PARTY-NOTICES.txt).

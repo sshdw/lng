@@ -7,7 +7,7 @@ Last updated: 2026-12-18 (work in progress; update at each milestone and before 
 - Branch: `feature/lng-v9-intelligent-correction`, based on `8988c3a` (`Merge LNG 8.1 for Windows x64 (#1)`).
 - Worktree state: shared work on 2026-12-18. Checkpoint `3832b1e` is on `feature/lng-v9-intelligent-correction` with draft PR #2; follow-up commits add the frozen engine/data, version bump to `9.0.0`, final docs and release-candidate verification. Git references are tracked at the end of this file.
 - Goal: LNG 9.0 Windows x64 release candidate with a portable EN/RU correction engine (`crates/lng-core`), automatic correction improvements (short words, bounded context, curated informal vocabulary, repeated-letter handling, punctuation keys, preservation guards), a manual Pause/Break check, freshness-bounded glass refraction, focus/positioning hardening, evaluation tooling, Linux core CI and Windows packaging.
-- Release-candidate state: engine and tables are frozen; root `Cargo.toml`/`Cargo.lock` are `9.0.0`; frozen dev/sealed evaluation outputs and consolidated `docs/benchmarks/evaluation.md` are committed under `docs/benchmarks/`; Windows and Linux CI are green and the `LNG-v9.0-Windows-x64.zip` artifact/checksums are verified for commit `b686302`; interactive Windows verification, independent review, release tag and final release notes remain pending. `V9.md` exists; `scripts/package.ps1` selects `V9.md` for 9.x and keeps `V81.md` for 8.1.
+- Release-candidate state: engine and tables are frozen; root `Cargo.toml`/`Cargo.lock` are `9.0.0`; frozen dev/sealed evaluation outputs and consolidated `docs/benchmarks/evaluation.md` are committed under `docs/benchmarks/`; Windows and Linux CI are green and the `LNG-v9.0-Windows-x64.zip` artifact/checksums are verified for commit `b686302`; performance audit `docs/benchmarks/performance.md` is committed; interactive Windows verification, independent review, release tag and final release notes remain pending. `V9.md` exists; `scripts/package.ps1` selects `V9.md` for 9.x and keeps `V81.md` for 8.1.
 
 ## Baseline measurements (LNG 8.1)
 
@@ -73,8 +73,8 @@ Unit counts, per-category/length/flag breakdowns, error samples and dataset hash
 | F | Tatoeba splits, evaluation datasets, special/informal benchmarks, baseline capture | Datasets, dev/sealed outputs and consolidated `docs/benchmarks/evaluation.md` complete |
 | G | Glass/backdrop research and perishable-frame rendering changes | Implemented in worktree; Windows visual/perf verification pending |
 | H | Focus/positioning review and hardening | Most review items implemented; residual items listed below |
-| I | Performance and resource measurements | Pending final capture/compose/startup measurements on Windows |
-| J | Cross-cutting review, verification integration, PR/release preparation | Independent review pending; PR #2 draft updated |
+| I | Performance and resource measurements | `docs/benchmarks/performance.md` complete for portable core + static Windows audit; native Windows runtime measurement plan pending |
+| J | Cross-cutting review, verification integration, PR/release preparation | Independent review `docs/review/independent-review.md` pending; PR #2 draft updated |
 
 Session identifiers are not recorded in this shared worktree; all workstreams operated on the same branch and worktree.
 
@@ -113,8 +113,8 @@ Session identifiers are not recorded in this shared worktree; all workstreams op
 ### Still in progress / residual items observed in the worktree
 - Focus review residual: the `auto_edit::apply` retry window was reduced to 40 ms total (4 + 12 + 24 ms) with a 30 ms native-message timeout, and the earlier synthetic monitor fallback, display-change anchor validation and `WM_NCHITTEST` coordinate truncation items are addressed in `present.rs`; browser tab-switch revalidation was not added. Re-check the remaining list against the final commit before marking the review complete.
 - Windows interactive verification of v9 (Pause trigger, short words/context, punctuation keys, glass expiry/invalidation across video/scroll/DPI changes, Edge/Notepad++/Qt/practice fixtures, multi-monitor) has not been run in this worktree; automated Windows tests run in CI.
-- Performance measurements (capture/compose/startup/memory/core latency) are being prepared by Agent I; not yet recorded here.
-- Engine and tables are frozen; final dev/sealed outputs and `docs/benchmarks/evaluation.md` are committed under `docs/benchmarks/`. Interactive Windows evidence, independent review and Agent I performance report remain pending.
+- Performance/memory audit is recorded in `docs/benchmarks/performance.md`: portable-core Linux measurements (lng-eval dev median 21.17 µs/row CPU, 23.29 µs/row wall; decision-only 12.58 µs/row; 160-char context 17.5–21.2 µs; adversarial translit up to ~379 µs) and static Windows timer/memory analysis. Native Windows private working set/capture/compose/end-to-end latency measurements remain planned, not measured.
+- Engine and tables are frozen; final dev/sealed outputs, `docs/benchmarks/evaluation.md` and `docs/benchmarks/performance.md` are committed under `docs/benchmarks/`. Interactive Windows evidence and independent review remain pending.
 
 ## Rejected approaches and decisions
 
@@ -182,4 +182,4 @@ Base commit: `8988c3a` — Merge LNG 8.1 for Windows x64 (#1). Branch: `feature/
 | --- | --- | --- |
 | `3832b1e` | Initial integrated v9 checkpoint | Portable core, Windows integration, glass, focus/positioning, tooling, CI, docs, notices, V9 guide. |
 | `b686302` | Frozen engine, version `9.0.0`, final dev/sealed outputs | Core hardening/Kazakh protection, Windows follow-ups, root version/Cargo.lock bump, final dev/sealed benchmark files, cleaned tool defaults, docs updates. CI green (run `50389346930`), artifact verified. |
-| PENDING | Final docs/review/performance consolidation | `docs/benchmarks/evaluation.md` committed with the release-candidate docs commit; independent review, Agent I performance report and any final release-note updates pending. |
+| PENDING | Final docs/review consolidation | `docs/benchmarks/evaluation.md` and `docs/benchmarks/performance.md` committed; independent review and any final release-note updates pending. |

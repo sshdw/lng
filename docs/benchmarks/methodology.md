@@ -743,8 +743,9 @@ Authoritative final results and analysis are in
 - Engine: `lng-core` 9.0.0 frozen commit `b686302` (core file manifest SHA-256
   `480170e1d10ee90d0b6c72fd6578a6ef65fba38f2fa74279c5c179a644d3510a`,
   byte-identical before build, before sealed evaluation, and after all runs).
-  HEAD moved from `3832b1e` to `b686302` during the run (Release Steward
-  freeze/version bump); `crates/lng-core` did not change.
+  HEAD moved from `3832b1e` to `b686302` (Release Steward freeze/version bump)
+  and then `b1086cc` (Release Steward report/verification commit) during/after
+  the run; `crates/lng-core` did not change.
 - Final evaluator: clean locked release build in `target-final/`
   (`cargo build --locked --release --bin lng-eval`), SHA-256
   `202e93f76faa616faf9dc43374ea21460f38d9c7c198b788ef089a2fc3a29e40`;

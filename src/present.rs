@@ -8,7 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, 
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetMessageTime, GetSystemMetrics, PeekMessageW, MSG, PM_NOREMOVE, SM_SWAPBUTTON, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_ENABLE, WM_KEYDOWN, WM_SHOWWINDOW, WM_TIMER, WM_SETTINGCHANGE, SPI_SETMOUSEBUTTONSWAP};
 use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use std::mem::ManuallyDrop;
+use crate::glass::{Lens,Motion,Palette};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use windows::core::{w, BOOL, IInspectable, IUnknown, Interface};
@@ -21,12 +21,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LAYER_OPTIONS_NONE,
-    D2D1_LAYER_PARAMETERS, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Brush, ID2D1Factory, ID2D1Geometry, ID2D1RenderTarget,
-    ID2D1StrokeStyle,
+    D2D1CreateFactory, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Brush, ID2D1Factory, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
@@ -77,10 +76,6 @@ const HIDE_MS: u64 = 115;
 const SPRING_APPROACH_MS: u64 = 135;
 const SPRING_RETURN_MS: u64 = 100;
 const MOVE_MS: u64 = 160;
-const FILL: (u8, u8, u8) = (0xF4, 0xF4, 0xF5);
-const INACTIVE: (u8, u8, u8) = (0x6B, 0x6B, 0x70);
-const HAIRLINE_ALPHA: f32 = 0.12;
-
 pub static PILL_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 static PRESENTER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -134,6 +129,10 @@ pub fn release() {
 pub fn set_labels(owner: FocusOwner, labels: Vec<PillLabel>, active: usize) {
     cancel_interaction();
     let _ = with_presenter(|presenter| {
+        if !presenter.labels.iter().map(|l| &l.text).eq(labels.iter().map(|l| &l.text)) {
+            presenter.glyphs.clear();
+            presenter.measured.clear();
+        }
         presenter.labels = labels;
         presenter.labels_owner = Some(owner);
         presenter.active = active;
@@ -156,7 +155,7 @@ pub fn show_at(anchor: Rect, cursor_fallback: bool) {
         presenter.anchor = anchor;
         presenter.cursor = cursor_fallback;
         presenter.anchor_owner = Some(owner);
-        if !presenter.labels_ready() || !presenter.can_draw {
+        if !presenter.labels_ready() {
             return;
         }
         let fresh = !presenter.on_screen;
@@ -176,13 +175,9 @@ pub fn needs_reveal() -> bool {
 pub fn on_accent() {
     let _ = with_presenter(|presenter| {
         let rgb = read_accent_sources(presenter.settings.as_ref());
-        publish_accent(rgb);
-        presenter.accent = rgb;
-        presenter.letters_black = accent::capsule_text_is_black(accent::Rgb {
-            r: rgb.0,
-            g: rgb.1,
-            b: rgb.2,
-        });
+        presenter.last_frame = None;
+        presenter.palette = Palette::system(rgb);
+        publish_accent(presenter.palette.accent());
         if presenter.on_screen {
             let now = ticks();
             let _ = presenter.redraw(now);
@@ -488,7 +483,7 @@ struct Lift { owner: FocusOwner, pose: CapsulePose, speed: f64 }
 enum Edge { First, Last }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DragRegion { Segment(usize), Edge(Edge), Corner }
+enum DragRegion { Segment(usize), Edge(Edge), Corner, Approach }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DragStep { Continue, Release, Cancel }
@@ -503,6 +498,7 @@ struct PhysicalScope {
 struct Slide {
     initial: HitSnap,
     grab: f64,
+    press: (i32, i32),
     pose: CapsulePose,
     moved_at: u64,
     speed: f64,
@@ -512,6 +508,7 @@ struct Slide {
     primary: VIRTUAL_KEY,
     started_at: u64,
     held_edge: Option<Edge>,
+    latched_end: Option<Edge>,
 }
 
 impl Slide {
@@ -519,8 +516,9 @@ impl Slide {
         let index = snap.segment_for(current, x, y)?;
         (index == snap.active && snap.request_hkls.get(index).copied().flatten().is_some())
             .then(|| Self { initial: snap.clone(), grab: f64::from(x) - snap.capsule.center,
-                pose: snap.capsule, moved_at: now, speed: 0.0, down_message: None,
-                input: None, desktop: None, primary: VK_LBUTTON, started_at: now, held_edge: None })
+                press: (x, y), pose: snap.capsule, moved_at: now, speed: 0.0, down_message: None,
+                input: None, desktop: None, primary: VK_LBUTTON, started_at: now,
+                held_edge: None, latched_end: None })
     }
 
     fn valid(&self, frame: &HitSnap, current: Option<FocusOwner>) -> bool {
@@ -539,22 +537,47 @@ impl Slide {
     }
 
     fn region(&self, frame: &HitSnap, current: Option<FocusOwner>, x: i32, y: i32) -> Option<DragRegion> {
-        if !self.valid(frame, current) || y < frame.pill.y || y >= frame.pill.y.saturating_add(frame.pill.h) {
-            return None;
+        if !self.valid(frame, current) { return None; }
+        let body = frame.pill;
+        let left = body.x;
+        let right = left.saturating_add(body.w);
+        let bottom = body.y.saturating_add(body.h);
+        let outside_side = if x < left { Some(Edge::First) }
+            else if x >= right { Some(Edge::Last) } else { None };
+        if y >= body.y && y < bottom {
+            return if let Some(index) = frame.painted_segment(current, x, y) {
+                Some(DragRegion::Segment(index))
+            } else {
+                // Transparent corners stay non-actionable inside the body
+                // extent, even when a terminal slot was previously latched.
+                Some(outside_side.map_or(DragRegion::Corner, DragRegion::Edge))
+            };
         }
-        if let Some(index) = frame.painted_segment(current, x, y) {
-            return Some(DragRegion::Segment(index));
-        }
-        // Only an actual horizontal overrun extends a terminal slot.
-        // A transparent rounded corner can be crossed while held, but is
-        // never an authorized destination when the button goes up.
-        if x < frame.pill.x {
-            Some(DragRegion::Edge(Edge::First))
-        } else if x >= frame.pill.x.saturating_add(frame.pill.w) {
-            Some(DragRegion::Edge(Edge::Last))
-        } else {
-            Some(DragRegion::Corner)
-        }
+
+        // Once genuinely past a side while held, leaving vertically is
+        // natural. Keep that end while horizontally out, or up to 1/4
+        // pill height inward. A painted re-entry still returns to live hit
+        // testing; moving inward outside the lane abandons the end.
+        let inward = (body.h / 4).max(1);
+        let latched = self.latched_end.filter(|side| match side {
+            Edge::First => x < left.saturating_add(inward),
+            Edge::Last => x >= right.saturating_sub(inward),
+        });
+        if let Some(side) = latched { return Some(DragRegion::Edge(side)); }
+
+        // A diagonal approach only buys half a pill height vertically, and
+        // must be mostly horizontal from the original press. It can bridge
+        // the last few pixels toward the side, but cannot select in bounds.
+        let padding = (body.h / 2).max(1);
+        let vertical_gap = if y < body.y { i64::from(body.y) - i64::from(y) }
+            else { i64::from(y) - i64::from(bottom) + 1 };
+        let dx = i64::from(x) - i64::from(self.press.0);
+        let dy = (i64::from(y) - i64::from(self.press.1)).abs();
+        if vertical_gap > i64::from(padding) || dx.abs() < dy.max(i64::from(inward)) { return None; }
+        if let Some(side) = outside_side { return Some(DragRegion::Edge(side)); }
+        let near_side = if dx < 0 { x.saturating_sub(left) < padding }
+            else { right.saturating_sub(x) <= padding };
+        near_side.then_some(DragRegion::Approach)
     }
 
     fn step(&mut self, region: Option<DragRegion>, down: Option<bool>, async_sample: bool, now: u64) -> DragStep {
@@ -564,6 +587,11 @@ impl Slide {
             (Some(region), Some(true)) => {
                 // A native motion can paint, but only a successful async
                 // held sample proves this exact fallback channel at the edge.
+                match region {
+                    DragRegion::Edge(edge) => self.latched_end = Some(edge),
+                    DragRegion::Segment(_) | DragRegion::Approach => self.latched_end = None,
+                    DragRegion::Corner => {}
+                }
                 self.held_edge = match region {
                     DragRegion::Edge(edge) if async_sample || self.held_edge == Some(edge) => Some(edge),
                     _ => None,
@@ -579,7 +607,29 @@ impl Slide {
         // If grabbed while a spring is overshooting the drag lane by a pixel,
         // the very first sample stays put. Only movement applies the clamp.
         if (proposed.center - self.pose.center).abs() < 0.0001 { return false; }
-        let next = self.initial.track.clamp(proposed);
+        self.move_capsule(self.initial.track.clamp(proposed), now)
+    }
+
+    fn follow_region(&mut self, region: Option<DragRegion>, x: i32, y: i32, now: u64) -> bool {
+        let body = self.initial.pill;
+        if y < body.y || y >= body.y.saturating_add(body.h) {
+            if let Some(DragRegion::Edge(edge)) = region {
+                let track = self.initial.track;
+                let old = track.clamp(self.pose);
+                let mut next = track.clamp(CapsulePose { center: f64::from(x) - self.grab, width: self.pose.width });
+                // The vertical leg must not make the capsule jump or pull it
+                // inward; further outward movement still follows the pointer.
+                next.center = match edge {
+                    Edge::First => next.center.min(old.center),
+                    Edge::Last => next.center.max(old.center),
+                };
+                return self.move_capsule(next, now);
+            }
+        }
+        self.follow(x, now)
+    }
+
+    fn move_capsule(&mut self, next: CapsulePose, now: u64) -> bool {
         if next == self.pose { return false; }
         let dt = now.saturating_sub(self.moved_at).max(8) as f64;
         self.speed = (next.center - self.pose.center) / dt;
@@ -600,7 +650,7 @@ impl Slide {
             DragRegion::Segment(i) => i,
             DragRegion::Edge(Edge::First) => frame.segs.first()?.index,
             DragRegion::Edge(Edge::Last) => frame.segs.last()?.index,
-            DragRegion::Corner => return None,
+            DragRegion::Corner | DragRegion::Approach => return None,
         };
         (i != frame.active && frame.request_hkls.get(i).copied().flatten().is_some()).then_some(i)
     }
@@ -722,8 +772,8 @@ fn observe_drag(snap: &HitSnap, x: i32, y: i32, down: Option<bool>, async_sample
         let Some(slide) = slot.as_mut() else { return (DragStep::Cancel, false); };
         let region = slide.region(snap, current, x, y);
         let step = slide.step(region, down, async_sample, now);
-        let changed = step == DragStep::Continue && slide.follow(x, now);
-        (step, changed)
+        let changed = step == DragStep::Continue && slide.follow_region(region, x, y, now);
+        (step, changed || (slide.speed.abs()>0.001 && now.saturating_sub(slide.moved_at)<115))
     });
     match step {
         DragStep::Continue => if changed { preview_wake(); },
@@ -761,6 +811,22 @@ fn poll_drag(hwnd: HWND) {
     // The fallback exists only for this exact local drag: no hook, no keyboard,
     // no idle polling, and never an up inferred without a prior held edge.
     observe_drag(&snap, x, y, down, true);
+}
+
+fn illuminate(x:Option<i32>) {
+    let _=with_presenter(|p|{
+        if !p.animate || p.hiding || !p.on_screen || p.palette.solid {return}
+        let now=ticks();
+        if let Some(x)=x {
+            let prev=p.pointer;
+            p.pointer=(x-p.metrics.shadow_pad) as f32-p.layout.body_w as f32/2.;
+            p.pointer*=32./p.layout.body_h as f32;
+            if p.hover.to==1. && prev==p.pointer {return}
+            if p.hover.to!=1. {let _=monitor_leave(pill_hwnd());}
+        }
+        aim(&mut p.hover,now,if x.is_some(){1.}else{0.},105,false);
+        preview_wake();
+    });
 }
 
 fn motion(x: i32, y: i32, left: bool) {
@@ -814,15 +880,19 @@ impl Drop for Dib {
     }
 }
 
-struct FrameGpu {
-    w: u32,
-    h: u32,
-    target: ID2D1RenderTarget,
-    bitmap: windows::Win32::Graphics::Imaging::IWICBitmap,
-}
-
 struct Presenter {
-    frame: Option<FrameGpu>,
+    glyphs: Vec<u8>,
+    // Off-screen sample grid, retained only while this pill is visible.
+    samples: Vec<u8>,
+    backdrop: crate::backdrop::Backdrop,
+    measured: Vec<i32>,
+    palette: Palette,
+    // Reuse the DIB when neither the optics nor the sampled region change.
+    last_frame: Option<(CapsulePose,Motion)>,
+    hover: Travel,
+    pointer: f32,
+    press: Travel,
+    contact: f32,
     format: Option<IDWriteTextFormat>,
     format_px: f32,
     dib: Option<Dib>,
@@ -832,9 +902,6 @@ struct Presenter {
     dwrite: Option<IDWriteFactory>,
     wic: Option<IWICImagingFactory>,
     weight: Option<DWRITE_FONT_WEIGHT>,
-    can_draw: bool,
-    accent: (u8, u8, u8),
-    letters_black: bool,
     labels: Vec<PillLabel>,
     labels_owner: Option<FocusOwner>,
     active: usize,
@@ -869,15 +936,10 @@ impl Drop for Presenter {
 
 impl Presenter {
     fn open() -> Self {
-        let d2d = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok() };
-        let dwrite = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok() };
-        let wic = unsafe {
-            CoCreateInstance(&CLSID_WICImagingFactory, None::<&IUnknown>, CLSCTX_INPROC_SERVER).ok()
-        };
-        let weight = dwrite.as_ref().and_then(choose_weight);
         let settings = UISettings::new().ok();
         let accent = read_accent_sources(settings.as_ref());
-        publish_accent(accent);
+        let palette = Palette::system(accent);
+        publish_accent(palette.accent());
         let cookie = settings.as_ref().and_then(|settings| {
             let handler = TypedEventHandler::<UISettings, IInspectable>::new(|_, _| {
                 post_accent();
@@ -887,23 +949,16 @@ impl Presenter {
         });
         let now = ticks();
         Self {
-            frame: None,
+            glyphs: Vec::new(), samples: Vec::new(), measured: Vec::new(), palette,
+            backdrop: Default::default(),
+            last_frame: None, hover: Travel::snap(0.,now), pointer:0.,
+            press: Travel::snap(0., now), contact: 0.,
             format: None,
             format_px: 0.0,
             dib: None,
             settings,
             cookie,
-            can_draw: d2d.is_some() && dwrite.is_some() && wic.is_some() && weight.is_some(),
-            d2d,
-            dwrite,
-            wic,
-            weight,
-            accent,
-            letters_black: accent::capsule_text_is_black(accent::Rgb {
-                r: accent.0,
-                g: accent.1,
-                b: accent.2,
-            }),
+            d2d: None, dwrite: None, wic: None, weight: None,
             labels: Vec::new(),
             labels_owner: None,
             active: 0,
@@ -1043,6 +1098,13 @@ impl Presenter {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
+        self.dib = None;
+        self.samples = Vec::new();
+        self.backdrop.clear();
+        self.last_frame = None;
+        self.hover=Travel::snap(0.,ticks());
+        self.press = Travel::snap(0., ticks());
+        if self.glyphs.capacity() > 65536 { self.glyphs = Vec::new(); }
         self.on_screen = false;
         self.hiding = false;
         self.placed_owner = None;
@@ -1051,7 +1113,7 @@ impl Presenter {
     }
 
     fn layout_now(&mut self) -> bool {
-        if !self.can_draw || !self.labels_ready() {
+        if !self.labels_ready() {
             return false;
         }
         let (dpi, work) = monitor_work(self.anchor, self.cursor);
@@ -1113,6 +1175,9 @@ impl Presenter {
         });
         self.target_cap = capsule_target(&body, self.active, metrics.shadow_pad);
         self.target_xy = (x as f64, y as f64);
+        if self.layout.body_w != body.body_w || self.layout.body_h != body.body_h || self.metrics.dpi != metrics.dpi {
+            self.glyphs.clear();
+        }
         self.metrics = metrics;
         self.layout = body;
         true
@@ -1124,6 +1189,10 @@ impl Presenter {
         }
         if self.format.is_some() && (self.format_px - size).abs() < 0.01 {
             return true;
+        }
+        if self.dwrite.is_none() {
+            self.dwrite = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok() };
+            self.weight = self.dwrite.as_ref().and_then(choose_weight);
         }
         let (Some(dwrite), Some(weight)) = (self.dwrite.clone(), self.weight) else {
             return false;
@@ -1147,18 +1216,21 @@ impl Presenter {
             let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         }
+        self.glyphs.clear(); self.measured.clear();
         self.format = Some(format);
         self.format_px = size;
         true
     }
 
-    fn measure_labels(&self) -> Option<Vec<i32>> {
+    fn measure_labels(&mut self) -> Option<Vec<i32>> {
+        if !self.measured.is_empty() {return Some(self.measured.clone());}
         let dwrite = self.dwrite.as_ref()?;
         let format = self.format.as_ref()?;
         let mut widths = Vec::with_capacity(self.labels.len());
         for label in &self.labels {
             widths.push(measure_text(dwrite, format, &label.text)?);
         }
+        self.measured.clone_from(&widths);
         Some(widths)
     }
 
@@ -1172,7 +1244,7 @@ impl Presenter {
         let Some(owner) = self.placed_owner else {
             return false;
         };
-        if !self.can_draw || self.layout.segs.is_empty() {
+        if self.layout.segs.is_empty() {
             return false;
         }
         let metrics = self.metrics;
@@ -1213,103 +1285,124 @@ impl Presenter {
         let spring_track = Track { left: f64::from(pad + 1),
             right: f64::from(pad + self.layout.body_w - 1) };
         snap.capsule = drag_pose.unwrap_or_else(|| spring_track.clamp(self.capsule.sample(now).0));
-        let cap = snap.capsule;
-        let Some(mut pixels) = self.render_pixels(w, h, cap.left() as f32, cap.width as f32) else { return false; };
-        shift_rows(&mut pixels, (w as usize) * 4, h as usize, rise_px.max(0) as usize);
-        scale_premul(&mut pixels, opacity);
+        let scale = metrics.outer_h as f64 / 32.;
+        let (speed, contact) = DRAG.with(|slot| {
+            let s=slot.borrow();
+            match s.as_ref().filter(|_| drag_pose.is_some()) {
+                Some(s) => (s.speed * (1.-(now.saturating_sub(s.moved_at) as f64/90.).min(1.)), Some(s.grab)),
+                None => (self.capsule.sample(now).1, None),
+            }
+        });
+        let pressed = if contact.is_some() && self.animate {1.} else {0.};
+        aim(&mut self.press,now,pressed,90,!self.animate);
+        if let Some(grab)=contact { self.contact=(grab/scale) as f32; }
+        let velocity=if self.animate {(speed/scale).clamp(-1.,1.) as f32} else {0.};
+        if drag_pose.is_some() {
+            snap.capsule.width += 3.6*scale*(velocity.abs() as f64/0.32).min(1.);
+            snap.capsule = track.clamp(snap.capsule);
+        }
+        let motion=Motion{velocity,press:self.press.sample(now) as f32,contact:self.contact,
+            hover:if self.animate {self.hover.sample(now) as f32}else{0.},pointer:self.pointer};
+        let cap=snap.capsule;
+        let steady=opacity>=1. && rise_px==0;
+        if self.backdrop.prepare(
+            pill_hwnd(), origin_x, origin_y.saturating_add(rise_px), w, h, now,
+            self.palette.refract && !self.palette.solid && !self.hiding,
+        ) {
+            self.last_frame = None;
+        }
+        if !steady || self.last_frame!=Some((cap,motion)) || self.glyphs.is_empty() ||
+            !self.dib.as_ref().is_some_and(|d|d.w==w && d.h==h) {
+            self.last_frame=None;
+            if self.compose(w,h,cap,motion,rise_px,opacity).is_none(){return false}
+            if steady { self.last_frame=Some((cap,motion)); }
+        }
+        let bitmap=self.dib.as_ref().unwrap().bitmap;
         let hiding = self.hiding;
-        submit_frame(snap, || self.present_dib(&pixels, w, h, origin_x, origin_y), |s| {
+        submit_frame(snap, || unsafe {layered_update(pill_hwnd(), bitmap, w, h, origin_x, origin_y)}, |s| {
             if hiding { free_hit(); } else { publish_hit(s); }
         })
     }
 
-    fn render_pixels(&mut self, w: i32, h: i32, cap_x: f32, cap_w: f32) -> Option<Vec<u8>> {
-        let metrics = self.metrics;
-        let layout = self.layout.clone();
-        let mut shadow = shadow_bitmap(w, h, metrics.shadow_pad, metrics.shadow_pad, &layout, &metrics);
-        let frame = self.draw_frame(w, h, &layout, cap_x, cap_w)?;
-        composite_over(&mut shadow, &frame);
-        Some(shadow)
-    }
-
-    fn draw_frame(&mut self, w: i32, h: i32, layout: &BodyLayout, cap_x: f32, cap_w: f32) -> Option<Vec<u8>> {
-        if !self.ensure_frame(w as u32, h as u32) {
-            return None;
-        }
-        let target = self.frame.as_ref()?.target.clone();
-        let bitmap = self.frame.as_ref()?.bitmap.clone();
-        let factory = self.d2d.clone()?;
-        let format = self.format.clone()?;
-        let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+    // Rasterize type only on layout/font changes. A single coverage byte per
+    // glyph pixel lets the animated lens recolor even partially covered text.
+    fn ensure_glyphs(&mut self, factor: u32)->Option<()> {
+        let w=self.layout.body_w as u32 * factor;
+        let h=self.layout.body_h as u32;
+        if w==0 || h==0 {return None}
+        if self.glyphs.len()==w as usize*h as usize*factor as usize {return Some(())}
         unsafe {
+            if self.d2d.is_none() { self.d2d=D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,None).ok(); }
+            if self.wic.is_none() { self.wic=CoCreateInstance(&CLSID_WICImagingFactory,None::<&IUnknown>,CLSCTX_INPROC_SERVER).ok(); }
+            let bitmap=self.wic.as_ref()?.CreateBitmap(w,h,&GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad).ok()?;
+            let target=create_wic_target(self.d2d.as_ref()?,&bitmap)?;
+            // Sample diagonals twice horizontally while letting DirectWrite
+            // hint the baseline and cap height to whole display rows.
+            target.SetDpi(96. * factor as f32, 96.);
+            let brush=solid_brush(&target,&d2d_color((255,255,255),1.))?;
+            let format=self.format.as_ref()?;
             target.BeginDraw();
-            target.SetDpi(96.0, 96.0);
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            target.Clear(Some(&clear));
-            let painted = paint_frame(
-                &target,
-                &factory,
-                &format,
-                &self.metrics,
-                layout,
-                &self.labels,
-                self.accent,
-                self.letters_black,
-                cap_x,
-                cap_w,
-            );
-            let ended = target.EndDraw(None, None).is_ok();
-            if !ended {
-                self.frame = None;
+            target.Clear(Some(&D2D1_COLOR_F::default()));
+            draw_labels(&target,format,&self.layout,&self.labels,&brush);
+            target.EndDraw(None,None).ok()?;
+            drop(brush); drop(target);
+            let mut buf=vec![0u8;w as usize*h as usize*4];
+            bitmap.CopyPixels(std::ptr::null(),4*w,&mut buf).ok()?;
+            self.glyphs.clear();
+            self.glyphs.reserve_exact(w as usize * h as usize * factor as usize);
+            for row in buf.chunks_exact(w as usize * 4) {
+                for _ in 0..factor {
+                    self.glyphs.extend(row.chunks_exact(4).map(|p| p[3]));
+                }
             }
-            if !painted || !ended {
-                return None;
-            }
-            let stride = (w as u32) * 4;
-            let mut buffer = vec![0u8; (stride as usize) * (h as usize)];
-            (&*bitmap).CopyPixels(std::ptr::null(), stride, &mut buffer).ok()?;
-            Some(buffer)
         }
+        Some(())
     }
 
-    fn ensure_frame(&mut self, w: u32, h: u32) -> bool {
-        if let Some(frame) = &self.frame {
-            if frame.w == w && frame.h == h {
-                return true;
+    fn compose(&mut self,w:i32,h:i32,cap:CapsulePose,motion:Motion,rise:i32,opacity:f64)->Option<()> {
+        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {return None}
+        let pad=self.metrics.shadow_pad;
+        if w!=self.layout.body_w+2*pad || h!=self.layout.body_h+2*pad {return None}
+        let factor = sample_factor(w, h, self.layout.body_h);
+        self.ensure_glyphs(factor as u32)?;
+        if !self.ensure_dib(w,h){return None}
+        let dib=self.dib.as_mut()?;
+        // create_dib allocated a top-down 32-bpp DIB with exactly this stride.
+        // It is deselected from the GDI DC between UpdateLayeredWindow calls.
+        let pixels=unsafe{std::slice::from_raw_parts_mut(dib.bits,w as usize*h as usize*4)};
+        let lens = Lens {
+            w: w as usize * factor,
+            h: h as usize * factor,
+            pad: pad as usize * factor,
+            height: self.layout.body_h as usize * factor,
+            center: cap.center as f32 * factor as f32,
+            width: cap.width as f32 * factor as f32,
+            cap_h: self.layout.capsule_h as f32 * factor as f32,
+            motion,
+            palette: self.palette,
+        };
+        if factor == 2 {
+            let len = lens.w * lens.h * 4;
+            if self.samples.len() < len {
+                self.samples.reserve_exact(len - self.samples.len());
             }
+            self.samples.resize(len, 0);
+            lens.draw(&mut self.samples, &self.glyphs, self.backdrop.frame());
+            resolve_2x(&self.samples, pixels, w as usize);
+        } else {
+            self.samples = Vec::new();
+            lens.draw(pixels, &self.glyphs, self.backdrop.frame());
         }
-        let (Some(wic), Some(d2d)) = (self.wic.clone(), self.d2d.clone()) else {
-            return false;
-        };
-        let Ok(bitmap) = (unsafe {
-            wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)
-        }) else {
-            return false;
-        };
-        let Some(target) = create_wic_target(&d2d, &bitmap) else {
-            return false;
-        };
-        self.frame = Some(FrameGpu { w, h, target, bitmap });
-        true
+        shift_rows(pixels,w as usize*4,h as usize,rise.max(0) as usize);
+        scale_premul(pixels,opacity);
+        Some(())
     }
 
-    fn present_dib(&mut self, pixels: &[u8], w: i32, h: i32, x: i32, y: i32) -> bool {
-        if !self.ensure_dib(w, h) {
-            return false;
-        }
-        let Some(dib) = &self.dib else {
-            return false;
-        };
-        let bitmap = dib.bitmap;
-        let bits = dib.bits;
-        let count = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-        if bits.is_null() || pixels.len() < count {
-            return false;
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits, count);
-            layered_update(pill_hwnd(), bitmap, w, h, x, y)
-        }
+    #[cfg(test)]
+    fn render_pixels(&mut self,w:i32,h:i32,x:f32,width:f32)->Option<Vec<u8>> {
+        self.compose(w,h,CapsulePose::from_edges(x as f64,width as f64),Motion::default(),0,1.)?;
+        Some(unsafe{std::slice::from_raw_parts(self.dib.as_ref()?.bits,w as usize*h as usize*4)}.to_vec())
     }
 
     fn ensure_dib(&mut self, w: i32, h: i32) -> bool {
@@ -1344,7 +1437,7 @@ impl Presenter {
     }
 
     fn settled(&self, now: u64) -> bool {
-        self.opacity.arrived(now)
+        self.hover.arrived(now) && self.press.arrived(now) && self.opacity.arrived(now)
             && self.rise.arrived(now)
             && self.capsule.arrived(now)
             && self.win_x.arrived(now)
@@ -1359,6 +1452,26 @@ impl Presenter {
             }
         }
         self.timer_on = false;
+    }
+}
+
+// At 100–150% scaling the glass highlight is narrower than one pixel.
+// Cap the temporary 2x2 surface at 512 KiB, even on long layout lists.
+fn sample_factor(w: i32, h: i32, body_h: i32) -> usize {
+    if body_h <= 48 && w as usize * h as usize <= 32 * 1024 { 2 } else { 1 }
+}
+
+// Resolve in premultiplied space to avoid dark halos on light desktops.
+fn resolve_2x(src: &[u8], dst: &mut [u8], width: usize) {
+    debug_assert_eq!(src.len(), dst.len() * 4);
+    for (rows, out) in src.chunks_exact(width * 16).zip(dst.chunks_exact_mut(width * 4)) {
+        let (top, bottom) = rows.split_at(width * 8);
+        for ((a, b), pixel) in top.chunks_exact(8).zip(bottom.chunks_exact(8)).zip(out.chunks_exact_mut(4)) {
+            for i in 0..4 {
+                let value = a[i] as u16 + a[i+4] as u16 + b[i] as u16 + b[i+4] as u16;
+                pixel[i] = ((value + 2) >> 2) as u8;
+            }
+        }
     }
 }
 
@@ -1524,43 +1637,6 @@ fn aim(travel: &mut Travel, now: u64, to: f64, duration_ms: u64, snap: bool) {
     travel.retarget(now, to, duration_ms);
 }
 
-fn shadow_alpha(mask: u8) -> u8 {
-    (((mask as u32) * 51 + 127) / 255) as u8
-}
-
-fn center_inside(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
-    if w <= 0.0 || h <= 0.0 {
-        return false;
-    }
-    let radius = h * 0.5;
-    let cy = y + radius;
-    let left = x + radius;
-    let right = x + w - radius;
-    let dx = if right < left {
-        px - (x + w * 0.5)
-    } else if px < left {
-        px - left
-    } else if px > right {
-        px - right
-    } else {
-        0.0
-    };
-    let dy = py - cy;
-    dx * dx + dy * dy <= radius * radius
-}
-
-fn build_mask(w: i32, h: i32, x: i32, y: i32, pw: i32, ph: i32) -> Vec<u8> {
-    let mut mask = vec![0u8; (w as usize) * (h as usize)];
-    for py in 0..h {
-        for px in 0..w {
-            if center_inside(px as f64 + 0.5, py as f64 + 0.5, x as f64, y as f64, pw as f64, ph as f64) {
-                mask[(py * w + px) as usize] = 255;
-            }
-        }
-    }
-    mask
-}
-
 fn shift_rows(buf: &mut [u8], stride: usize, height: usize, dy: usize) {
     if dy == 0 || stride == 0 || height == 0 {
         return;
@@ -1578,66 +1654,6 @@ fn shift_rows(buf: &mut [u8], stride: usize, height: usize, dy: usize) {
     buf[..shift].fill(0);
 }
 
-fn box_h(src: &[u8], dst: &mut [u8], w: i32, h: i32, r: i32) {
-    let denom = r * 2 + 1;
-    for y in 0..h {
-        let mut sum = 0i32;
-        for k in -r..=r {
-            let sx = k.clamp(0, w - 1);
-            sum += src[(y * w + sx) as usize] as i32;
-        }
-        for x in 0..w {
-            dst[(y * w + x) as usize] = (sum / denom) as u8;
-            let remove_x = (x - r).clamp(0, w - 1);
-            let add_x = (x + r + 1).clamp(0, w - 1);
-            sum += src[(y * w + add_x) as usize] as i32;
-            sum -= src[(y * w + remove_x) as usize] as i32;
-        }
-    }
-}
-
-fn box_v(src: &[u8], dst: &mut [u8], w: i32, h: i32, r: i32) {
-    let denom = r * 2 + 1;
-    for x in 0..w {
-        let mut sum = 0i32;
-        for k in -r..=r {
-            let sy = k.clamp(0, h - 1);
-            sum += src[(sy * w + x) as usize] as i32;
-        }
-        for y in 0..h {
-            dst[(y * w + x) as usize] = (sum / denom) as u8;
-            let remove_y = (y - r).clamp(0, h - 1);
-            let add_y = (y + r + 1).clamp(0, h - 1);
-            sum += src[(add_y * w + x) as usize] as i32;
-            sum -= src[(remove_y * w + x) as usize] as i32;
-        }
-    }
-}
-
-fn blur_mask(mask: &mut [u8], w: i32, h: i32, radius: i32) {
-    if radius <= 0 || w <= 0 || h <= 0 || mask.len() < (w as usize) * (h as usize) {
-        return;
-    }
-    let mut horizontal = vec![0u8; mask.len()];
-    let mut current = mask.to_vec();
-    for _ in 0..3 {
-        box_h(&current, &mut horizontal, w, h, radius);
-        box_v(&horizontal, &mut current, w, h, radius);
-    }
-    mask.copy_from_slice(&current);
-}
-
-fn shadow_bitmap(w: i32, h: i32, x: i32, y: i32, layout: &BodyLayout, metrics: &FrameMetrics) -> Vec<u8> {
-    let mut mask = build_mask(w, h, x, y, layout.body_w, layout.body_h);
-    shift_rows(&mut mask, w as usize, h as usize, metrics.shadow_dy.max(0) as usize);
-    blur_mask(&mut mask, w, h, metrics.blur);
-    let mut out = vec![0u8; mask.len() * 4];
-    for (i, sample) in mask.iter().enumerate() {
-        out[i * 4 + 3] = shadow_alpha(*sample);
-    }
-    out
-}
-
 fn scale_premul(buf: &mut [u8], opacity: f64) {
     if opacity >= 1.0 {
         return;
@@ -1651,19 +1667,6 @@ fn scale_premul(buf: &mut [u8], opacity: f64) {
     }
 }
 
-fn composite_over(dst: &mut [u8], src: &[u8]) {
-    let n = dst.len().min(src.len());
-    let mut i = 0;
-    while i + 3 < n {
-        let inv = 255 - src[i + 3] as u32;
-        for c in 0..4 {
-            let mixed = src[i + c] as u32 + (dst[i + c] as u32 * inv + 127) / 255;
-            dst[i + c] = mixed.min(255) as u8;
-        }
-        i += 4;
-    }
-}
-
 fn d2d_color(rgb: (u8, u8, u8), alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: rgb.0 as f32 / 255.0,
@@ -1673,91 +1676,9 @@ fn d2d_color(rgb: (u8, u8, u8), alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
-fn rounded(x: f32, y: f32, w: f32, h: f32, radius: f32) -> D2D1_ROUNDED_RECT {
-    D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        },
-        radiusX: radius,
-        radiusY: radius,
-    }
-}
-
 fn solid_brush(target: &ID2D1RenderTarget, color: &D2D1_COLOR_F) -> Option<ID2D1Brush> {
     let brush = unsafe { target.CreateSolidColorBrush(color, None).ok()? };
     brush.cast().ok()
-}
-
-unsafe fn paint_frame(
-    target: &ID2D1RenderTarget,
-    factory: &ID2D1Factory,
-    format: &IDWriteTextFormat,
-    metrics: &FrameMetrics,
-    layout: &BodyLayout,
-    labels: &[PillLabel],
-    accent: (u8, u8, u8),
-    letters_black: bool,
-    cap_x: f32,
-    cap_w: f32,
-) -> bool {
-    unsafe {
-        let pad = metrics.shadow_pad as f32;
-        let body_w = layout.body_w as f32;
-        let body_h = layout.body_h as f32;
-        let fill = d2d_color(FILL, 1.0);
-        let Some(fill_brush) = solid_brush(target, &fill) else {
-            return false;
-        };
-        let pill = rounded(pad, pad, body_w, body_h, body_h * 0.5);
-        target.FillRoundedRectangle(&pill, &fill_brush);
-        let hair = metrics.hairline as f32;
-        if hair >= 1.0 {
-            let inset = hair * 0.5;
-            let radius = body_h * 0.5 - inset;
-            if radius > 0.0 && body_w > hair && body_h > hair {
-                let stroke = d2d_color((0, 0, 0), HAIRLINE_ALPHA);
-                if let Some(stroke_brush) = solid_brush(target, &stroke) {
-                    let edge = rounded(pad + inset, pad + inset, body_w - hair, body_h - hair, radius);
-                    target.DrawRoundedRectangle(&edge, &stroke_brush, hair, None::<&ID2D1StrokeStyle>);
-                }
-            }
-        }
-        let cap_y = pad + layout.capsule_y as f32;
-        let cap_h = layout.capsule_h as f32;
-        if cap_w > 0.0 && cap_h > 0.0 {
-            let accent_color = d2d_color(accent, 1.0);
-            if let Some(accent_brush) = solid_brush(target, &accent_color) {
-                let capsule = rounded(cap_x, cap_y, cap_w, cap_h, cap_h * 0.5);
-                target.FillRoundedRectangle(&capsule, &accent_brush);
-            }
-        }
-        let gray = d2d_color(INACTIVE, 1.0);
-        let Some(gray_brush) = solid_brush(target, &gray) else {
-            return false;
-        };
-        draw_labels(target, format, layout, labels, metrics, &gray_brush, cap_x, cap_w, false);
-        let letters = if letters_black { (0, 0, 0) } else { (255, 255, 255) };
-        let letter_color = d2d_color(letters, 1.0);
-        if let Some(letter_brush) = solid_brush(target, &letter_color) {
-            draw_contrast_clipped(
-                target,
-                factory,
-                format,
-                layout,
-                labels,
-                metrics,
-                &letter_brush,
-                cap_x,
-                cap_y,
-                cap_w,
-                cap_h,
-            );
-        }
-        true
-    }
 }
 
 unsafe fn draw_labels(
@@ -1765,22 +1686,15 @@ unsafe fn draw_labels(
     format: &IDWriteTextFormat,
     layout: &BodyLayout,
     labels: &[PillLabel],
-    metrics: &FrameMetrics,
     brush: &ID2D1Brush,
-    cap_x: f32,
-    cap_w: f32,
-    only_overlap: bool,
 ) {
     unsafe {
-        let pad = metrics.shadow_pad as f32;
+        let pad = 0.;
         let top = pad;
         let bottom = pad + layout.body_h as f32;
         for (seg, label) in layout.segs.iter().zip(labels.iter()) {
             let left = pad + seg.x as f32;
             let right = left + seg.w as f32;
-            if only_overlap && (right <= cap_x || left >= cap_x + cap_w) {
-                continue;
-            }
             if label.text.is_empty() {
                 continue;
             }
@@ -1795,75 +1709,6 @@ unsafe fn draw_labels(
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
-    }
-}
-
-unsafe fn draw_contrast_clipped(
-    target: &ID2D1RenderTarget,
-    factory: &ID2D1Factory,
-    format: &IDWriteTextFormat,
-    layout: &BodyLayout,
-    labels: &[PillLabel],
-    metrics: &FrameMetrics,
-    brush: &ID2D1Brush,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-) {
-    unsafe {
-        if w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        let shape = rounded(x, y, w, h, h * 0.5);
-        if let Ok(rounded_geometry) = factory.CreateRoundedRectangleGeometry(&shape) {
-            if let Ok(geometry) = rounded_geometry.cast::<ID2D1Geometry>() {
-                if let Ok(layer) = target.CreateLayer(None) {
-                    let mut params = D2D1_LAYER_PARAMETERS {
-                        contentBounds: D2D_RECT_F {
-                            left: 0.0,
-                            top: 0.0,
-                            right: 16384.0,
-                            bottom: 16384.0,
-                        },
-                        geometricMask: ManuallyDrop::new(Some(geometry)),
-                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        maskTransform: std::mem::zeroed(),
-                        opacity: 1.0,
-                        opacityBrush: ManuallyDrop::new(None),
-                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
-                    };
-                    set_identity_mask(&mut params);
-                    target.PushLayer(&params, &layer);
-                    draw_labels(target, format, layout, labels, metrics, brush, x, w, true);
-                    target.PopLayer();
-                    let _mask = ManuallyDrop::into_inner(params.geometricMask);
-                    let _brush = ManuallyDrop::into_inner(params.opacityBrush);
-                    return;
-                }
-            }
-        }
-        let rect = D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        };
-        target.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        draw_labels(target, format, layout, labels, metrics, brush, x, w, true);
-        target.PopAxisAlignedClip();
-    }
-}
-
-fn set_identity_mask(params: &mut D2D1_LAYER_PARAMETERS) {
-    let ptr = &mut params.maskTransform as *mut _ as *mut f32;
-    unsafe {
-        *ptr = 1.0;
-        *ptr.add(1) = 0.0;
-        *ptr.add(2) = 0.0;
-        *ptr.add(3) = 1.0;
-        *ptr.add(4) = 0.0;
-        *ptr.add(5) = 0.0;
     }
 }
 
@@ -2233,6 +2078,7 @@ fn on_primary_click(x: i32, y: i32) {
         }
         let _ = monitor_leave(hwnd);
         DRAG.with(|slot| *slot.borrow_mut() = Some(slide));
+        preview_wake();
     }
 }
 
@@ -2270,6 +2116,7 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     }
     if msg == WM_MOUSEMOVE {
         let (x, y) = signed_point(lparam);
+        illuminate(Some(x));
         motion(x, y, wparam.0 & 1 != 0);
         return LRESULT(0);
     }
@@ -2290,6 +2137,7 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         return LRESULT(0);
     }
     if msg == WM_MOUSELEAVE_LOCAL || (msg == WM_TIMER && wparam.0 == TIMER_DRAG) {
+        if msg==WM_MOUSELEAVE_LOCAL {illuminate(None);}
         poll_drag(hwnd);
         return LRESULT(0);
     }
@@ -2324,6 +2172,28 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_averages_all_four_premultiplied_samples_per_pixel() {
+        let mut dst = [0; 16];
+        let mut src = [0; 64];
+        src[0..4].copy_from_slice(&[10, 30, 55, 63]);
+        src[20..24].copy_from_slice(&[2, 10, 21, 61]);
+        src[12..16].copy_from_slice(&[0, 0, 255, 255]);
+        src[48..52].copy_from_slice(&[255, 0, 0, 255]);
+        resolve_2x(&src, &mut dst, 2);
+        assert_eq!(dst, [3, 10, 19, 31, 0, 0, 64, 64, 64, 0, 0, 64, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn small_displays_get_dense_sampling_with_bounded_scratch() {
+        for (w, h) in [(157,64), (201,80), (236,96)] {
+            assert_eq!(sample_factor(w,h,h/2), 2);
+        }
+        assert_eq!(sample_factor(313,128,64), 1);
+        assert_eq!(sample_factor(512,64,32), 2);
+        assert_eq!(sample_factor(513,64,32), 1);
+    }
 
     #[test]
     fn metrics_use_px_and_keep_hairline_when_shrunk() {
@@ -2449,7 +2319,7 @@ mod tests {
             let expected_edge = if active == 0 { Edge::Last } else { Edge::First };
             assert_eq!(slide.region(&visible, Some(owner), outside_x, y), Some(DragRegion::Edge(expected_edge)));
             assert_eq!(slide.region(&visible, None, outside_x, y), None);
-            for outside_y in [pill.y - 1, pill.y + pill.h] {
+            for outside_y in [pill.y - pill.h, pill.y + pill.h * 2] {
                 assert_eq!(slide.destination(&visible, Some(owner), outside_x, outside_y), None);
             }
             assert_eq!(slide.destination(&visible, Some(owner), outside_x, y), Some(if active == 0 { 2 } else { 0 }));
@@ -2476,7 +2346,7 @@ mod tests {
             let preserves = |msg: Option<&MSG>| is_pending_local_up(&slide, &visible, Some(owner), receiver, true, msg);
             assert!(!preserves(next().as_ref())); // no up: never park a gesture
             unsafe {
-                PostMessageW(Some(receiver), WM_LBUTTONUP, WPARAM(0), paint_point(outside_x, pill.y - 1)).unwrap();
+                PostMessageW(Some(receiver), WM_LBUTTONUP, WPARAM(0), paint_point(x_from, pill.y - pill.h)).unwrap();
             }
             assert!(!preserves(next().as_ref())); // genuine vertical abandon
             assert!(unsafe { PeekMessageW(&mut msg, Some(receiver), WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) }.as_bool());
@@ -2489,7 +2359,7 @@ mod tests {
             assert!(unsafe { PeekMessageW(&mut msg, Some(receiver), WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) }.as_bool());
             unsafe {
                 PostMessageW(Some(receiver), WM_MOUSELEAVE_LOCAL, WPARAM(0), LPARAM(0)).unwrap();
-                PostMessageW(Some(receiver), WM_LBUTTONUP, WPARAM(0), paint_point(outside_x, y)).unwrap();
+                PostMessageW(Some(receiver), WM_LBUTTONUP, WPARAM(0), paint_point(outside_x, pill.y + pill.h * 4)).unwrap();
             }
             assert!(unsafe { PeekMessageW(&mut msg, Some(receiver), 0, 0, PM_REMOVE) }.as_bool());
             assert_eq!(msg.message, WM_MOUSELEAVE_LOCAL);
@@ -2518,6 +2388,68 @@ mod tests {
                 WM_INPUTLANGCHANGEREQUEST, PM_REMOVE) }.as_bool());
         }
         unsafe { DestroyWindow(receiver).unwrap(); }
+    }
+
+    #[test]
+    fn directional_overrun_keeps_the_end_through_vertical_motion_but_never_latches_a_vertical_drag() {
+        let owner = FocusOwner { hwnd: 8, epoch: 6 };
+        let m = frame_metrics(96);
+        let body = layout_body(&[20, 20, 20], &m);
+        let (pill, segs) = hit_ranges(m.shadow_pad, m.shadow_pad, &body, m.gap);
+        let left = pill.x;
+        let right = left + pill.w;
+        let bottom = pill.y + pill.h;
+        let middle = pill.y + pill.h / 2;
+        for (active, start_x, side, x_out, x_approach, x_gutter, x_back, expected) in [
+            (0, left + 20, Edge::Last, right + 60, right - 2, right - 6, right - 20, 3),
+            (2, right - 20, Edge::First, left - 60, left + 2, left + 6, left + 20, 1),
+        ] {
+            let (cap_x, width) = capsule_target(&body, active, m.shadow_pad);
+            let frame = HitSnap { owner, origin_x: 0, origin_y: 0, pill, segs: segs.clone(), active,
+                request_hkls: vec![Some(1), Some(2), Some(3)], capsule: CapsulePose::from_edges(cap_x, width),
+                track: Track { left: f64::from(left + m.inset), right: f64::from(right - m.inset) } };
+            let begin = || Slide::begin(&frame, Some(owner), start_x, middle, 100).unwrap();
+            let lower = bottom + 150;
+            assert_eq!(begin().region(&frame, Some(owner), start_x, bottom + 1), None);
+            assert_eq!(begin().region(&frame, Some(owner), x_out, lower), None);
+            assert!(begin().finish(&frame, Some(owner), start_x, lower).is_none());
+            assert!(begin().finish(&frame, Some(owner), x_out, lower).is_none());
+            let mut slide = begin();
+            let near = slide.region(&frame, Some(owner), x_approach, bottom + 5);
+            assert_eq!(near, Some(DragRegion::Approach));
+            assert_eq!(slide.step(near, Some(true), true, 116), DragStep::Continue);
+            assert!(slide.destination(&frame, Some(owner), x_approach, bottom + 5).is_none());
+            let diagonal = slide.region(&frame, Some(owner), x_out, bottom + 7);
+            assert_eq!(diagonal, Some(DragRegion::Edge(side))); // first side sample can be slightly low
+            assert_eq!(slide.step(diagonal, Some(true), true, 132), DragStep::Continue);
+            assert!(slide.follow_region(diagonal, x_out, bottom + 7, 132));
+            let deep = slide.region(&frame, Some(owner), x_out, lower);
+            assert_eq!(deep, Some(DragRegion::Edge(side)));
+            assert_eq!(slide.region(&frame, Some(owner), x_out, pill.y - 150), deep);
+            assert_eq!(slide.region(&frame, Some(owner), x_gutter, lower), deep);
+            assert_eq!(slide.region(&frame, Some(owner), x_back, lower), None);
+            assert_eq!(slide.region(&frame, None, x_out, lower), None);
+            assert!(!slide.follow_region(deep, x_gutter, lower, 148)); // preserve the already painted edge pose
+            let (painted_first, painted_last) = (slide.pose.left(), slide.pose.left() + slide.pose.width);
+            match side {
+                Edge::First => assert_eq!(painted_first, frame.track.left),
+                Edge::Last => assert_eq!(painted_last, frame.track.right),
+            }
+            assert_eq!(slide.step(deep, Some(false), true, 164), DragStep::Release);
+            let mut drag = Some(slide);
+            let mut release = || drag.take().and_then(|g| g.finish(&frame, Some(owner), x_out, lower));
+            assert_eq!(release(), Some((owner, expected)));
+            assert_eq!(release(), None);
+
+            let mut reentry = begin();
+            let straight = reentry.region(&frame, Some(owner), x_out, middle);
+            assert_eq!(reentry.step(straight, Some(true), true, 116), DragStep::Continue);
+            let inside = reentry.region(&frame, Some(owner), (left + right) / 2, middle);
+            assert_eq!(inside, Some(DragRegion::Segment(1)));
+            assert_eq!(reentry.step(inside, Some(true), true, 132), DragStep::Continue);
+            assert_eq!(reentry.region(&frame, Some(owner), x_out, lower), None); // latch cleared
+            assert_eq!(reentry.finish(&frame, Some(owner), (left + right) / 2, middle), Some((owner, 2)));
+        }
     }
 
     #[test]
@@ -2589,8 +2521,7 @@ mod tests {
         impl Drop for Com { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
         let _com = Com;
         let mut p = Presenter::open();
-        p.accent = (0x28, 0x5b, 0xd8);
-        p.letters_black = false;
+        p.palette=Palette::preset(false,0);
         p.labels = vec![
             PillLabel { text: "EN".into(), request_hkl: Some(1) },
             PillLabel { text: "RU".into(), request_hkl: Some(2) },
@@ -2605,8 +2536,11 @@ mod tests {
         let a = CapsulePose::from_edges(left, width);
         let b = CapsulePose { center: a.center + 18.0, width: a.width };
         let y = (pad + p.layout.capsule_y + 3) as usize;
-        let probe = |v: &[u8], x: usize| v[(y * w as usize + x) * 4 .. (y * w as usize + x) * 4 + 4] == [0xd8, 0x5b, 0x28, 0xff];
-        let surface = p.draw_frame(w, h, &p.layout.clone(), a.left() as f32, a.width as f32).unwrap();
+        let probe = |v: &[u8], x: usize| {
+            let offset=(y*w as usize+x)*4;
+            v[offset] as i32 - v[offset+2] as i32 > 65
+        };
+        let surface = p.render_pixels(w,h,a.left() as f32,a.width as f32).unwrap();
         let (pill, segs) = hit_ranges(pad, pad, &p.layout, metrics.gap);
         let edge_y = pill.y + pill.h / 2 - 3;
         for (edge_x, end) in [(pill.x, 0), (pill.x + pill.w - 1, 1)] {
@@ -2699,14 +2633,6 @@ mod tests {
 
     #[test]
     fn shadow_composite_and_opacity_are_premultiplied() {
-        assert_eq!(shadow_alpha(0), 0);
-        assert_eq!(shadow_alpha(255), 51);
-        assert_eq!(FILL, (0xF4, 0xF4, 0xF5));
-        assert_eq!(INACTIVE, (0x6B, 0x6B, 0x70));
-        let mut dst = [0u8, 0, 0, 51, 9, 8, 7, 6];
-        composite_over(&mut dst, &[255, 255, 255, 255, 0, 0, 0, 0]);
-        assert_eq!(&dst[0..4], &[255, 255, 255, 255]);
-        assert_eq!(&dst[4..8], &[9, 8, 7, 6]);
         let mut px = [10u8, 20, 30, 40];
         scale_premul(&mut px, 0.5);
         assert_eq!(px, [5, 10, 15, 20]);
@@ -2716,44 +2642,17 @@ mod tests {
     }
 
     #[test]
-    fn three_pass_box_blur_matches_a_clamped_kernel() {
-        let mut mask = vec![0u8, 255, 0];
-        blur_mask(&mut mask, 3, 1, 1);
-        assert_eq!(mask, slow_blur3(&[0, 255, 0], 3, 1, 1));
-        let solid = vec![200u8; 25];
-        let mut blurred = solid.clone();
-        blur_mask(&mut blurred, 5, 5, 1);
-        assert_eq!(blurred, solid);
-    }
-
-    fn slow_blur3(src: &[u8], w: i32, h: i32, r: i32) -> Vec<u8> {
-        let mut cur = src.to_vec();
-        let denom = (r * 2 + 1) as i32;
-        for _ in 0..3 {
-            let mut horizontal = vec![0u8; cur.len()];
-            for y in 0..h {
-                for x in 0..w {
-                    let mut sum = 0i32;
-                    for k in -r..=r {
-                        let sx = (x + k).clamp(0, w - 1);
-                        sum += cur[(y * w + sx) as usize] as i32;
-                    }
-                    horizontal[(y * w + x) as usize] = (sum / denom) as u8;
-                }
-            }
-            let mut vertical = vec![0u8; cur.len()];
-            for x in 0..w {
-                for y in 0..h {
-                    let mut sum = 0i32;
-                    for k in -r..=r {
-                        let sy = (y + k).clamp(0, h - 1);
-                        sum += horizontal[(sy * w + x) as usize] as i32;
-                    }
-                    vertical[(y * w + x) as usize] = (sum / denom) as u8;
-                }
-            }
-            cur = vertical;
-        }
-        cur
+    fn optical_shadow_fades_to_zero_at_bitmap_edges() {
+        let mut v=vec![0;160*64*4];
+        Lens{w:160,h:64,pad:16,height:32,center:37.,width:36.,cap_h:26.,
+            palette:Palette::preset(true,0),motion:Motion::default()}.draw(&mut v,&vec![0;128*32], None);
+        assert!(v.chunks_exact(4).all(|px|px[..3].iter().all(|c|*c<=px[3])));
+        assert_eq!(v[3],0);
+        assert!(v[(50*160+80)*4+3]>0);
+        assert_eq!(v[(63*160+80)*4+3],0);
     }
 }
+
+#[cfg(test)]
+#[path = "render_proof.rs"]
+mod render_proof;

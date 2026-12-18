@@ -1,5 +1,8 @@
 [package]
 name = "lng"
+version = "8.1.0"
+description = "A Windows keyboard layout switcher at the text caret"
+publish = false
 edition = "2021"
 
 [profile.release]
@@ -36,3 +39,7 @@ features = [
   "Win32_UI_TextServices",
   "Win32_UI_WindowsAndMessaging",
 ]
+
+[[example]]
+name = "lng_npp"
+crate-type = ["cdylib"]

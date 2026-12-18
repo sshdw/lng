@@ -53,6 +53,11 @@ const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 const ICON_ID: u32 = 1;
 const CMD_RUN_AT_STARTUP: usize = 1;
 const CMD_QUIT: usize = 2;
+const CMD_COLOR: usize = 10;
+const CMD_COLOR_LAST: usize = CMD_COLOR + 3;
+const CMD_AUTO: usize = 14;
+const CMD_PRACTICE: usize = 15;
+const CMD_GLASS: usize = 16;
 const LIGHT_PILL: (u8, u8, u8) = (0xF4, 0xF4, 0xF5);
 
 pub static TRAY_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -156,6 +161,7 @@ pub unsafe fn run(mutex: HANDLE, tray: HWND, pill: HWND) -> ExitCode {
         SetWindowLongPtrW((*session).tray, GWLP_USERDATA, session as isize);
         present::startup();
         focus_track::install();
+        crate::auto_edit::enable(crate::glass::preference(crate::glass::AUTO)==1);
         switch_layout::advise();
         add_icon(session);
         let code = pump();
@@ -228,7 +234,7 @@ unsafe extern "system" fn tray_wnd_proc(
         if msg == WM_SETTINGCHANGE {
             present::on_motion_settings_change();
         }
-        if msg == WM_SETTINGCHANGE && immersive_color_set(lparam) {
+        if msg == WM_SETTINGCHANGE || msg == 0x0015 || msg == 0x031A {
             let _ = PostMessageW(
                 Some(hwnd),
                 present::WM_APP_ACCENT,
@@ -290,6 +296,29 @@ unsafe fn open_menu(session: *mut Session, x: i32, y: i32) {
             return;
         }
         match cmd {
+            CMD_COLOR..=CMD_COLOR_LAST => {
+                if crate::glass::save(crate::glass::PALETTE,(cmd-CMD_COLOR) as u32) {
+                    present::on_accent();
+                    replace_icon(session);
+                }
+            }
+            CMD_PRACTICE => {
+                if let Ok(exe)=std::env::current_exe() {
+                    let _=std::process::Command::new(exe).arg("--practice").spawn();
+                }
+            }
+            CMD_AUTO => {
+                let current = crate::glass::preference(crate::glass::AUTO);
+                if crate::glass::save(crate::glass::AUTO,u32::from(current!=1)) {
+                    crate::auto_edit::enable(current!=1);
+                }
+            }
+            CMD_GLASS => {
+                let disabled = crate::glass::preference(crate::glass::FLAT)==1;
+                if crate::glass::save(crate::glass::FLAT,u32::from(!disabled)) {
+                    present::on_accent();
+                }
+            }
             CMD_RUN_AT_STARTUP => toggle_autostart(),
             CMD_QUIT => quit(session),
             _ => {}
@@ -299,6 +328,16 @@ unsafe fn open_menu(session: *mut Session, x: i32, y: i32) {
 
 unsafe fn fill_menu(menu: HMENU) -> bool {
     unsafe {
+        let selected=crate::glass::preference(crate::glass::PALETTE);
+        let flags=|checked| if checked {MF_STRING | MF_CHECKED} else {MF_STRING};
+        for (index,name) in [w!("Glacier"),w!("Jade"),w!("Iris"),w!("Windows accent")].into_iter().enumerate(){
+            if AppendMenuW(menu,flags(selected==index as u32),CMD_COLOR+index,name).is_err(){return false}
+        }
+        if AppendMenuW(menu,flags(crate::glass::preference(crate::glass::FLAT)!=1),CMD_GLASS,w!("Glass refraction")).is_err()
+            || AppendMenuW(menu,MF_SEPARATOR,0,PCWSTR::null()).is_err()
+            || AppendMenuW(menu,flags(crate::glass::preference(crate::glass::AUTO)==1),CMD_AUTO,w!("Auto-correct EN ↔ RU across apps")).is_err()
+            || AppendMenuW(menu,MF_STRING,CMD_PRACTICE,w!("Typing test…")).is_err()
+            || AppendMenuW(menu,MF_SEPARATOR,0,PCWSTR::null()).is_err(){return false}
         let run_flags = if autostart_checked() {
             MF_STRING | MF_CHECKED
         } else {
@@ -358,6 +397,7 @@ unsafe fn shutdown(session: *mut Session) {
             return;
         }
         (*session).cleaned = true;
+        crate::auto_edit::enable(false);
         focus_track::shutdown();
         switch_layout::unadvise();
         present::release();

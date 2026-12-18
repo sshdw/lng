@@ -43,6 +43,14 @@ pub const WM_APP_WAKE: u32 = WM_APP + 1;
 pub const WM_APP_UIA: u32 = WM_APP + 2;
 
 const UIA_WAKE: u32 = WM_APP + 1;
+const UIA_CORRECT: u32 = WM_APP + 9;
+
+pub(crate) fn post_correction(serial: usize) {
+    let thread = UIA_TID.load(Ordering::Acquire);
+    if thread != 0 {
+        unsafe { let _ = PostThreadMessageW(thread, UIA_CORRECT, WPARAM(serial), LPARAM(0)); }
+    }
+}
 const QUEUE_CAP: usize = 128;
 const HIDE_DELAY_MS: u64 = 80;
 const V_NEG: u8 = 0;
@@ -788,6 +796,9 @@ unsafe extern "system" fn hook_proc(
     if STOPPED.load(Ordering::Acquire) || is_our_window(hwnd) {
         return;
     }
+    if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_FOCUS {
+        crate::auto_edit::cancel();
+    }
     let raw = hwnd.0 as isize;
     if raw == 0 {
         return;
@@ -960,6 +971,10 @@ unsafe fn message_loop(auto: Option<IUIAutomation>) {
                 service(&auto);
                 continue;
             }
+            if msg.message == UIA_CORRECT {
+                if let Some(a) = &auto { crate::auto_edit::apply(a, msg.wParam.0); }
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -1012,6 +1027,28 @@ fn empty_pod(job: &Job) -> UiaPod {
     }
 }
 
+// Scintilla frequently has no native caret or UIA text range. Query only
+// scalar position/geometry from the exact focused control on our UIA worker.
+fn scintilla_caret(input:HWND)->Option<Rect> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect,SendMessageTimeoutW,SMTO_ABORTIFHUNG,SMTO_ERRORONEXIT};
+    let mut name=[0u16;32];
+    let n=unsafe{GetClassNameW(input,&mut name)} as usize;
+    if !name[..n].iter().copied().eq("Scintilla".encode_utf16()) {return None}
+    let read=|msg,l|{
+        let mut value=0;
+        let ok=unsafe{SendMessageTimeoutW(input,msg,WPARAM(0),LPARAM(l),SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT,12,Some(&mut value))};
+        (ok.0!=0).then_some(value as isize)
+    };
+    if read(2140,0)?!=0 {return None}
+    let pos=read(2008,0)?;
+    if pos<0{return None}
+    let mut pt=POINT{x:i32::try_from(read(2164,pos)?).ok()?,y:i32::try_from(read(2165,pos)?).ok()?};
+    let mut client=windows::Win32::Foundation::RECT::default();
+    unsafe{GetClientRect(input,&mut client)}.ok()?;
+    if pt.x<0 || pt.x>=client.right || pt.y<0 || pt.y>=client.bottom || !to_screen(input,&mut pt) {return None}
+    Some(Rect{x:pt.x,y:pt.y,w:1,h:1})
+}
+
 fn resolve(auto: &IUIAutomation, job: &Job) -> UiaPod {
     let mut pod = empty_pod(job);
     let root = ancestor_root(hwnd_from(job.hwnd));
@@ -1019,6 +1056,15 @@ fn resolve(auto: &IUIAutomation, job: &Job) -> UiaPod {
     pod.input = input.0 as isize;
     if !event_can_describe_input(job.hwnd, root.0 as isize, Some(pod.input))
         || (job.external_focus != 0 && job.external_focus != pod.input) { return pod; }
+    if job.external_focus==0 {
+        if let Some(rect)=scintilla_caret(input) {
+            if foreground_input(root)==Some(input) {
+                pod.verdict=V_POS;
+                write_rect(&mut pod,Some(rect));
+            }
+            return pod;
+        }
+    }
     let Ok(element) = (unsafe { auto.GetFocusedElement() }) else { return pod; };
     let host = hwnd_from(element_host(auto, &element));
     if !native_related(host, input) || ancestor_root(host) != root { return pod; }
@@ -1043,7 +1089,7 @@ fn write_rect(pod: &mut UiaPod, rect: Option<Rect>) {
     }
 }
 
-fn element_host(auto: &IUIAutomation, element: &IUIAutomationElement) -> isize {
+pub(crate) fn element_host(auto: &IUIAutomation, element: &IUIAutomationElement) -> isize {
     let walker = unsafe { auto.ControlViewWalker() }.ok();
     nearest_native_root(element.clone(), native_root, |node| {
         unsafe { walker.as_ref()?.GetParentElement(node) }.ok()
@@ -1083,13 +1129,13 @@ fn native_root(element: &IUIAutomationElement) -> isize {
     hwnd.0 as isize
 }
 
-fn explicit_bool(value: &VARIANT) -> Option<bool> {
+pub(crate) fn explicit_bool(value: &VARIANT) -> Option<bool> {
     // A provider's reserved "not supported" is VT_UNKNOWN; do not coerce it.
     let data = unsafe { &*value.Anonymous.Anonymous };
     (data.vt == VT_BOOL).then(|| unsafe { data.Anonymous.boolVal.0 != 0 })
 }
 
-fn explicit_password(element: &IUIAutomationElement) -> Option<bool> {
+pub(crate) fn explicit_password(element: &IUIAutomationElement) -> Option<bool> {
     unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
         .ok().and_then(|v| explicit_bool(&v))
 }
@@ -1142,7 +1188,7 @@ fn is_desktop(auto: &IUIAutomation, element: &IUIAutomationElement) -> bool {
     }
 }
 
-fn value_readonly(element: &IUIAutomationElement) -> Option<bool> {
+pub(crate) fn value_readonly(element: &IUIAutomationElement) -> Option<bool> {
     let value = pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)?;
     unsafe { value.CurrentIsReadOnly() }.ok().map(|v| v.as_bool())
 }

@@ -9,7 +9,12 @@ pub use windows::core::{
 };
 
 mod accent;
+mod auto_edit;
+mod backdrop;
 mod focus_track;
+mod glass;
+mod correction;
+mod practice;
 mod layout_codes;
 mod pill_geom;
 mod present;
@@ -29,6 +34,10 @@ use windows::core::PCWSTR;
 fn main() -> ExitCode {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        if std::env::args_os().nth(1).is_some_and(|a|a=="--practice") {
+            return if practice::open().is_ok() {ExitCode::SUCCESS} else {ExitCode::FAILURE};
+        }
 
         let mutex = match tray::create_mutex() {
             tray::MutexStatus::AlreadyRunning => return ExitCode::SUCCESS,

@@ -293,7 +293,7 @@ Security/privacy notes: UIA range reads only at Space and checks focus/identity/
 
 ## 9. Key sources fetched (2026-12-18)
 
-- LNG working tree: `/tmp/opencode/work/lng` (files above), `tests/corpus.txt`, `tests/make-trigrams.mjs`, `THIRD-PARTY-NOTICES.txt`.
+- LNG working tree at the time of review (files above), `tests/corpus.txt`, `tests/make-trigrams.mjs`, `THIRD-PARTY-NOTICES.txt`.
 - Switch Please: https://github.com/marrakesh/switch-please (commit `64e18f24a8e706cddde22a52a6eaa9445381c914`; `src/SwitchPlease.Core/Detection/*.cs`, `ConversionPlanner.cs`, `src/SwitchPlease.Win32/WindowsSpellChecker.cs`, `README.md`, `docs/internals.md`, `tests/SwitchPlease.Core.Tests/*`).
 - Mahou: https://gitea.com/BladeMight/Mahou (commit `0bbe83e`), https://github.com/iamkarlson/Mahou, `Mahou/Classes/KMHook.cs`, `AS_dict.txt`, `Dictionaries-origin/`.
 - ruSwitch: https://github.com/alexfrmn/ruswitch (commit `23798ba`), `detector.py`, `dictionary.py`, `prepare_dicts.py`, `README.md`, `config.py`.

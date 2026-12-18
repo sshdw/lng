@@ -10,13 +10,13 @@
 
 </div>
 
-> **Release status:** v9.0 is a Windows x64 release candidate on `feature/lng-v9-intelligent-correction`. Final evaluation numbers, the published `LNG-v9.0-Windows-x64.zip` link and its verified SHA-256 checksums are pending the release checklist in [docs/release/v9.0-release-candidate.md](docs/release/v9.0-release-candidate.md). The 8.1 user guide and evidence remain unchanged in [V81.md](V81.md) and [v81-evidence](v81-evidence/RESULTS.md) for rollback reference.
+> **Release status:** v9.0.0 is the Windows x64 release candidate on `feature/lng-v9-intelligent-correction` (draft PR #2). Final dev/sealed evaluation results and release notes will be published in [docs/benchmarks/evaluation.md](docs/benchmarks/evaluation.md) and [docs/V9-DEVLOG.md](docs/V9-DEVLOG.md); the verified `LNG-v9.0-Windows-x64.zip` archive and SHA-256 checksum are added after CI packaging and release approval. The download link above remains `releases/latest` until v9.0 is published. The 8.1 user guide and evidence remain unchanged in [V81.md](V81.md) and [v81-evidence](v81-evidence/RESULTS.md) for rollback reference.
 
 LNG puts a small keyboard layout switcher next to the text caret. Click a language or drag the active lens and release. Your editor keeps focus. The switcher follows Windows layout changes and disappears when you leave the field.
 
 ## Get started
 
-1. Download `LNG-v9.0-Windows-x64.zip` from [Releases](https://github.com/sshdw/lng/releases) and extract it. The executable and optional plugin are unsigned. (The v9.0 archive link and checksum are published after final evaluation and CI packaging.)
+1. Download `LNG-v9.0-Windows-x64.zip` from [Releases](https://github.com/sshdw/lng/releases) and extract it. The executable and optional plugin are unsigned. (The v9.0 archive is published after final evaluation, CI packaging and checksum verification; `releases/latest` remains the 8.1 build until then.)
 2. Quit any earlier LNG instance from the notification area. Run `lng.exe` and click a text field. LNG uses the layouts already installed in Windows.
 3. Right-click the LNG tray icon to pick **Glacier**, **Jade**, **Iris** or **Windows accent**. You can also toggle refraction, turn on automatic correction and choose whether LNG starts with Windows.
 
@@ -32,7 +32,7 @@ With both US English and Russian installed, turn on **Auto-correct EN ↔ RU acr
 | EN | `ghbdtttn` | привееет | RU |
 | RU | `руддщ` | hello | EN |
 
-LNG 9 replaces the 8.1 presence-only detector with a portable `lng-core` engine: frequency-ranked English and Russian lexicons, smoothed character trigram models, physical-layout mapping for punctuation keys, bounded sentence-context estimation, repeated-letter normalization for scoring and common-transliteration protection. Short words can be corrected when the surrounding sentence supports them (`z` → `я`, `lf` → `да`, `yt` → `не`, `ytn` → `нет` in Russian context), and informal/slang vocabulary from LNG's curated lists and the frequency model is recognized without rewriting ordinary valid words or stretched spellings (the output keeps the typed length, so `ghbdtttn` becomes `привееет`).
+LNG 9 replaces the 8.1 presence-only detector with a portable `lng-core` engine: frequency-ranked English and Russian lexicons, smoothed character trigram models, physical-layout mapping for punctuation keys, bounded sentence-context estimation, repeated-letter normalization for scoring and common-transliteration protection. Eligible words are 1–33 characters. Short words can be corrected when the surrounding sentence supports them (`z` → `я`, `lf` → `да`, `yt` → `не`, `ytn` → `нет` in Russian context), and informal/slang vocabulary from LNG's curated lists and the frequency model is recognized without rewriting ordinary valid words or stretched spellings (the output keeps the typed length, so `ghbdtttn` becomes `привееет`). Correction pairs only standard US English and Russian layouts; Kazakh and all other layouts remain manual-switching only, and Kazakh or other non-Russian Cyrillic text is protected from correction.
 
 **Manual check.** With auto-correct enabled and no modifier keys held, press **Pause/Break** with the caret at the end of a word. LNG checks the word immediately before the caret and replaces it in place without adding a space. The cross-app listener supports this manual trigger; the Typing test and Notepad++ plugin use Space only.
 
@@ -79,4 +79,4 @@ cargo build --locked --manifest-path crates/lng-core/Cargo.toml --release --bin 
 
 The application is `target/release/lng.exe`. The packaging script includes the optional plugin, `V9.md`, notices and SHA-256 checksums in `target/dist`. Language tables and evaluation datasets are regenerated at build/research time with Python 3's standard library (plus Node only for the legacy 8.1 trigram script); the application does not need Python, Qt, Node or a web runtime.
 
-See the [v9 user guide](V9.md), [development log](docs/V9-DEVLOG.md), [release candidate checklist](docs/release/v9.0-release-candidate.md), [v8.1 guide](V81.md), [v8.1 verification and interactive fixtures](v81-evidence/RESULTS.md) and [third-party credits](THIRD-PARTY-NOTICES.txt).
+See the [v9 user guide](V9.md), [development log](docs/V9-DEVLOG.md), [evaluation methodology](docs/benchmarks/methodology.md), [release candidate checklist](docs/release/v9.0-release-candidate.md), [v8.1 guide](V81.md), [v8.1 verification and interactive fixtures](v81-evidence/RESULTS.md) and [third-party credits](THIRD-PARTY-NOTICES.txt).

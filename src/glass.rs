@@ -238,9 +238,9 @@ fn shadow_base(dark: bool, busy: f32) -> f32 {
     base * (0.85 + 0.50 * unit(busy))
 }
 
-/// Calmer rim over bright backgrounds, full energy over dark ones.
+/// Calmer rim over bright backgrounds, full energy over dark and neutral ones.
 fn rim_rolloff(mean_luma: f32) -> f32 {
-    1. - 0.45 * unit(mean_luma)
+    1. - 0.45 * unit((mean_luma - 0.5) * 2.)
 }
 
 impl Lens {
@@ -367,11 +367,13 @@ impl Lens {
                     } else {
                         0.
                     };
+                    // The outer rim keeps the capsule silhouette solid at
+                    // neutral luminance; roll-off only calms bright backdrops.
                     let rim = unit(
                         (hot
-                            + (0.44 + 0.48 * lobe) * bell((edge - 0.38) / sigma_rim)
-                            + 0.24 * lobe * bell((edge - 2.1) / sigma_lobe)
-                            + 0.07 * bell((edge - 4.6) / 2.8))
+                            + (0.58 + 0.62 * lobe) * bell((edge - 0.38) / sigma_rim)
+                            + 0.30 * lobe * bell((edge - 2.1) / sigma_lobe)
+                            + 0.09 * bell((edge - 4.6) / 2.8))
                             * energy,
                     ) * rim_rolloff(mean_luma);
                     (c, alpha) = over(c, alpha, WHITE, rim);
@@ -534,12 +536,53 @@ mod tests {
         assert!(transmission_scale(1., 1.) < transmission_scale(0., 1.));
         assert_eq!(transmission_scale(0., 0.), 0.);
         assert!((rim_rolloff(0.) - 1.0).abs() < 1e-6);
-        assert!((rim_rolloff(0.5) - 0.775).abs() < 1e-6);
+        assert!((rim_rolloff(0.5) - 1.0).abs() < 1e-6);
+        assert!((rim_rolloff(0.75) - 0.775).abs() < 1e-6);
         assert!((rim_rolloff(1.) - 0.55).abs() < 1e-6);
-        for luma in [0.0f32, 0.2, 0.5, 0.8, 1.0] {
+        let mut previous = 1.0f32;
+        for luma in [0.0f32, 0.25, 0.5, 0.6, 0.75, 0.9, 1.0] {
             let r = rim_rolloff(luma);
             assert!((0.55..=1.0).contains(&r));
+            assert!(r <= previous + 1e-6);
+            previous = r;
         }
+    }
+
+    #[test]
+    fn outer_capsule_endpoints_stay_painted_after_rim_changes() {
+        // Mirrors the 96-DPI Presenter replay geometry: 2 labels of 20 px,
+        // 2x2 supersampling, active capsule on the first segment.
+        let (w, h, factor) = (124usize, 64usize, 2usize);
+        let lens = Lens {
+            w: w * factor,
+            h: h * factor,
+            pad: 16 * factor,
+            height: 32 * factor,
+            center: 39.0 * factor as f32,
+            width: 40.0 * factor as f32,
+            cap_h: 26.0 * factor as f32,
+            motion: Motion::default(),
+            palette: Palette::preset(false, 0),
+        };
+        let glyphs = vec![0u8; (lens.w - 2 * lens.pad) * lens.height];
+        let mut src = vec![0u8; lens.w * lens.h * 4];
+        lens.draw(&mut src, &glyphs, None);
+        let alpha = |x: usize, y: usize| {
+            let mut sum = 0u16;
+            for dy in 0..factor {
+                for dx in 0..factor {
+                    let sx = x * factor + dx;
+                    let sy = y * factor + dy;
+                    sum += src[(sy * lens.w + sx) * 4 + 3] as u16;
+                }
+            }
+            ((sum + 2) / 4) as u8
+        };
+        let edge_y = 29usize;
+        assert!(alpha(16, edge_y) >= 128, "left endpoint alpha {}", alpha(16, edge_y));
+        assert!(alpha(107, edge_y) >= 128, "right endpoint alpha {}", alpha(107, edge_y));
+        assert!(alpha(16, 16) < 128, "rounded corner must stay unpainted");
+        assert!(alpha(107, 16) < 128, "rounded corner must stay unpainted");
     }
 
     fn test_lens(height: usize, dark: bool, index: u32, motion: Motion) -> (Lens, usize, usize) {

@@ -120,6 +120,20 @@ const CONTEXT_KEY_CHARS: &str = ".,;[]'`{}:<>~\"";
 /// punctuation-key letters (e.g. wrong-layout "gjcnfhf.cm" -> "постараюсь")
 /// are recognized as one physically mapped word when that mapping is a known
 /// Russian word; otherwise punctuation is treated as ordinary separators.
+/// True when a Latin chunk has a punctuation key followed by a letter, as in
+/// wrong-layout "gjcnfhf.cm" -> "постараюсь" or "hf,jnf." -> "работаю".
+/// Trailing punctuation alone ("Note:", "Hence,", "here,") is not an internal
+/// key, so those chunks must be classified as ordinary English words.
+fn has_internal_key(chunk: &str) -> bool {
+    let chars: Vec<char> = chunk.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if CONTEXT_KEY_CHARS.contains(c) && chars[i + 1..].iter().any(|x| x.is_alphabetic()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn context_words(fragment: &str) -> Vec<String> {
     let mut out = Vec::new();
     for chunk in fragment.split_whitespace() {
@@ -142,7 +156,7 @@ fn context_words(fragment: &str) -> Vec<String> {
                     let a = score::analyze(Lang::Ru, &m);
                     let chars = m.chars().count();
                     let avg = model_avg(a.model, chars);
-                    if a.known || avg.is_some_and(|v| v >= -1.75) {
+                    if a.known || (has_internal_key(&low) && avg.is_some_and(|v| v >= -1.75)) {
                         out.push(m);
                         continue;
                     }
@@ -227,24 +241,25 @@ pub fn analyze_context(context: &str) -> ContextInfo {
     let tail = &context[tail_start..];
     let mut words: Vec<String> = context_words(tail);
     let mut sentence_reset = tail_start > 0;
-    if words.is_empty() {
+    let mut used_prev = false;
+    if words.is_empty() && tail_start > 0 {
         // Token is the first word of a new sentence: look at the previous
-        // sentence at reduced weight.
+        // sentence at reduced weight. Strip the trailing boundary/whitespace
+        // characters (including CRLF) before locating that sentence's start.
         let prev = &context[..tail_start];
-        let prev_tail_start = last_sentence_boundary(prev);
-        words = context_words(&prev[prev_tail_start..]);
-        sentence_reset = prev_tail_start > 0;
+        let prev_text = prev.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '.' | '!' | '?' | '"' | '\'' | '»' | '”' | ')' | ']')
+        });
+        let prev_tail_start = last_sentence_boundary(prev_text);
+        words = context_words(&prev_text[prev_tail_start..]);
+        sentence_reset = true;
+        used_prev = true;
     }
     // Walk newest first.
     let mut num = 0.0f32;
     let mut den = 0.0f32;
     for (i, w) in words.iter().rev().take(12).enumerate() {
-        let weight = 0.72f32.powi(i as i32)
-            * if sentence_reset && tail_start > 0 && i == 0 && false {
-                0.5
-            } else {
-                1.0
-            };
+        let weight = 0.72f32.powi(i as i32) * if used_prev { 0.5 } else { 1.0 };
         if let Some((ev, ww)) = word_evidence(w) {
             num += ev * weight * ww;
             den += weight * ww;
@@ -284,5 +299,32 @@ mod tests {
         assert!(analyze_context("опровергает ").bias > 0.2);
         assert!(analyze_context("Z gjcnfhf.cm ").bias > 0.4);
         assert!(analyze_context("Вуызшеу ").bias < -0.4);
+    }
+
+    #[test]
+    fn previous_sentence_fallback_uses_reduced_weight() {
+        let en = analyze_context("I am at the bus stop now. ");
+        assert!(en.bias < -0.4, "bias={}", en.bias);
+        assert!(en.confidence > 0.0 && en.confidence < 2.0);
+        let ru = analyze_context("Привет, как дела? ");
+        assert!(ru.bias > 0.4, "bias={}", ru.bias);
+        let crlf = analyze_context("Hello!\r\n");
+        assert!(crlf.bias < -0.3, "bias={}", crlf.bias);
+        let empty = analyze_context("");
+        assert!(empty.bias.abs() < 0.001);
+        assert_eq!(empty.confidence, 0.0);
+        // Current-sentence words take precedence without previous-sentence fallback.
+        let mixed = analyze_context("I love this band. Я постараюсь ");
+        assert!(mixed.bias > 0.3, "bias={}", mixed.bias);
+    }
+
+    #[test]
+    fn punctuation_chunks_are_not_pseudo_russian() {
+        assert!(analyze_context("Note: ").bias < -0.3);
+        assert!(analyze_context("Hence, ").bias < -0.3);
+        assert!(analyze_context("If my brother were here, ").bias < -0.3);
+        // Internal punctuation keys still map wrong-layout words as a chunk.
+        assert!(analyze_context("hf,jnf. ").bias > 0.3);
+        assert!(analyze_context("gjcnfhf.cm ").bias > 0.3);
     }
 }

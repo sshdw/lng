@@ -1,6 +1,18 @@
-//! Local EN/RU decision. The portable v9 engine lives in `lng-core`; this module
-//! re-exports it and adds Windows physical-layout validation. The detector
-//! never retains text.
+//! Local EN/RU correction wrapper for the Windows application.
+//!
+//! The v9 decision engine lives in the portable `lng-core` crate: hybrid
+//! frequency lexicons, smoothed character trigram models, physical US/RU
+//! layout mapping (including punctuation keys and trailing punctuation),
+//! bounded preceding-context estimation, repeated-letter preservation, and
+//! identifier/transliteration protection. This module re-exports the public
+//! engine API (`correction`, `correction_context`, `Run`, `Session`,
+//! `Direction`) so callers keep using `crate::correction::*`.
+//!
+//! Only Windows-specific layout pairing is added here: `pair` matches an
+//! installed standard US layout with its Russian counterpart (and vice versa)
+//! and `standard` verifies the physical key mappings through
+//! `MapVirtualKeyExW`/`ToUnicodeEx`. KZ and all other layouts are left alone.
+//! The wrapper never retains typed text or context.
 #[allow(unused_imports)]
 pub use lng_core::{correction, correction_context, Direction, Run, Session};
 
@@ -16,8 +28,9 @@ const SCANS: [u32; 33] = [
     44, 45, 46, 47, 48, 49, 50, 51, 52,
 ];
 
-// Check the actual physical mapping, including Shift. Bit 2 keeps dead-key
-// state untouched. No keyboard events or keyboard-state sampling.
+/// Verify the physical US/RU key mapping, including Shift. Bit 2 keeps
+/// dead-key state untouched. This is an internal helper for `pair`; no keyboard
+/// events or keyboard-state sampling are used.
 fn standard(layout: HKL, english: bool) -> bool {
     let mut keys = [0u8; 256];
     for (i, scan) in SCANS.into_iter().enumerate() {
@@ -48,6 +61,8 @@ fn standard(layout: HKL, english: bool) -> bool {
     }
     true
 }
+/// Pair an installed standard US (`0x409`) or Russian (`0x419`) layout with
+/// its unique counterpart. KZ and other layouts return `None`.
 pub fn pair(current: HKL) -> Option<(Direction, HKL)> {
     let lang = current.0 as usize as u16;
     let (other, dir) = match lang {
@@ -175,12 +190,7 @@ mod tests {
             "user.name",
             "github.com",
             "ghbdtn.ru",
-            "ghbdtn...",
-            "ghbdtn!!",
             "ghbdtn()",
-            "ghbdtn]",
-            "[ghbdtn]",
-            "ghbdtn;",
             "ghbdtn/ghbdtn",
             "ghbdtn@ghbdtn",
             "ghbdtn:ghbdtn",
@@ -240,6 +250,28 @@ mod tests {
         ] {
             assert_eq!(correction(typed, ToEn).as_deref(), Some(fixed), "{typed}");
         }
+    }
+    #[test]
+    fn trailing_punctuation_and_letter_keys() {
+        for (token, ctx, want) in [
+            ("ghbdtn,", "", "привет,"),
+            ("ghbdtn!!", "", "привет!!"),
+            ("ghbdtn!?", "", "привет!?"),
+            ("gjybvf..", "Я не ", "понимаю."),
+            ("levf.,", "Я ", "думаю,"),
+            ("k.,k..", "Я тебя больше не ", "люблю."),
+            ("vtyz.", "У тебя не хватает терпения на ", "меня."),
+        ] {
+            assert_eq!(
+                correction_context(token, ToRu, ctx, 0.0).as_deref(),
+                Some(want),
+                "{token}"
+            );
+        }
+        assert_eq!(
+            correction_context("bye.", ToRu, "It is high time we said good-", 0.0),
+            None
+        );
     }
     #[test]
     fn repeated_letters_are_preserved() {
@@ -326,6 +358,6 @@ mod tests {
         }
         println!("recovered {hits}/{total}");
         assert_eq!(total, 427);
-        assert!(hits >= 400, "recovered {hits}/{total}");
+        assert!(hits >= 420, "recovered {hits}/{total}");
     }
 }

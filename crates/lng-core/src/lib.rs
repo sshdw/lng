@@ -6,6 +6,7 @@
 
 pub mod context;
 pub mod engine;
+pub mod kazakh;
 pub mod layout;
 pub mod score;
 pub mod tables;

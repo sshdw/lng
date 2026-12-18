@@ -14,10 +14,12 @@ brand guard cases. Wrong-layout tokens are produced with the physical US/RU
 keyboard mapping (letters and apostrophes only; trailing punctuation is
 preserved verbatim).
 
-Usage:
+Usage (run from the repository root):
   python3 tools/build_informal_benchmark.py
-  python3 tools/build_informal_benchmark.py --out /tmp/opencode/work/data/eval
+  python3 tools/build_informal_benchmark.py --out DIR
   python3 tools/build_informal_benchmark.py --seed 20261218 --out DIR
+
+The default output directory is <repo>/target/eval.
 """
 import argparse
 import random
@@ -28,7 +30,8 @@ from pathlib import Path
 
 MAX_CONTEXT = 200
 AFTER_CONTEXT = 30
-DEFAULT_OUT = "/tmp/opencode/work/data/eval"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_OUT = REPO_ROOT / "target" / "eval"
 DEFAULT_SEED = 20261218
 
 LATIN = "`qwertyuiop[]asdfghjkl;'zxcvbnm,."
@@ -1074,7 +1077,11 @@ def write_tsv(path, rows):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", default=DEFAULT_OUT, help="output directory")
+    ap.add_argument(
+        "--out",
+        default=str(DEFAULT_OUT),
+        help="output directory (default: <repo>/target/eval)",
+    )
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED, help="deterministic shuffle seed")
     ap.add_argument(
         "--slang-ru",

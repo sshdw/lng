@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Build independent special evaluation suites for LNG v9.
 
-Outputs special_dev.tsv and special_sealed.tsv in --out (default: ../data/eval
-relative to this script's parent).  The files use the same 9-column TSV format
-as eval_dev.tsv / eval_sealed.tsv:
+Outputs special_dev.tsv and special_sealed.tsv in the required --out
+directory.  The files use the same 9-column TSV format as eval_dev.tsv /
+eval_sealed.tsv:
 
     split category length flags dir token expected context_before context_after
 
@@ -15,15 +15,25 @@ between dev and sealed so that no (category, dir, token, expected, before,
 after) row is shared by the two files.  A fixed --seed controls deterministic
 slot/carrier choices.
 
-Stdlib only.  Re-run:
-  python3 tools/build_special_datasets.py --out /tmp/opencode/work/data/eval --seed 20261218
+The builder reads the current engine lexicon hash tables from
+crates/lng-core/src/data/ by default (repo-relative; override with --lex-dir)
+to keep unknown-word and transliteration fixtures absent from the engine
+lexicon.  If --exclude-informal is not given it tries <out>/informal_dev.tsv
+and <out>/informal_sealed.tsv and gracefully ignores missing files.
+
+Stdlib only.  Re-run from the repository root:
+  python3 tools/build_special_datasets.py --out ../data/eval --seed 20261218
 """
 import argparse
 import random
 import re
+import struct
 import sys
 from collections import Counter
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_LEX_DIR = REPO_ROOT / "crates" / "lng-core" / "src" / "data"
 
 # --- Physical US/English <-> Russian layout map (same constants as build_eval_datasets.py) ---
 LATIN = "`qwertyuiop[]asdfghjkl;'zxcvbnm,."
@@ -41,15 +51,46 @@ for _lo, _up, _rlo, _rup in zip(LATIN, SHIFTED, RUS, RUS_UP):
 EN2RU["?"] = ","
 RU2EN[","] = "?"
 
+CYR_ALPHA = "А-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі"
 EN_WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
-RU_WORD = re.compile(r"[А-Яа-яЁё]+(?:-[А-Яа-яЁё]+)?")
-TOKEN_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?|[А-Яа-яЁё]+(?:-[А-Яа-яЁё]+)?")
+RU_WORD = re.compile(rf"[{CYR_ALPHA}]+(?:-[{CYR_ALPHA}]+)?")
+TOKEN_RE = re.compile(rf"[A-Za-z]+(?:'[A-Za-z]+)?|[{CYR_ALPHA}]+(?:-[{CYR_ALPHA}]+)?")
 TRAILING = ".,!?"
 MAX_CONTEXT = 200
 MAX_AFTER = 30
 PUNCT_KEYS = set("`[];',.<>{}:\"~")
 QUOTE_CHARS = set('"\'«»()[]{}')
-KAZAKH_SPECIAL = set("әқңөұүһіӘҚҢӨҰҮҺІ")
+KAZAKH_SPECIAL = set("әғқңөұүһіӘҒҚҢӨҰҮҺІ")
+
+FNV_OFFSET = 14695981039346656037
+FNV_PRIME = 1099511628211
+MASK64 = (1 << 64) - 1
+
+
+def fnv1a64(text):
+    h = FNV_OFFSET
+    for byte in text.encode("utf-8"):
+        h ^= byte
+        h = (h * FNV_PRIME) & MASK64
+    return h
+
+
+def load_lex_hashes(path):
+    """Load word hashes from an embedded LXL1 lexicon file."""
+    path = Path(path)
+    data = path.read_bytes()
+    if len(data) < 12 or data[:4] != b"LXL1":
+        raise ValueError(f"not an LXL1 lexicon: {path}")
+    count = struct.unpack_from("<I", data, 4)[0]
+    expected = 8 + 9 * count
+    if len(data) != expected:
+        raise ValueError(f"unexpected lexicon size for {path}: {len(data)} != {expected}")
+    hashes = set(struct.unpack_from(f"<{count}Q", data, 8))
+    return hashes
+
+
+def in_lexicon(hashes, word):
+    return fnv1a64(word.lower()) in hashes
 
 
 def flip(text, table):
@@ -133,11 +174,13 @@ def block_lines(block):
 
 
 class SuiteBuilder:
-    def __init__(self, split):
+    def __init__(self, split, exclude_keys=None):
         self.split = split
         self.rows = []
         self.counts = Counter()
         self.seen = set()
+        self.exclude_keys = exclude_keys or set()
+        self.filtered = Counter()
 
     def emit(self, category, length, flags, dir_, token, expected, before, after):
         token = clean_context(token)
@@ -170,6 +213,9 @@ class SuiteBuilder:
                 raise ValueError(f"bad flag {f!r} in {category}")
         if not re.fullmatch(r"[a-z][a-z0-9_]*", category):
             raise ValueError(f"bad category {category!r}")
+        if (dir_, token, expected, before, after) in self.exclude_keys:
+            self.filtered[category] += 1
+            return False
         key = (category, dir_, token, expected, before, after)
         if key in self.seen:
             return False
@@ -1185,6 +1231,13 @@ TECH_CONTEXTS = {
 }
 
 
+# Layout-flip-like identifier fixtures are only fair in explicit code/shell
+# contexts, not in ordinary prose carriers where a lone flip-like token should
+# be corrected.
+TECH_CODE_SHELL_ONLY = {"ghbdtn", "Ghbdtn_var"}
+TECH_FLIP_LIKE = {"ghbdtn", "Ghbdtn_var"}
+
+
 def add_technical(b, split):
     contexts = TECH_CONTEXTS[split]
     for sub, items in TECH.items():
@@ -1199,7 +1252,12 @@ def add_technical(b, split):
             for before, after, ctxflag in contexts:
                 if is_ru and ctxflag in ("context_code", "context_shell"):
                     continue
-                flags = ["valid", "technical", sub, ctxflag] + case_flags(token)
+                if token in TECH_CODE_SHELL_ONLY and ctxflag not in ("context_code", "context_shell"):
+                    continue
+                flags = ["valid", "technical", sub, ctxflag]
+                if token in TECH_FLIP_LIKE:
+                    flags.append("flip_like_identifier")
+                flags += case_flags(token)
                 b.emit(category, len(token), flags, dir_, token, token, before, after)
 
 
@@ -1288,7 +1346,7 @@ def kazakh_letter_flag(word):
 
 def add_kazakh(b, split):
     def kz_ok(w):
-        return bool(re.fullmatch(r"[А-Яа-яЁёӘәҚқҢңӨөҰұҮүҺһІі]+", w))
+        return bool(re.fullmatch(rf"[{CYR_ALPHA}]+", w))
 
     core = list(KAZAKH_CORE)
     extras = [
@@ -1320,7 +1378,9 @@ def add_kazakh(b, split):
         tokens = tokenize(text)
         for t in tokens:
             word = t["word"]
-            if not kz_ok(word):
+            # Whole Unicode Cyrillic/Kazakh words only; never single-letter
+            # fragments from words containing Kazakh-specific letters.
+            if not kz_ok(word) or len(word) < 2:
                 continue
             flags = ["valid", "kazakh", "sentence", kazakh_letter_flag(word)] + case_flags(word)
             if t["trailing"]:
@@ -1332,11 +1392,19 @@ def add_kazakh(b, split):
                    text[:t["start"]], text[t["end"]:])
 
 
-def add_transliteration(b, split):
-    tokens = [
-        w for w in sorted(set(TRANSLIT_TOKENS))
-        if w.isascii() and w.isalpha() and w.islower() and 2 <= len(w) <= 24
-    ]
+def add_transliteration(b, split, lex_en, lex_ru):
+    tokens = []
+    for w in sorted(set(TRANSLIT_TOKENS)):
+        if not (w.isascii() and w.isalpha() and w.islower() and 2 <= len(w) <= 24):
+            continue
+        if in_lexicon(lex_en, w):
+            continue
+        flipped = flip_word(w, "en")
+        if flipped and in_lexicon(lex_ru, flipped):
+            continue
+        tokens.append(w)
+    if split == "dev":
+        print(f"transliteration tokens after lex filter: {len(tokens)}", file=sys.stderr)
     dev_tokens, sealed_tokens = split_disjoint(tokens)
     pool = dev_tokens if split == "dev" else sealed_tokens
     if split == "dev":
@@ -1361,7 +1429,7 @@ def add_transliteration(b, split):
                    token, token, before, after)
 
 
-def add_unknown(b, split):
+def add_unknown(b, split, lex_en, lex_ru):
     def dedupe_ci(items):
         seen = set()
         out = []
@@ -1376,13 +1444,18 @@ def add_unknown(b, split):
     en_pool_all = [
         w for w in dedupe_ci(UNKNOWN_EN)
         if w.isascii() and w.isalpha() and 2 <= len(w) <= 24
+        and not in_lexicon(lex_en, w)
     ]
     ru_pool_all = [
         w for w in dedupe_ci(UNKNOWN_RU)
         if re.fullmatch(r"[А-Яа-яЁё]+", w) and 2 <= len(w) <= 24
+        and not in_lexicon(lex_ru, w)
     ]
     en_pool_all.sort(key=lambda w: w.lower())
     ru_pool_all.sort(key=lambda w: w.lower())
+    if split == "dev":
+        print(f"unknown pools after lex filter: en={len(en_pool_all)} ru={len(ru_pool_all)}",
+              file=sys.stderr)
     en_dev, en_sealed = split_disjoint(en_pool_all)
     ru_dev, ru_sealed = split_disjoint(ru_pool_all)
     en_pool = en_dev if split == "dev" else en_sealed
@@ -1747,17 +1820,17 @@ def add_rapid_typing(b, split, rng):
                    flipped + t["trailing"], token, before, after)
 
 
-def build_split(split, seed):
+def build_split(split, seed, lex_en, lex_ru, exclude_keys=None):
     rng = random.Random(seed + (0 if split == "dev" else 1000003))
-    b = SuiteBuilder(split)
+    b = SuiteBuilder(split, exclude_keys=exclude_keys)
     add_common_phrases(b, split, rng)
     add_short_isolated(b, split)
     add_short_context(b, split)
     add_technical(b, split)
     add_capitalization(b, split)
     add_kazakh(b, split)
-    add_transliteration(b, split)
-    add_unknown(b, split)
+    add_transliteration(b, split, lex_en, lex_ru)
+    add_unknown(b, split, lex_en, lex_ru)
     add_mixed(b, split, rng)
     add_consecutive_runs(b, split, rng)
     add_rapid_typing(b, split, rng)
@@ -1796,29 +1869,94 @@ def line_check(row):
     return "\t".join(row)
 
 
+def load_excluded_content_keys(paths):
+    """Read (dir, token, expected, before, after) keys from optional TSV files."""
+    keys = set()
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.exists():
+            print(f"warning: exclude file not found, skipping: {path}", file=sys.stderr)
+            continue
+        n = 0
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip() or line.startswith("#"):
+                    continue
+                cols = line.rstrip("\n").split("\t")
+                if len(cols) < 9:
+                    continue
+                _, _cat, _len, _flags, dir_, token, expected, before, after = cols[:9]
+                keys.add((dir_, token, expected, before, after))
+                n += 1
+        print(f"loaded {n} exclusion rows from {path}", file=sys.stderr)
+    return keys
+
+
+def validate_unknown_absent(builder, lex_en, lex_ru):
+    for row in builder.rows:
+        cat, token, expected = row[1], row[5], row[6]
+        core = expected[:-1] if expected[-1:] in TRAILING else expected
+        if cat in ("valid_unknown_en", "wrong_unknown_ru_to_en"):
+            if in_lexicon(lex_en, core):
+                raise ValueError(f"known EN word in unknown category: {cat} {core!r}")
+        if cat in ("valid_unknown_ru", "wrong_unknown_en_to_ru"):
+            if in_lexicon(lex_ru, core):
+                raise ValueError(f"known RU word in unknown category: {cat} {core!r}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True,
-                    help="output directory (e.g. /tmp/opencode/work/data/eval)")
+                    help="output directory for special_dev.tsv and special_sealed.tsv")
     ap.add_argument("--seed", type=int, default=20261218)
+    ap.add_argument("--lex-dir", default=str(DEFAULT_LEX_DIR),
+                    help="directory containing en.lex and ru.lex "
+                         "(default: <repo>/crates/lng-core/src/data)")
+    ap.add_argument("--exclude-informal", nargs="*", default=None,
+                    help="TSV files whose exact row content should be excluded "
+                         "(default: <out>/informal_dev.tsv and "
+                         "<out>/informal_sealed.tsv if present)")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    dev = build_split("dev", args.seed)
-    sealed = build_split("sealed", args.seed)
+    lex_dir = Path(args.lex_dir)
+    lex_en = load_lex_hashes(lex_dir / "en.lex")
+    lex_ru = load_lex_hashes(lex_dir / "ru.lex")
+    print(f"loaded lexicons: en={len(lex_en)} entries, ru={len(lex_ru)} entries "
+          f"from {lex_dir}", file=sys.stderr)
+
+    if args.exclude_informal is None:
+        exclude_paths = [out / "informal_dev.tsv", out / "informal_sealed.tsv"]
+    else:
+        exclude_paths = [Path(p) for p in args.exclude_informal]
+    exclude_keys = load_excluded_content_keys(exclude_paths)
+
+    dev = build_split("dev", args.seed, lex_en, lex_ru, exclude_keys)
+    sealed = build_split("sealed", args.seed, lex_en, lex_ru, exclude_keys)
     validate_rows(dev)
     validate_rows(sealed)
+    validate_unknown_absent(dev, lex_en, lex_ru)
+    validate_unknown_absent(sealed, lex_en, lex_ru)
 
     def row_keys(builder):
         return {
             (r[1], r[4], r[5], r[6], r[7], r[8]) for r in builder.rows
         }
 
+    def content_keys(builder):
+        return {
+            (r[4], r[5], r[6], r[7], r[8]) for r in builder.rows
+        }
+
     overlap = row_keys(dev) & row_keys(sealed)
     if overlap:
         sample = next(iter(overlap))
         raise SystemExit(f"cross-split duplicate rows: {len(overlap)} e.g. {sample!r}")
+    content_overlap = content_keys(dev) & content_keys(sealed)
+    if content_overlap:
+        sample = next(iter(content_overlap))
+        raise SystemExit(f"cross-split duplicate content rows: {len(content_overlap)} e.g. {sample!r}")
 
     header = "# split\tcategory\tlength\tflags\tdir\ttoken\texpected\tcontext_before\tcontext_after\n"
     for split, builder in (("dev", dev), ("sealed", sealed)):
@@ -1828,6 +1966,9 @@ def main():
             for row in builder.rows:
                 f.write("\t".join(row) + "\n")
         print(f"{split}: {len(builder.rows)} rows -> {path}", file=sys.stderr)
+        if builder.filtered:
+            print(f"  excluded by --exclude-informal: {sum(builder.filtered.values())} rows "
+                  f"{dict(sorted(builder.filtered.items()))}", file=sys.stderr)
         print(f"  counts: {dict(sorted(builder.counts.items()))}", file=sys.stderr)
 
 

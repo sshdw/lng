@@ -115,6 +115,15 @@ fn reset() {
     RUN.with_borrow_mut(|r| r.reset());
 }
 const CONTEXT_BYTES: usize = 240;
+// 33 mapped BMP characters, at most 2 UTF-8 bytes each (Cyrillic).
+const MAX_TOKEN_BYTES: usize = 66;
+fn trim_utf8_start(buf: &[u8]) -> &[u8] {
+    let mut first = 0;
+    while first < buf.len() && (buf[first] & 0xc0) == 0x80 {
+        first += 1;
+    }
+    &buf[first..]
+}
 fn context_before(byte: &impl Fn(usize) -> u8, start: usize) -> String {
     let from = start.saturating_sub(CONTEXT_BYTES);
     if from == start {
@@ -124,11 +133,7 @@ fn context_before(byte: &impl Fn(usize) -> u8, start: usize) -> String {
     for i in from..start {
         buf.push(byte(i));
     }
-    let mut first = 0;
-    while first < buf.len() && (buf[first] & 0xc0) == 0x80 {
-        first += 1;
-    }
-    std::str::from_utf8(&buf[first..])
+    std::str::from_utf8(trim_utf8_start(&buf))
         .map(str::to_owned)
         .unwrap_or_default()
 }
@@ -248,7 +253,7 @@ fn correct(h: Host, win: HWND, ch: i32) {
         return;
     };
     let end = pos as usize;
-    if start >= end || end - start > 67 || get(2009) != pos {
+    if start >= end || end - start > MAX_TOKEN_BYTES + 1 || get(2009) != pos {
         return;
     }
     let byte = |i| sci(2007, i, 0) as u8;
@@ -261,7 +266,7 @@ fn correct(h: Host, win: HWND, ch: i32) {
     if byte(end - 1) != b' ' {
         return;
     }
-    let mut text = [0u8; 66];
+    let mut text = [0u8; MAX_TOKEN_BYTES];
     let slice = &mut text[..end - start - 1];
     for (i, b) in slice.iter_mut().enumerate() {
         *b = byte(start + i)
@@ -309,5 +314,58 @@ fn correct(h: Host, win: HWND, ch: i32) {
                 LPARAM(target.0 as isize),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_utf8_start_skips_partial_lead_sequences() {
+        assert_eq!(trim_utf8_start(b""), b"");
+        assert_eq!(trim_utf8_start(b"abc"), b"abc");
+        assert_eq!(trim_utf8_start(&[0x80, 0x9f, b'a']), b"a");
+        assert_eq!(trim_utf8_start(&[0x80, 0x80, 0x80]), b"");
+    }
+
+    #[test]
+    fn context_before_is_bounded_and_utf8_safe() {
+        let prefix = "Привет, мир! ";
+        let text = format!("{prefix}ghbdtn");
+        let start = prefix.len();
+        let text_bytes = |i: usize| text.as_bytes()[i];
+        assert_eq!(context_before(&text_bytes, start), prefix);
+
+        // Make the 240-byte context window begin inside a 4-byte character.
+        let body = format!("{}ghbdtn", "a😀bяz".repeat(40));
+        let start = body.len() - "ghbdtn".len();
+        let from = start.saturating_sub(CONTEXT_BYTES);
+        assert_eq!(body.as_bytes()[from] & 0xc0, 0x80);
+        let body_bytes = |i: usize| body.as_bytes()[i];
+        let expected = {
+            let mut first = from;
+            while first < start && (body.as_bytes()[first] & 0xc0) == 0x80 {
+                first += 1;
+            }
+            body[first..start].to_owned()
+        };
+        let ctx = context_before(&body_bytes, start);
+        assert_eq!(ctx, expected);
+        assert!(ctx.ends_with('z'));
+        assert!(ctx.chars().all(|c| !c.is_control()));
+
+        // Invalid UTF-8 returns an empty context instead of panicking.
+        let bad_lead = |_| 0xff;
+        assert_eq!(context_before(&bad_lead, 1), "");
+        let bad_after_continuation = |i: usize| if i == 0 { 0x80 } else { 0xf0 };
+        assert_eq!(context_before(&bad_after_continuation, 2), "");
+    }
+
+    #[test]
+    fn token_buffer_covers_maximum_bmp_word() {
+        assert_eq!(MAX_TOKEN_BYTES, 33 * 2);
+        assert!(32 * 2 + 1 <= MAX_TOKEN_BYTES + 1);
+        assert_eq!(33 * 2 + 1, MAX_TOKEN_BYTES + 1);
     }
 }

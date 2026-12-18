@@ -2,6 +2,7 @@
 //! models, physical layout mapping, context and transliteration protection.
 
 use crate::context::{self, ContextInfo};
+use crate::kazakh;
 use crate::layout::{self, Mapping};
 use crate::score::{self, Analysis};
 use crate::tables;
@@ -24,13 +25,30 @@ const KNOWN_MARGIN_4: f64 = 1.6;
 const KNOWN_MARGIN_5: f64 = 1.2;
 const KNOWN_MARGIN_6: f64 = 1.0;
 const UNKNOWN_AVG_FLOOR: f64 = -1.9;
+/// Strong Russian/English context allows a lower floor for ordinary lowercase
+/// unknown targets of length >= 4 (rare words and product names such as
+/// axolotl/duckdb/vmware/кедр) while Title/Upper remain stricter.
+const UNKNOWN_LOWER_STRONG_AVG_FLOOR: f64 = -2.3;
+/// A deeper floor is allowed only when the target trigram is clearly better
+/// than the source (e.g. qemu: avg -2.89, diff +1.20).
+const UNKNOWN_LOWER_DEEP_AVG_FLOOR: f64 = -2.9;
+const UNKNOWN_DEEP_MIN_DIFF: f64 = 0.5;
 const UNKNOWN_TITLE_AVG_FLOOR: f64 = -2.65;
 const UNKNOWN_UPPER_AVG_FLOOR: f64 = -2.65;
+/// Proper Title-case names may have a slightly worse trigram average than the
+/// source token when target-language context is strong (e.g. Frnfe -> Актау).
+const UNKNOWN_TITLE_DIFF_AVG_FLOOR: f64 = -2.15;
+const UNKNOWN_TITLE_DIFF_MIN: f64 = -0.15;
+const UNKNOWN_NEG_SUPPORT_PAD: f64 = 0.30;
 const UNKNOWN_SRC_AVG_CEIL: f64 = -1.1;
 const UNKNOWN_NEED_AVG_3: f64 = 0.30;
 const UNKNOWN_NEED_AVG_4: f64 = 0.32;
 const UNKNOWN_NEED_AVG_5: f64 = 0.22;
 const UNKNOWN_NEED_AVG_6: f64 = 0.16;
+/// Minimum per-trigram plausibility for an unknown word whose trailing `.`/`,`
+/// is interpreted as a single ю/б key letter (plausible inflected forms such
+/// as "постижению" pass; nonsense like "приветюю" does not).
+const TRAILING_KEY_AVG_FLOOR: f64 = -1.55;
 
 /// Common top-level domains protected from layout correction. A dot followed
 /// by one of these is treated as a domain name, not as the Russian ю key.
@@ -56,6 +74,100 @@ fn looks_like_identifier(token: &str) -> bool {
         }
     }
     false
+}
+
+/// Upper-case Russian technical acronyms that are valid tokens in Russian text
+/// and must not be mapped to unrelated short Latin words.
+const PROTECTED_UPPER_ACRONYMS: &[&str] = &[
+    "ОГРН", "ТУ", "ОГЭ", "ПК", "ПО", "ФИО", "ООО", "ИП", "НИИ", "БД", "ИТ", "МЧС", "ФСБ", "ВТБ",
+    "РИА",
+];
+
+fn is_valid_russian_single_letter(word: &str) -> bool {
+    matches!(word, "в" | "к" | "с" | "у" | "и" | "а" | "о" | "я")
+}
+
+/// Code/command keywords that signal the current token is an identifier or
+/// command argument rather than prose in the wrong layout.
+const CODE_KEYWORDS: &[&str] = &[
+    "const",
+    "let",
+    "var",
+    "function",
+    "fn",
+    "def",
+    "class",
+    "struct",
+    "enum",
+    "impl",
+    "import",
+    "export",
+    "return",
+    "echo",
+    "type",
+    "interface",
+    "namespace",
+    "using",
+    "include",
+    "git",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "node",
+    "python",
+    "pip",
+    "docker",
+    "kubectl",
+    "sudo",
+];
+
+/// Conservative shell/code context guard. It recognizes a bare shell prompt
+/// (`$`, `>`, `#` or `$ `/`> ` with whitespace only) in either direction, and
+/// Latin-token (ToRu) code contexts after common declaration/command keywords.
+/// Restricting the keyword check to ToRu avoids English-prose false positives
+/// such as "Let me" / "in class " / "return to" in ToEn evaluation rows.
+fn in_code_or_shell_context(context_before: &str, dir: Direction) -> bool {
+    let line_start = context_before
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| matches!(c, '\n' | '\r'))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let line = &context_before[line_start..];
+    let trimmed = line.trim();
+    if matches!(trimmed, "$" | ">" | "#") {
+        return true;
+    }
+    if let Some(rest) = line.trim_start().strip_prefix("$ ") {
+        if rest.trim().is_empty() {
+            return true;
+        }
+    }
+    if let Some(rest) = line.trim_start().strip_prefix("> ") {
+        if rest.trim().is_empty() {
+            return true;
+        }
+    }
+    if dir != Direction::ToRu {
+        return false;
+    }
+    if !line.chars().last().is_some_and(|c| c.is_whitespace()) {
+        return false;
+    }
+    let before = line.trim_end();
+    let word_start = before
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let last = &before[word_start..];
+    if last.is_empty() {
+        return false;
+    }
+    let lower = last.to_ascii_lowercase();
+    CODE_KEYWORDS.contains(&lower.as_str())
 }
 
 impl Direction {
@@ -124,7 +236,7 @@ pub fn effective_support(info: &ContextInfo, session_prior: f32, dir: Direction)
 
 struct Accepted {
     output: String,
-    rank: (u8, i64, i64, i64),
+    rank: (u8, u8, i64, i64, i64),
 }
 
 fn margin_bucket(margin: f64) -> i64 {
@@ -220,8 +332,55 @@ fn evaluate(
     let margin = alt.score - raw.score;
     let strong_target = support >= 0.55;
 
-    if score::protected_identifier(&m.raw) {
+    if score::protected_identifier(&m.raw) || kazakh::is_protected_word(&m.raw) {
+        // "Jq," at sentence start is a common Russian wrong-layout word
+        // ("Ой,"); protect the lowercase command `jq` but keep that prose
+        // correction intact.
+        let allow_title_jq = m.raw == "jq" && m.case == layout::CaseMode::Title;
+        if !allow_title_jq {
+            return None;
+        }
+    }
+    // All-caps tokens are identifiers/acronyms unless the target is a known
+    // word (e.g. GHBDTN -> ПРИВЕТ, РУДДЩ -> HELLO); never invent an unknown
+    // all-caps Cyrillic/Latin word.
+    if m.case == layout::CaseMode::Upper && n >= 2 && !alt.known {
         return None;
+    }
+    // Single-character ToRu conversions are limited to the eight valid
+    // Russian one-letter words (d/r/c/e/b/f/j/z). Keep uppercase initials with
+    // trailing punctuation, and only allow another single Russian letter when
+    // it is a known target lexically more likely than the source letter (e.g.
+    // l -> д for initials). Empty/session-only guesses such as a -> ф are
+    // rejected.
+    if dir == Direction::ToRu && n == 1 && !m.punct_keys && !is_valid_russian_single_letter(&m.alt)
+    {
+        let uppercase_initial = !m.suffix.is_empty() && m.case != layout::CaseMode::Lower;
+        let target_more_likely = alt.known && alt.score > raw.score;
+        if !(uppercase_initial || target_more_likely) {
+            return None;
+        }
+    }
+    // Trailing `.`/`,` physically map to the Russian letter keys ю/б. Do not
+    // invent a target by turning multiple trailing keys into letters unless
+    // the exact lexicon word exists, and require stronger trigram evidence
+    // for an unknown word with a single trailing ю/б key.
+    if m.punct_keys {
+        let key_run = m
+            .raw
+            .chars()
+            .rev()
+            .take_while(|c| matches!(c, '.' | ','))
+            .count();
+        if key_run >= 2 && !alt.exact {
+            return None;
+        }
+        if key_run == 1 && !alt.exact && !alt.known {
+            let avg = alt.model.map(|model| model / (n as f64 + 1.0));
+            if !avg.is_some_and(|v| v >= TRAILING_KEY_AVG_FLOOR) {
+                return None;
+            }
+        }
     }
     // Mixed scripts or escapes are rejected during mapping. Here we handle the
     // decision matrix between known and unknown forms.
@@ -306,17 +465,21 @@ fn evaluate(
         // A trailing `.`/`,` may be a Russian letter key (ю/б) or sentence
         // punctuation. When both readings are lexicon words, a small prior
         // compensates for inflected forms being rarer than their base word.
-        if m.suffix.is_empty() && m.punct_keys {
+        if m.punct_keys {
             if m.raw.ends_with(',') {
                 quality += 110;
             } else if m.raw.ends_with('.') {
                 quality += 55;
             }
         }
+        let suffix_chars = m.suffix.chars().count();
+        let suffix_class =
+            u8::from(!(suffix_chars >= 2 && m.suffix.chars().any(|c| matches!(c, '.' | ','))));
         let rank = (
             tier,
+            suffix_class,
             quality,
-            -(m.suffix.chars().count() as i64),
+            -(suffix_chars as i64),
             margin_bucket(margin),
         );
         return Some(Accepted {
@@ -342,12 +505,20 @@ fn evaluate(
     let raw_steps = raw_steps.max(1) as f64;
     let alt_avg = alt_model / alt_steps;
     let raw_avg = raw_model / raw_steps;
-    let floor = match m.case {
+    let diff_avg = alt_avg - raw_avg;
+    let mut floor = match m.case {
         layout::CaseMode::Title if strong_target => UNKNOWN_TITLE_AVG_FLOOR,
+        layout::CaseMode::CapsPrefix if strong_target => UNKNOWN_TITLE_AVG_FLOOR,
         layout::CaseMode::Upper if strong_target => UNKNOWN_UPPER_AVG_FLOOR,
         _ if n == 3 => -1.75,
         _ => UNKNOWN_AVG_FLOOR,
     };
+    if strong_target && n >= 4 && m.case == layout::CaseMode::Lower {
+        floor = floor.min(UNKNOWN_LOWER_STRONG_AVG_FLOOR);
+        if alt_avg < UNKNOWN_LOWER_STRONG_AVG_FLOOR && diff_avg >= UNKNOWN_DEEP_MIN_DIFF {
+            floor = floor.min(UNKNOWN_LOWER_DEEP_AVG_FLOOR);
+        }
+    }
     if alt_avg < floor {
         return None;
     }
@@ -360,14 +531,17 @@ fn evaluate(
         5 => UNKNOWN_NEED_AVG_5,
         _ => UNKNOWN_NEED_AVG_6,
     };
-    let diff_avg = alt_avg - raw_avg;
     let diff_ok = diff_avg >= need_avg
         || (strong_target && m.punct_keys && alt_avg >= -1.85 && diff_avg >= -0.9)
-        || (strong_target && alt_avg >= -1.7 && diff_avg >= -0.35);
+        || (strong_target && alt_avg >= -1.7 && diff_avg >= -0.35)
+        || (strong_target
+            && m.case == layout::CaseMode::Title
+            && alt_avg >= UNKNOWN_TITLE_DIFF_AVG_FLOOR
+            && diff_avg >= UNKNOWN_TITLE_DIFF_MIN);
     if !diff_ok {
         return None;
     }
-    if support < -0.35 && diff_avg < need_avg + 0.15 {
+    if support < -0.35 && diff_avg < need_avg + UNKNOWN_NEG_SUPPORT_PAD {
         return None;
     }
     // When both readings are unknown trigram matches, strongly prefer the
@@ -376,10 +550,14 @@ fn evaluate(
     if m.suffix.is_empty() && m.punct_keys && (m.raw.ends_with('.') || m.raw.ends_with(',')) {
         quality -= 50.0;
     }
+    let suffix_chars = m.suffix.chars().count();
+    let suffix_class =
+        u8::from(!(suffix_chars >= 2 && m.suffix.chars().any(|c| matches!(c, '.' | ','))));
     let rank = (
         2,
+        suffix_class,
         quality as i64,
-        -(m.suffix.chars().count() as i64),
+        -(suffix_chars as i64),
         (diff_avg * 100.0) as i64,
     );
     Some(Accepted {
@@ -390,13 +568,10 @@ fn evaluate(
 
 const PUNCT_SUFFIX: &[char] = &['.', ',', '!', '?'];
 
-fn valid_suffix(s: &str) -> bool {
-    matches!(s, "." | "," | "!" | "?" | "!?" | "?!" | "!!" | "??")
-}
-
 /// Enumerate the possible splits of trailing punctuation into an untouched
 /// suffix plus a physically mapped core word. A final `.` or `,` can be
-/// either sentence punctuation or the Russian letter keys ю/б.
+/// either sentence punctuation or the Russian letter keys ю/б; any trailing
+/// run of `.`, `,`, `!`, `?` is preserved verbatim as a suffix candidate.
 fn token_candidates(token: &str, dir: Direction) -> Vec<Mapping> {
     let mut out = Vec::new();
     let whole = layout::map_core(token, dir);
@@ -411,9 +586,6 @@ fn token_candidates(token: &str, dir: Direction) -> Vec<Mapping> {
             break;
         }
         let suffix = &token[idx..];
-        if !valid_suffix(suffix) {
-            continue;
-        }
         if let Some(mut m) = layout::map_core(&token[..idx], dir) {
             m.suffix = suffix.to_string();
             out.push(m);
@@ -451,6 +623,25 @@ pub fn correction_context(
     session_prior: f32,
 ) -> Option<String> {
     if token.is_empty() || token.chars().count() > 33 {
+        return None;
+    }
+    if PROTECTED_UPPER_ACRONYMS.contains(&token) {
+        return None;
+    }
+    if kazakh::context_is_kazakh(context_before) || kazakh::contains_specific(token) {
+        return None;
+    }
+    let token_lower = token.to_lowercase();
+    let token_core = token_lower.trim_end_matches(|c| matches!(c, '.' | ',' | '!' | '?'));
+    let title_jq = token_core == "jq"
+        && token.chars().next().is_some_and(|c| c.is_uppercase())
+        && token.chars().skip(1).all(|c| !c.is_uppercase());
+    if !title_jq
+        && (score::protected_identifier(token_core) || kazakh::is_protected_word(token_core))
+    {
+        return None;
+    }
+    if in_code_or_shell_context(context_before, dir) {
         return None;
     }
     let info = context::analyze_context(context_before);
@@ -697,6 +888,345 @@ mod tests {
     }
 
     #[test]
+    fn all_caps_unknown_and_protected_identifiers() {
+        for token in ["CSV", "EOF", "QXZ"] {
+            assert_eq!(correction(token, Direction::ToRu), None, "{token}");
+        }
+        for token in ["ОГРН", "ТУ", "ОГЭ", "ПК", "ПО"] {
+            assert_eq!(correction(token, Direction::ToEn), None, "{token}");
+        }
+        assert_eq!(correction("CD", Direction::ToRu), None);
+        // Known all-caps targets still correct normally.
+        assert_eq!(
+            correction("GHBDTN", Direction::ToRu).as_deref(),
+            Some("ПРИВЕТ")
+        );
+        assert_eq!(
+            correction("РУДДЩ", Direction::ToEn).as_deref(),
+            Some("HELLO")
+        );
+        assert_eq!(
+            correction("DTXTH", Direction::ToRu).as_deref(),
+            Some("ВЕЧЕР")
+        );
+        // Protected commands/identifiers stay untouched; title-case "Jq," is
+        // still a prose word.
+        for token in [
+            "jq",
+            "yq",
+            "ci",
+            "cd",
+            "csv",
+            "tsv",
+            "eof",
+            "eol",
+            "crlf",
+            "rg",
+            "fd",
+            "gh",
+            "kubectl",
+            "helm",
+            "terraform",
+            "ansible",
+            "tmux",
+            "htop",
+            "curl",
+            "wget",
+            "grep",
+            "sed",
+            "awk",
+            "sudo",
+            "apt",
+            "brew",
+            "winget",
+            "choco",
+            "pip",
+            "npm",
+            "pnpm",
+            "yarn",
+            "bun",
+            "deno",
+            "node",
+            "nodejs",
+            "rustc",
+            "cargo",
+            "gcc",
+            "clang",
+            "cmake",
+            "ninja",
+            "make",
+            "bash",
+            "zsh",
+            "pwsh",
+            "powershell",
+            "vim",
+            "nvim",
+            "emacs",
+            "code",
+            "git",
+            "docker",
+            "podman",
+            "nginx",
+            "apache",
+            "systemctl",
+            "journalctl",
+            "uname",
+            "whoami",
+            "printenv",
+            "chmod",
+            "chown",
+            "mkdir",
+            "rmdir",
+            "rsync",
+            "scp",
+            "vscode",
+            "jetbrains",
+            "intellij",
+            "pycharm",
+            "webstorm",
+            "github",
+            "gitlab",
+            "bitbucket",
+            "openai",
+            "chatgpt",
+            "codex",
+            "discord",
+            "telegram",
+            "supabase",
+            "firebase",
+            "vercel",
+            "netlify",
+            "cloudflare",
+            "postgres",
+            "postgresql",
+            "mysql",
+            "sqlite",
+            "mongodb",
+            "redis",
+            "json",
+            "yaml",
+            "toml",
+            "xml",
+            "html",
+            "css",
+            "scss",
+            "sql",
+            "http",
+            "https",
+            "api",
+            "sdk",
+            "cli",
+            "gui",
+            "ide",
+            "url",
+            "uri",
+            "ssh",
+            "tls",
+            "ssl",
+            "jwt",
+            "utf8",
+            "ascii",
+            "unicode",
+            "readme",
+        ] {
+            assert_eq!(correction(token, Direction::ToRu), None, "{token}");
+        }
+        assert_eq!(
+            correction_context("Jq,", Direction::ToRu, "", 0.0).as_deref(),
+            Some("Ой,")
+        );
+    }
+
+    #[test]
+    fn single_character_whitelist_and_kazakh_protection() {
+        assert_eq!(correction("a", Direction::ToRu), None);
+        assert_eq!(
+            correction_context("a", Direction::ToRu, "Я хочу сказать ", 0.0),
+            None
+        );
+        for (token, want) in [
+            ("f", "а"),
+            ("d", "в"),
+            ("b", "и"),
+            ("c", "с"),
+            ("e", "у"),
+            ("z", "я"),
+            ("r", "к"),
+            ("j", "о"),
+        ] {
+            assert_eq!(
+                correction_context(token, Direction::ToRu, "Я хочу сказать ", 0.0).as_deref(),
+                Some(want),
+                "{token}"
+            );
+        }
+        // Shared-Cyrillic Kazakh words are protected by token and by context.
+        assert_eq!(correction("ауыл", Direction::ToEn), None);
+        assert_eq!(correction("туыс", Direction::ToEn), None);
+        assert_eq!(
+            correction_context("ауыл", Direction::ToEn, "В Казахстане говорят ", 0.0),
+            None
+        );
+        assert_eq!(
+            correction_context("ghbdtn", Direction::ToRu, "Бұл сөз ", 0.0),
+            None
+        );
+        assert_eq!(correction("сәлем", Direction::ToEn), None);
+    }
+
+    #[test]
+    fn code_and_shell_context_guard() {
+        assert_eq!(
+            correction_context("ghbdtn", Direction::ToRu, "$ ", 0.0),
+            None
+        );
+        assert_eq!(
+            correction_context("ghbdtn", Direction::ToRu, "const ", 0.0),
+            None
+        );
+        assert_eq!(
+            correction_context("ghbdtn", Direction::ToRu, "> ", 0.0),
+            None
+        );
+        assert_eq!(
+            correction_context("ghbdtn", Direction::ToRu, "echo ", 0.0),
+            None
+        );
+        // // comments and ordinary prose still correct.
+        assert_eq!(
+            correction_context("ghbdtn", Direction::ToRu, "// ", 0.0).as_deref(),
+            Some("привет")
+        );
+        assert_eq!(
+            correction_context("ghbdtn", Direction::ToRu, "Я хочу сказать ", 0.0).as_deref(),
+            Some("привет")
+        );
+    }
+
+    #[test]
+    fn context_fallback_other_cyrillic_and_unknown_recovery() {
+        // Previous-sentence fallback at sentence start.
+        assert_eq!(
+            correction_context("yt", Direction::ToRu, "Я знаю. ", 0.0).as_deref(),
+            Some("не")
+        );
+        assert_eq!(
+            correction_context("Z", Direction::ToRu, "Я хочу пить. ", 0.0).as_deref(),
+            Some("Я")
+        );
+        assert_eq!(
+            correction_context("yt", Direction::ToRu, "I know. ", 0.0),
+            None
+        );
+        // Trailing punctuation in context must classify as English.
+        assert_eq!(
+            correction_context("цу", Direction::ToEn, "Note: ", 0.0).as_deref(),
+            Some("we")
+        );
+        // Other non-Russian Cyrillic letters abstain for the current sentence.
+        for ctx in ["Це є ", "Тут ўсё ", "Он љубав ", "Привіт, їжак "] {
+            assert_eq!(
+                correction_context("ghbdtn", Direction::ToRu, ctx, 0.0),
+                None,
+                "{ctx}"
+            );
+        }
+        // Unknown-word recovery (strong target context, no valid FPs).
+        let cases = [
+            ("Frnfe", Direction::ToRu, "Мы обсудили ", "Актау"),
+            ("rtlh", Direction::ToRu, "Мы обсудили ", "кедр"),
+            ("фчщдщед", Direction::ToEn, "We discussed ", "axolotl"),
+            ("вгслви", Direction::ToEn, "We discussed ", "duckdb"),
+            (
+                "шсрернщдщпн",
+                Direction::ToEn,
+                "We discussed ",
+                "ichthyology",
+            ),
+            ("ьыпзфсл", Direction::ToEn, "We discussed ", "msgpack"),
+            ("ьнзн", Direction::ToEn, "We discussed ", "mypy"),
+            ("йуьг", Direction::ToEn, "We discussed ", "qemu"),
+            ("мьцфку", Direction::ToEn, "We discussed ", "vmware"),
+            ("яукщьй", Direction::ToEn, "We discussed ", "zeromq"),
+            ("СВы?", Direction::ToEn, "Do you have any ", "CDs?"),
+        ];
+        for (token, dir, ctx, want) in cases {
+            assert_eq!(
+                correction_context(token, dir, ctx, 0.0).as_deref(),
+                Some(want),
+                "{token}"
+            );
+        }
+        // Valid unknown source words in source-language context stay intact.
+        assert_eq!(
+            correction_context("extensibility", Direction::ToRu, "The term ", 0.0),
+            None
+        );
+        assert_eq!(
+            correction_context("duckdb", Direction::ToRu, "We talked about ", 0.0),
+            None
+        );
+        assert_eq!(
+            correction_context("Актау", Direction::ToEn, "В словаре есть слово ", 0.0),
+            None
+        );
+    }
+
+    #[test]
+    fn trailing_punctuation_runs_preserve_core_and_suffix() {
+        let cases = [
+            ("ghbdtn...", Direction::ToRu, "привет..."),
+            ("Ghbdtn...", Direction::ToRu, "Привет..."),
+            ("ghbdtn!!!", Direction::ToRu, "привет!!!"),
+            ("ghbdtn???", Direction::ToRu, "привет???"),
+            ("ghbdtn,.", Direction::ToRu, "привет,."),
+            ("ghbdtn,,", Direction::ToRu, "привет,,"),
+            ("ghbdtn!!", Direction::ToRu, "привет!!"),
+            ("ghbdtn!?", Direction::ToRu, "привет!?"),
+            ("Ghbdtn!?", Direction::ToRu, "Привет!?"),
+            ("ghbdtn..", Direction::ToRu, "привет.."),
+            ("ghbdtn.", Direction::ToRu, "привет."),
+            ("ghbdtn!", Direction::ToRu, "привет!"),
+            ("ghbdtn?", Direction::ToRu, "привет?"),
+            ("ghbdtn,", Direction::ToRu, "привет,"),
+            ("ghbdtn...?", Direction::ToRu, "привет...?"),
+            ("k.,k...", Direction::ToRu, "люблю.."),
+            ("k.,k..", Direction::ToRu, "люблю."),
+            ("k.,k.", Direction::ToRu, "люблю"),
+            ("руддщ...", Direction::ToEn, "hello..."),
+            ("Руддщ...", Direction::ToEn, "Hello..."),
+            ("руддщ!!!", Direction::ToEn, "hello!!!"),
+            ("руддщ?", Direction::ToEn, "hello?"),
+        ];
+        for (token, dir, want) in cases {
+            assert_eq!(correction(token, dir).as_deref(), Some(want), "{token}");
+        }
+        // The original regression: multiple trailing dots must never be
+        // mapped into invented ю letters.
+        assert_ne!(
+            correction("ghbdtn...", Direction::ToRu).as_deref(),
+            Some("приветюю.")
+        );
+
+        let ctx_cases = [
+            ("gjybvf..", "Я не ", "понимаю."),
+            ("levf.,", "Я ", "думаю,"),
+            ("vtyz.", "У тебя не хватает терпения на ", "меня."),
+            ("ctvm..", "Он должен был содержать большую ", "семью."),
+            ("hf,jnf.", "Я горжусь тем, что ", "работаю"),
+        ];
+        for (token, ctx, want) in ctx_cases {
+            assert_eq!(
+                correction_context(token, Direction::ToRu, ctx, 0.0).as_deref(),
+                Some(want),
+                "{token}"
+            );
+        }
+        assert_eq!(correction("hello...", Direction::ToRu), None);
+        assert_eq!(correction("ghbdtn...", Direction::ToEn), None);
+    }
+
+    #[test]
     fn punctuation_keys_and_trailing_punctuation() {
         let cases = [
             (
@@ -767,6 +1297,15 @@ mod tests {
         assert_eq!(
             correction_context("yf", Direction::ToRu, "Я хочу сказать ", 0.0).as_deref(),
             Some("на")
+        );
+        // Mixed Cyrillic + intentional transliteration must remain protected.
+        assert_eq!(
+            correction_context("rybu", Direction::ToRu, "Я хочу ", 0.0),
+            None
+        );
+        assert_eq!(
+            correction_context("uj", Direction::ToRu, "Я хочу ", 0.0),
+            None
         );
         // A lone valid Russian letter after English text is kept; a rare
         // source letter with no context may still become its common English key.

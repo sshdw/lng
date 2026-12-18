@@ -1,0 +1,110 @@
+engine=v9 split=sealed
+OVERALL total=4498 targets=2227 valid=2271 recall=97.04% precision=99.82% fp_rate=0.000% missed=62 wrong=4 fp=0
+
+== by category ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+brand_guard                        0      14    0.00%  100.00%    0.000%        0       0       0
+kazakh_guard                       0      29    0.00%  100.00%    0.000%        0       0       0
+mixed_valid                        0      70    0.00%  100.00%    0.000%        0       0       0
+seq_en_to_ru                      41       0   95.12%  100.00%    0.000%        2       0       0
+seq_ru_to_en                      54       0  100.00%  100.00%    0.000%        0       0       0
+stretch_valid                      0      58    0.00%  100.00%    0.000%        0       0       0
+translit_guard                     0      80    0.00%  100.00%    0.000%        0       0       0
+valid_en                           0     933    0.00%  100.00%    0.000%        0       0       0
+valid_ru                           0    1087    0.00%  100.00%    0.000%        0       0       0
+wrong_en_to_ru                   979       0   97.65%   99.79%    0.000%       21       2       0
+wrong_en_to_ru_stretch            99       0   89.90%   97.80%    0.000%        8       2       0
+wrong_punctkeys_en_to_ru          75       0   98.67%  100.00%    0.000%        1       0       0
+wrong_ru_to_en                   908       0   97.14%  100.00%    0.000%       26       0       0
+wrong_ru_to_en_stretch            71       0   94.37%  100.00%    0.000%        4       0       0
+
+== by length and direction ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+ToEn len 1                         0      43    0.00%  100.00%    0.000%        0       0       0
+ToEn len 11+                      33      48   96.97%  100.00%    0.000%        1       0       0
+ToEn len 2                        95      53   84.21%  100.00%    0.000%       15       0       0
+ToEn len 3                       173      81   96.53%  100.00%    0.000%        6       0       0
+ToEn len 4                       200     112   97.50%  100.00%    0.000%        5       0       0
+ToEn len 5                       138     192   99.28%  100.00%    0.000%        1       0       0
+ToEn len 6-10                    394     669   99.49%  100.00%    0.000%        2       0       0
+ToRu len 1                         0      25    0.00%  100.00%    0.000%        0       0       0
+ToRu len 11+                      57      31   92.98%   98.15%    0.000%        3       1       0
+ToRu len 2                        49      87   69.39%  100.00%    0.000%       15       0       0
+ToRu len 3                        79     167   92.41%  100.00%    0.000%        6       0       0
+ToRu len 4                       105     199  100.00%  100.00%    0.000%        0       0       0
+ToRu len 5                       192     163   97.40%  100.00%    0.000%        5       0       0
+ToRu len 6-10                    712     401   99.16%   99.58%    0.000%        3       3       0
+any  len 1                         0      68    0.00%  100.00%    0.000%        0       0       0
+any  len 11+                      90      79   94.44%   98.84%    0.000%        4       1       0
+any  len 2                       144     140   79.17%  100.00%    0.000%       30       0       0
+any  len 3                       252     248   95.24%  100.00%    0.000%       12       0       0
+any  len 4                       305     311   98.36%  100.00%    0.000%        5       0       0
+any  len 5                       330     355   98.18%  100.00%    0.000%        6       0       0
+any  len 6-10                   1106    1070   99.28%   99.73%    0.000%        5       3       0
+
+== by direction ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+ToEn                            1033    1198   97.10%  100.00%    0.000%       30       0       0
+ToRu                            1194    1073   96.98%   99.66%    0.000%       32       4       0
+
+== by flag ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+cap ToEn                          19      14  100.00%  100.00%    0.000%        0       0       0
+cap ToRu                          15      43  100.00%  100.00%    0.000%        0       0       0
+caps ToEn                         14      15  100.00%  100.00%    0.000%        0       0       0
+caps ToRu                         15      17  100.00%  100.00%    0.000%        0       0       0
+punctkeys ToRu                   360       0   96.39%   98.86%    0.000%        9       4       0
+sequence ToEn                     54       0  100.00%  100.00%    0.000%        0       0       0
+sequence ToRu                     41       0   95.12%  100.00%    0.000%        2       0       0
+
+== sample errors (50 shown) ==
+[sealed/wrong_en_to_ru] ToRu len=2 token="uj" expected="го" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="g;" expected="пж" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="x`" expected="чё" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=3 token="ken" expected="лут" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=3 token="yee" expected="нуу" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=8 token="jxthtlm." expected="очередью" got=Some("очередь.") before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="kc" expected="лс" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=3 token="nur" expected="тгк" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=3 token="[th" expected="хер" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=3 token="r'i" expected="кэш" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=6 token="ndfhm." expected="тварью" got=Some("тварь.") before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="a," expected="фб" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=3 token="ggw" expected="ппц" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="[g" expected="хп" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="ак" expected="fr" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=3 token="дтп" expected="lng" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="ли" expected="kb" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="пд" expected="gl" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="пи" expected="gb" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="кт" expected="rn" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="ра" expected="hf" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=4 token="часу" expected="xfce" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="ря" expected="hz" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="рь" expected="hm" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=3 token="пря" expected="ghz" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=3 token="куд" expected="rel" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=4 token="рудь" expected="helm" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="ол" expected="jk" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="ис" expected="bc" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=4 token="луны" expected="keys" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=4 token="реез" expected="http" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="кс" expected="rc" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="фа" expected="af" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="рф" expected="ha" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=3 token="заа" expected="pff" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=4 token="пккк" expected="grrr" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=3 token="кас" expected="rfc" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=3 token="ину" expected="bye" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="пт" expected="gn" got=None before=""
+[sealed/wrong_punctkeys_en_to_ru] ToRu len=5 token=".pths" expected="юзеры" got=None before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=10 token="cjhzyxbbbr!" expected="сорянчииик!" got=None before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=9 token="yjhveeekm" expected="нормуууль" got=None before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=5 token="jheee" expected="орууу" got=None before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=5 token="h;eee" expected="ржууу" got=None before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=11 token="j,ybvfirbbb" expected="обнимашкиии" got=None before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=8 token="crexf..." expected="скучаююю" got=Some("скучаю..") before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=11 token="ghtktcnyjjj" expected="прелестнооо" got=None before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=10 token="rhfcjnrfff" expected="красоткааа" got=None before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=11 token="htcgtrne..." expected="респектуююю" got=Some("респектую..") before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=11 token="gjytckfffcm" expected="понеслааась" got=None before=""

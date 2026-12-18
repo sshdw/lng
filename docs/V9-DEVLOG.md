@@ -5,9 +5,9 @@ Last updated: 2026-12-18 (work in progress; update at each milestone and before 
 ## Current iteration and status
 
 - Branch: `feature/lng-v9-intelligent-correction`, based on `8988c3a` (`Merge LNG 8.1 for Windows x64 (#1)`).
-- Worktree state: shared, uncommitted work from multiple workstreams on 2026-12-18. The release commit and PR have not been created; Git references are tracked at the end of this file.
+- Worktree state: shared work on 2026-12-18. Checkpoint `3832b1e` is on `feature/lng-v9-intelligent-correction` with draft PR #2; follow-up commits add the frozen engine/data, version bump to `9.0.0`, final docs and release-candidate verification. Git references are tracked at the end of this file.
 - Goal: LNG 9.0 Windows x64 release candidate with a portable EN/RU correction engine (`crates/lng-core`), automatic correction improvements (short words, bounded context, curated informal vocabulary, repeated-letter handling, punctuation keys, preservation guards), a manual Pause/Break check, freshness-bounded glass refraction, focus/positioning hardening, evaluation tooling, Linux core CI and Windows packaging.
-- Release blockers still open: final dev/sealed evaluation after engine freeze, Windows CI run and interactive Windows verification, root version bump (`Cargo.toml` still `8.1.0`; `crates/lng-core` is `9.0.0`), final `LNG-v9.0-Windows-x64.zip`/checksum, release notes and PR. `V9.md` exists; `scripts/package.ps1` selects `V9.md` for 9.x and keeps `V81.md` for 8.1.
+- Release-candidate state: engine and tables are frozen; root `Cargo.toml`/`Cargo.lock` are `9.0.0`; frozen dev/sealed evaluation outputs are committed under `docs/benchmarks/` (`v9-dev-*.txt`, `final-sealed-*.txt`; consolidated `evaluation.md` pending); Windows CI and artifact verification are pending in the current cycle; interactive Windows verification, release tag and final release notes remain pending. `V9.md` exists; `scripts/package.ps1` selects `V9.md` for 9.x and keeps `V81.md` for 8.1.
 
 ## Baseline measurements (LNG 8.1)
 
@@ -25,21 +25,23 @@ Additional verified v8.1 baseline from `docs/benchmarks/v81-special-dev.txt` (sp
 
 ## Measurements: v8.1 vs v9.0 candidate
 
-Final v9 numbers must be captured after the engine and Windows changes freeze, using the same datasets and commands. **The entries below are placeholders; no unverified v9 metric is recorded here.**
+Final v9 dev and sealed numbers below are copied from the frozen-engine evaluation outputs in `docs/benchmarks/` (`v9-dev-*.txt`, `final-sealed-*.txt`); the consolidated report is `docs/benchmarks/evaluation.md` with methodology in `docs/benchmarks/methodology.md`. "Sequential" is the evaluator's shared-session default; "fresh" resets the context session for every row.
 
-| Suite / metric | v8.1 baseline | v9.0 candidate |
-| --- | --- | --- |
-| 88k-row dev suite overall recall / precision / FP rate | 43.13% / 99.36% / 0% | PENDING final dev evaluation |
-| 88k-row dev per-length recall (1/2/3/4/5/6-10/11+) | 0 / 0 / 0 / 46.20 / 81.93 / 84.17 / 86.40% | PENDING final dev evaluation |
-| Original corpus (`tests/corpus.txt`) | 331 / 427, 0 rewrites | PENDING; test gate requires `total == 427`, `hits >= 400` and 0 rewrites |
-| Special dev suite (`special_dev.tsv`, 12,987 rows) | recall 49.78%, precision 99.15%, FP rate 0.094% | PENDING final dev evaluation |
-| Informal dev suite (`informal_dev.tsv`, 4,425 rows) | not recorded for v8.1 | PENDING final dev evaluation |
-| Sealed suite (`eval_sealed.tsv` / `special_sealed.tsv` / `informal_sealed.tsv`) | not evaluated for v8.1 | PENDING; run once after freeze, never for tuning |
-| Windows release tests | 71 passed (v8.1) | PENDING Windows CI candidate |
-| Linux `lng-core` release tests | n/a (crate did not exist) | 22 passed in a local Linux snapshot on 2026-12-18 (work in progress) |
-| Windows package and SHA-256 | archived in GitHub Releases | PENDING release packaging and verification |
+| Suite / metric | v8.1 baseline | v9.0 candidate (sequential) | v9.0 candidate (fresh session) |
+| --- | --- | --- | --- |
+| Main dev `eval_dev.tsv` (88,000 rows: 48,000 targets, 40,000 valid) | 42.69% / 99.36% / 0.000% (`docs/benchmarks/methodology.md`) | **99.88% / 99.92% / 0.000%** (22 missed, 38 wrong, 0 FP) | **97.34% / 99.92% / 0.000%** (1,239 missed, 37 wrong, 0 FP) |
+| Main sealed `eval_sealed.tsv` (88,000 rows) | not evaluated for v8.1 | **99.86% / 99.91% / 0.005%** (28 missed, 39 wrong, 2 FP) | **97.21% / 99.91% / 0.005%** (1,301 missed, 38 wrong, 2 FP) |
+| Special dev `special_dev.tsv` (fixed 12,601 rows: 4,331 targets, 8,270 valid) | 48.72% / 99.39% / 0.024% (`v81-special-dev.txt`) | **99.84% / 99.86% / 0.000%** (1 missed, 6 wrong, 0 FP) | **98.68% / 99.86% / 0.000%** (51 missed, 6 wrong, 0 FP) |
+| Special sealed `special_sealed.tsv` (12,461 rows: 4,292 targets, 8,169 valid) | not evaluated for v8.1 | **99.72% / 99.67% / 0.073%** (4 missed, 8 wrong, 6 FP) | **98.37% / 99.67% / 0.073%** (62 missed, 8 wrong, 6 FP) |
+| Informal dev `informal_dev.tsv` (4,425 rows: 2,207 targets, 2,218 valid) | 53.15% / 99.32% / 0.000% (`docs/benchmarks/informal.md`) | **99.37% / 99.77% / 0.000%** (9 missed, 5 wrong, 0 FP) | **96.69% / 99.81% / 0.000%** (69 missed, 4 wrong, 0 FP) |
+| Informal sealed `informal_sealed.tsv` (4,498 rows: 2,227 targets, 2,271 valid) | not evaluated for v8.1 | **99.42% / 99.82% / 0.000%** (9 missed, 4 wrong, 0 FP) | **97.04% / 99.82% / 0.000%** (62 missed, 4 wrong, 0 FP) |
+| Original corpus (`tests/corpus.txt`) | 331 / 427 (77.5%), 0 rewrites | Windows test gate requires `total == 427`, `hits >= 420` and 0 rewrites; result pending CI | n/a |
+| 88k-row dev per-length recall (1/2/3/4/5/6-10/11+) | 0 / 0 / 0 / 46.20 / 81.93 / 84.17 / 86.40% (original baseline capture) | See `docs/benchmarks/v9-dev-main.txt` | See `docs/benchmarks/v9-dev-main-fresh.txt` |
+| Windows release tests | 71 passed (v8.1) | PENDING Windows CI result | n/a |
+| Linux `lng-core` release tests | n/a (crate did not exist) | 32 passed locally; CI result pending | n/a |
+| Windows package and SHA-256 | archived in GitHub Releases | PENDING CI packaging and verification | n/a |
 
-A provisional local dev run was executed during development, but the engine was still changing; those interim numbers are intentionally omitted and must be regenerated from the frozen commit. Final values and commands belong in `docs/release/v9.0-release-candidate.md` and the PR.
+Unit counts, per-category/length/flag breakdowns, error samples and dataset hashes are in the referenced `docs/benchmarks/` files. `docs/release/v9.0-release-candidate.md` records final artifact hashes and CI results.
 
 ## Research summaries
 
@@ -53,7 +55,7 @@ A provisional local dev run was executed during development, but the engine was 
 | Agent | Responsibility | Status on 2026-12-18 |
 | --- | --- | --- |
 | A | External solutions, licences, datasets and Windows API research | Complete; report in `docs/research/external-solutions.md` |
-| B | Portable `lng-core` engine, scoring/context/transliteration/tables, `lng-eval` | In progress (threshold tuning; 22 Linux tests pass in current snapshot) |
+| B | Portable `lng-core` engine, scoring/context/transliteration/tables, `lng-eval` | Frozen for RC evaluation; 32 core tests in current worktree; final docs landing in `docs/benchmarks/` |
 | C | Short-word/context/punctuation/stretch analysis and future extensions | Findings folded into `lng-core`; deferred ideas listed below |
 | D | Curated English/Russian informal vocabulary lists | Complete; `tools/slang_en.txt` and `tools/slang_ru.txt` compiled into lexicons |
 | E | Windows integration: `auto_edit`, Pause trigger, practice/plugin, packaging compatibility | In progress; Windows re-verification pending |
@@ -98,10 +100,10 @@ Session identifiers are not recorded in this shared worktree; all workstreams op
 - Drafted `V9.md` user guide, updated `README.md`, added `docs/release/v9.0-release-candidate.md`; kept `V81.md` and `v81-evidence/**` intact.
 
 ### Still in progress / residual items observed in the worktree
-- Focus review residual: `auto_edit::apply` still runs synchronous retry sleeps and UI Automation calls on the UI Automation worker (can exceed the 80 ms hide window during focus transitions); browser tab-switch revalidation was not added. The earlier synthetic monitor fallback, display-change anchor validation and `WM_NCHITTEST` coordinate truncation items have since been addressed in `present.rs`; re-check the remaining list against the final commit before marking the review complete.
-- Windows interactive verification of v9 (Pause trigger, short words/context, punctuation keys, glass expiry/invalidation across video/scroll/DPI changes, Edge/Notepad++/Qt/practice fixtures, multi-monitor) has not been run in this worktree; only Linux `lng-core` tests were executed locally.
-- Performance measurements (capture/compose/startup/memory) are not yet recorded for v9.
-- Engine thresholds and tables are still under active tuning; final dev and sealed metrics are pending.
+- Focus review residual: the `auto_edit::apply` retry window was reduced to 40 ms total (4 + 12 + 24 ms) with a 30 ms native-message timeout, and the earlier synthetic monitor fallback, display-change anchor validation and `WM_NCHITTEST` coordinate truncation items are addressed in `present.rs`; browser tab-switch revalidation was not added. Re-check the remaining list against the final commit before marking the review complete.
+- Windows interactive verification of v9 (Pause trigger, short words/context, punctuation keys, glass expiry/invalidation across video/scroll/DPI changes, Edge/Notepad++/Qt/practice fixtures, multi-monitor) has not been run in this worktree; automated Windows tests run in CI.
+- Performance measurements (capture/compose/startup/memory/core latency) are being prepared by Agent I; not yet recorded here.
+- Engine and tables are frozen; final dev/sealed outputs are committed under `docs/benchmarks/` (`v9-dev-*.txt`, `final-sealed-*.txt`, methodology/analysis docs). Interactive Windows evidence and independent review remain pending.
 
 ## Rejected approaches and decisions
 
@@ -121,7 +123,6 @@ Session identifiers are not recorded in this shared worktree; all workstreams op
 - Known engine limits: unusual names/brands, unseen slang, deliberately distorted words, ambiguous short forms without context, same-script collisions, dictionary-free unknown words, and layouts other than standard US/Russian are skipped or may be misclassified.
 - Windows-only behavior cannot be exercised on Linux: root `cargo test --bin lng`, `cargo test -p lng-core` (Windows targets), PowerShell build/package scripts (no `pwsh` available in this environment), CI workflow execution, interactive host checks and archive checksums are pending on Windows.
 - Repository has no top-level `LICENSE` file (research noted this); project licence decision is outside this stewardship scope and should be resolved before redistribution/PR.
-- Tools still contain environment-specific default output paths (not edited here; owned by another workstream).
 - v8.1 `RESULTS.md` remains the only recorded interactive host evidence; new v9 evidence directory/record is not created yet.
 
 ## Next planned improvements
@@ -130,7 +131,7 @@ Session identifiers are not recorded in this shared worktree; all workstreams op
 2. Finish residual focus/positioning review items (remove synthetic monitor fallback, fix hit-test coordinate truncation, revalidate anchor on display change, make `auto_edit::apply` non-blocking/stepwise on the UIA worker) and add Windows-only tests/manual checks.
 3. Run full Windows build/test/package via CI, verify zip + `SHA256SUMS` + `.sha256`, and record hashes/artifact sizes in release notes.
 4. Produce v9 interactive evidence (Pause, context, short words, glass freshness across scroll/video/DPI, host fixtures) and link it from README/release notes.
-5. Bump root package version to `9.0.0` (orchestrator/release owner), finalize `docs/release/v9.0-release-candidate.md`, update README download/checksum placeholders, create comprehensive PR and tag/release.
+5. Complete release-candidate packaging: version is now `9.0.0`; record CI run/test counts and verified zip/checksum in `docs/release/v9.0-release-candidate.md`, finalize PR #2 body and keep it draft until the orchestrator approves, then tag/publish.
 6. Deferred/future: undo-based learned exceptions, optional Windows spellchecker evidence, IME composition guard, per-app controls, Plan B rim-only live glass, performance/capture telemetry and benchmark publication.
 
 ## Reproduction commands

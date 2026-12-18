@@ -29,7 +29,13 @@ const MAX_TOKEN: usize = 33;
 const CONTEXT_CHARS: i32 = 160;
 const MAX_READ: i32 = 200;
 const MAX_AGE: Duration = Duration::from_millis(500);
-const RETRY_MS: [u64; 3] = [10, 30, 50];
+/// Total retry sleep is 40 ms (4 + 12 + 24), leaving the UIA worker free to
+/// handle newer classification jobs well before the 80 ms pill hide timer.
+/// Retries run only when UIA state was incomplete (`attempt` returned `None`).
+const RETRY_MS: [u64; 3] = [4, 12, 24];
+/// Native Edit/RichEdit messages normally complete immediately; cap each
+/// synchronous message so an unresponsive host cannot stall the UIA worker.
+const NATIVE_MSG_TIMEOUT_MS: u32 = 30;
 const MOD_CTRL: u8 = 1;
 const MOD_ALT: u8 = 2;
 const MOD_SHIFT: u8 = 4;
@@ -347,6 +353,24 @@ fn split_manual(text: &str) -> Option<(&str, &str)> {
     Some((&text[..word_start], word))
 }
 
+fn read_back(manual: bool, count: i32) -> i32 {
+    if manual {
+        -(CONTEXT_CHARS + MAX_TOKEN as i32 + 2)
+    } else {
+        -(count.clamp(1, MAX_TOKEN as i32) + CONTEXT_CHARS + 2)
+    }
+}
+fn read_min_chars(manual: bool, count: i32) -> usize {
+    if manual {
+        2
+    } else {
+        count.clamp(1, MAX_TOKEN as i32) as usize + 2
+    }
+}
+fn bounded_read_ok(text_chars: usize, at_doc_start: bool, manual: bool, count: i32) -> bool {
+    at_doc_start || text_chars >= read_min_chars(manual, count)
+}
+
 fn read_at(
     p: &IUIAutomationTextPattern,
     r: &IUIAutomationTextRange,
@@ -365,11 +389,7 @@ fn read_at(
             return None;
         }
         let span = r.Clone().ok()?;
-        let back = if c.manual {
-            -(CONTEXT_CHARS + MAX_TOKEN as i32 + 2)
-        } else {
-            -(c.count + CONTEXT_CHARS + 2)
-        };
+        let back = read_back(c.manual, c.count);
         let _ = span.MoveEndpointByUnit(START, CHAR, back).ok()?;
         let s = span.GetText(MAX_READ).ok()?.to_string();
         if s.chars().count() > MAX_READ as usize {
@@ -377,17 +397,11 @@ fn read_at(
         }
         let doc = p.DocumentRange().ok()?;
         let at_doc_start = span.CompareEndpoints(START, &doc, START).ok()? == 0;
-        if !at_doc_start {
-            // WinForms can report the requested movement even when the
-            // endpoint clamped. Require real text before the target word.
-            let min = if c.manual {
-                2
-            } else {
-                c.count.saturating_add(2) as usize
-            };
-            if s.chars().count() < min {
-                return None;
-            }
+        // WinForms can report the requested movement even when the endpoint
+        // clamped. Unless the range truly begins at the document start, require
+        // real preceding text so the word boundary is observed.
+        if !bounded_read_ok(s.chars().count(), at_doc_start, c.manual, c.count) {
+            return None;
         }
         Some((s, at_doc_start))
     }
@@ -430,6 +444,9 @@ pub fn apply(auto: &IUIAutomation, wire: usize) {
     }
     // The hook runs before the host sees Space (or Pause). Give the
     // application a turn and retry while the accessibility tree catches up.
+    // The short total wait keeps this UIA worker responsive to focus-change
+    // classification jobs; a successful or declined attempt returns at once,
+    // and serial/foreground/layout changes abort on the next validity check.
     for delay in RETRY_MS {
         std::thread::sleep(Duration::from_millis(delay));
         if !c.valid() {
@@ -557,7 +574,7 @@ unsafe fn msg(h: HWND, id: u32, wp: usize, lp: isize) -> bool {
         WPARAM(wp),
         LPARAM(lp),
         SMTO_ABORTIFHUNG | SMTO_BLOCK,
-        65,
+        NATIVE_MSG_TIMEOUT_MS,
         None,
     )
     .0 != 0
@@ -642,7 +659,6 @@ unsafe fn replace_unicode(c: Check, out: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(test)]
     fn candidate(
         text: &str,
         count: i32,
@@ -660,7 +676,6 @@ mod tests {
         out.push(' ');
         Some(out)
     }
-    #[cfg(test)]
     fn manual_candidate(text: &str, dir: correction::Direction, prior: f32) -> Option<String> {
         let (context, word) = split_manual(text)?;
         corrected_word(context, word, dir, prior)
@@ -719,6 +734,18 @@ mod tests {
         assert_eq!(split_manual("ghbdtn "), None);
         assert_eq!(split_manual(""), None);
         assert_eq!(split_manual(&"a".repeat(34)), None);
+        assert_eq!(split_auto("z ", 1), Some(("", "z")));
+        assert_eq!(
+            split_auto("Я постараюсь z ", 1),
+            Some(("Я постараюсь ", "z"))
+        );
+        assert_eq!(split_auto("Яz ", 1), None);
+        assert_eq!(split_auto("x z ", 1), Some(("x ", "z")));
+        let long = format!("{} z ", "Я постараюсь ".repeat(20));
+        let (context, word) = split_auto(&long, 1).unwrap();
+        assert_eq!(word, "z");
+        assert_eq!(context.len(), long.len() - 2);
+        assert_eq!(candidate(&long, 1, ToRu, 0.0).as_deref(), Some("я "));
         assert_eq!(
             manual_candidate("ghbdtn", ToRu, 0.0).as_deref(),
             Some("привет")
@@ -779,6 +806,15 @@ mod tests {
             Some("да ")
         );
         assert_eq!(
+            candidate(&format!("{ru}lf "), 2, ToRu, 0.0).as_deref(),
+            Some("да ")
+        );
+        assert_eq!(
+            candidate(&format!("{ru}yt "), 2, ToRu, 0.0).as_deref(),
+            Some("не ")
+        );
+        assert_eq!(candidate(&format!("{en}yt "), 2, ToRu, 0.0), None);
+        assert_eq!(
             candidate("ytn ", 3, ToRu, 0.0).as_deref(),
             Some("нет ")
         );
@@ -787,6 +823,43 @@ mod tests {
             Some("мы ")
         );
         assert_eq!(candidate(&format!("{en}vs "), 2, ToRu, 0.0), None);
+    }
+    #[test]
+    fn bounded_read_windows_cover_context_and_short_words() {
+        for count in 1..=MAX_TOKEN as i32 {
+            let back = read_back(false, count);
+            assert!(back <= -3 && -back <= MAX_READ, "count={count} back={back}");
+            assert_eq!(-back, count + CONTEXT_CHARS + 2);
+            let min = read_min_chars(false, count);
+            assert_eq!(min, count as usize + 2);
+            assert!(min <= MAX_READ as usize);
+        }
+        assert_eq!(read_back(true, 0), -(CONTEXT_CHARS + MAX_TOKEN as i32 + 2));
+        assert_eq!(read_min_chars(true, 0), 2);
+        assert_eq!(read_back(false, 1), -(CONTEXT_CHARS + 3));
+        assert!(MAX_TOKEN as i32 + CONTEXT_CHARS + 2 <= MAX_READ);
+    }
+    #[test]
+    fn doc_start_and_winforms_clamp_boundaries() {
+        // Automatic word + trailing space at document start is valid.
+        assert!(bounded_read_ok(7, true, false, 6));
+        // The same width away from document start means the provider clamped
+        // away the preceding text/boundary character.
+        assert!(!bounded_read_ok(7, false, false, 6));
+        assert!(bounded_read_ok(8, false, false, 6));
+        // Short words: 1..=3 chars still require a preceding character unless
+        // the read really starts at the document start.
+        assert!(bounded_read_ok(2, true, false, 1));
+        assert!(!bounded_read_ok(2, false, false, 1));
+        assert!(bounded_read_ok(3, false, false, 1));
+        assert!(bounded_read_ok(4, true, false, 3));
+        assert!(!bounded_read_ok(4, false, false, 3));
+        assert!(bounded_read_ok(5, false, false, 3));
+        // Manual reads have no trailing space and need a preceding character
+        // only when not at document start.
+        assert!(bounded_read_ok(1, true, true, 0));
+        assert!(!bounded_read_ok(1, false, true, 0));
+        assert!(bounded_read_ok(2, false, true, 0));
     }
     #[test]
     fn output_utf16_length_equals_count() {

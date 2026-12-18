@@ -17,10 +17,11 @@ The suites are deliberately independent of the Tatoeba-derived `eval_dev.tsv` /
 
 Generator: `tools/build_informal_benchmark.py` (Python 3 standard library only).
 
-Outputs (default `--out /tmp/opencode/work/data/eval`):
+Outputs (default `--out <repo>/target/eval`, where `<repo>` is the repository
+root containing `tools/` and `crates/`):
 
-- `/tmp/opencode/work/data/eval/informal_dev.tsv`
-- `/tmp/opencode/work/data/eval/informal_sealed.tsv`
+- `<repo>/target/eval/informal_dev.tsv`
+- `<repo>/target/eval/informal_sealed.tsv`
 
 Both files use the same 9-column TSV schema as `build_eval_datasets.py`
 (`split category length flags dir token expected context_before context_after`),
@@ -133,12 +134,24 @@ flipped word + punctuation). Flags follow the existing dataset conventions:
 `cap`, `caps`, `punctkeys`, `sequence`, or `none` (combinable with commas, e.g.
 `cap,punctkeys`; sequence rows use `sequence`).
 
-### Determinism
+## Determinism and file hashes
 
 The default seed is `20261218`. Sentence banks and explicit guard pools are
 fixed in the script; seeded shuffles control core partition, filler sampling
-and ordering. Re-running the generator is deterministic and overwrites the two
-TSV outputs.
+and ordering. Dev and sealed TSV outputs are generated deterministically from
+the current script and `tools/slang_*.txt`: re-running from the repository
+root, or from another working directory with `PYTHONHASHSEED=random`, produces
+byte-identical files.
+
+Current SHA-256 hashes (default seed `20261218`, current slang lists):
+
+| File | Rows | SHA-256 |
+|---|---:|---|
+| `informal_dev.tsv` | 4,425 | `f0f7070f3a3190ead52c47f6b12360a84ab291fcc8c5b48119b7ced6e53e82a9` |
+| `informal_sealed.tsv` | 4,498 | `6f3b8b3142d2453c736232390627f0825f53d54bb8804677c300a247414fa1d3` |
+
+Regeneration into a clean temporary directory was compared byte-for-byte with
+the frozen files in the evaluation directory; all hashes matched.
 
 ## Counts
 
@@ -203,36 +216,44 @@ Flags can co-occur, so totals are not mutually exclusive row counts.
 
 ## How to run
 
-Regenerate the suites from the repository root:
+Regenerate the suites from the repository root (default output:
+`target/eval/informal_dev.tsv` and `target/eval/informal_sealed.tsv`):
 
 ```bash
+python3 tools/build_informal_benchmark.py
+
+# or choose an explicit repo-relative output directory and seed:
 python3 tools/build_informal_benchmark.py \
-  --out /tmp/opencode/work/data/eval \
+  --out target/eval \
   --seed 20261218
 ```
 
-Options: `--out DIR` (default `/tmp/opencode/work/data/eval`),
-`--seed N` (default `20261218`), `--slang-ru PATH`, `--slang-en PATH`
-(default to the files next to the script). The generator prints category,
-topic, flag, target/valid and disjointness summaries and fails if minimum
-counts or disjointness checks are not met.
+Options: `--out DIR` (default `<repo>/target/eval`, resolved from the script
+location), `--seed N` (default `20261218`), `--slang-ru PATH`, `--slang-en PATH`
+(default to `slang_ru.txt` / `slang_en.txt` next to the script). The generator
+prints category, topic, flag, target/valid and disjointness summaries and
+fails if minimum counts or disjointness checks are not met.
 
-Build and run the evaluator on the dev split:
+Build and run the evaluator on the dev split from the repository root:
 
 ```bash
-cd /tmp/opencode/work/lng
-CARGO_TARGET_DIR=/tmp/opencode/target-core cargo build \
-  --manifest-path /tmp/opencode/work/lng/crates/lng-core/Cargo.toml \
+CARGO_TARGET_DIR=target cargo build \
+  --manifest-path crates/lng-core/Cargo.toml \
   --release --bin lng-eval
 
-/tmp/opencode/target-core/release/lng-eval \
-  --engine v81 --split dev /tmp/opencode/work/data/eval/informal_dev.tsv
+target/release/lng-eval \
+  --engine v81 --split dev target/eval/informal_dev.tsv
 ```
+
+`target/release/lng-eval` can also be pointed at any generated file explicitly,
+for example `--engine v9 --split sealed target/eval/informal_sealed.tsv`.
 
 ## Baseline v8.1 (dev split, measured)
 
-Measured with the command above on 2026-12-18 against
-`informal_dev.tsv` (4,425 rows: 2,207 targets, 2,218 valid):
+Measured on 2026-12-18 against `informal_dev.tsv` (4,425 rows: 2,207 targets,
+2,218 valid; identical bytes to the current hash above). The engine was still
+being tuned while this benchmark was prepared; final v9 numbers will be
+updated later by Agent F.
 
 **OVERALL: recall 53.15%, precision 99.32%, FP rate 0.000%, missed 1,026,
 wrong 8, FP 0.**

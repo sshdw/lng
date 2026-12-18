@@ -577,6 +577,9 @@ fn recover_on_caret(moved: Moved) {
     }
 }
 
+/// Returns true when `time` is older than `latest` on the wrapping 32-bit
+/// WinEvent tick clock. `latest == 0` is the "no previous event yet" sentinel
+/// used by `LAST_FOCUS_TIME`, so nothing is considered stale at startup.
 fn event_older(time: u32, latest: u32) -> bool {
     latest != 0 && time != latest && latest.wrapping_sub(time) < (1 << 31)
 }
@@ -2053,7 +2056,10 @@ mod tests {
         assert!(!event_older(100, 100));
         assert!(!event_older(101, 100));
         assert!(event_older(99, 100));
-        assert!(event_older(1000, 0));
+        // 0 is the unset startup sentinel for LAST_FOCUS_TIME: no event is
+        // stale before the first timestamp has been recorded.
+        assert!(!event_older(1000, 0));
+        assert!(!event_older(u32::MAX, 0));
         let latest = 5u32;
         assert!(event_older(u32::MAX - 2, latest));
         assert!(!event_older(10, latest));

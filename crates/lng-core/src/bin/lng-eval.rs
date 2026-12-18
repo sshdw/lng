@@ -1,6 +1,7 @@
 //! Dataset evaluator for LNG language correction engines.
 //!
-//! Usage: lng-eval --engine v81|v9 --data file.tsv [--split dev] [--errors 20]
+//! Usage: lng-eval --engine v81|v9 --data file.tsv [--split dev]
+//!                  [--fresh-session] [--errors 20]
 //!
 //! TSV columns:
 //! split category length flags dir token expected context_before context_after
@@ -155,6 +156,7 @@ fn main() {
     let mut filter_split: Option<String> = None;
     let mut filter_category: Option<String> = None;
     let mut error_limit = 0usize;
+    let mut fresh_session = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -174,6 +176,10 @@ fn main() {
                 error_limit = args[i + 1].parse().unwrap_or(0);
                 i += 2;
             }
+            "--fresh-session" => {
+                fresh_session = true;
+                i += 1;
+            }
             other => {
                 data.push(other.to_string());
                 i += 1;
@@ -181,7 +187,9 @@ fn main() {
         }
     }
     if data.is_empty() {
-        eprintln!("usage: lng-eval --engine v81|v9 --split dev [--errors N] file.tsv...");
+        eprintln!(
+            "usage: lng-eval --engine v81|v9 --split dev [--fresh-session] [--errors N] file.tsv..."
+        );
         std::process::exit(2);
     }
 
@@ -212,6 +220,9 @@ fn main() {
                 .is_some_and(|s| s != row.category)
             {
                 continue;
+            }
+            if fresh_session {
+                session = lng_core::Session::default();
             }
             let out = run_engine(&engine, &row, &mut session);
             let changed = out.as_deref().is_some_and(|o| o != row.token);

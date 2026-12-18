@@ -32,6 +32,9 @@ pub enum CaseMode {
     Lower,
     Title,
     Upper,
+    /// ToEn-only pattern: one or more uppercase letters followed by lowercase
+    /// letters, e.g. "СВы" -> "CDs". Used for plural acronyms.
+    CapsPrefix,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +76,8 @@ pub fn map_core(core: &str, dir: Direction) -> Option<Mapping> {
     let mut upper = 0usize;
     let mut lower = 0usize;
     let mut first_upper = None;
+    let mut seen_lower = false;
+    let mut caps_prefix_ok = true;
     let mut len = 0usize;
     let mut punct_keys = false;
     for c in core.chars() {
@@ -90,9 +95,13 @@ pub fn map_core(core: &str, dir: Direction) -> Option<Mapping> {
             return None;
         }
         if is_upper {
+            if seen_lower {
+                caps_prefix_ok = false;
+            }
             upper += 1;
             first_upper.get_or_insert(len);
         } else {
+            seen_lower = true;
             lower += 1;
         }
         let src = from_lo[idx];
@@ -113,6 +122,14 @@ pub fn map_core(core: &str, dir: Direction) -> Option<Mapping> {
         CaseMode::Upper
     } else if upper == 1 && first_upper == Some(0) {
         CaseMode::Title
+    } else if dir == Direction::ToEn
+        && !punct_keys
+        && first_upper == Some(0)
+        && caps_prefix_ok
+        && upper >= 2
+        && lower >= 1
+    {
+        CaseMode::CapsPrefix
     } else {
         // Mixed case is preserved only as a rejection: identifiers like
         // "ghbDtn" or "McDonald" must never be rewritten.
@@ -165,7 +182,7 @@ pub fn map_token(token: &str, dir: Direction, keep_trailing: bool) -> Option<Map
 
 pub fn apply_case(s: &str, case: CaseMode) -> String {
     match case {
-        CaseMode::Lower => s.to_string(),
+        CaseMode::Lower | CaseMode::CapsPrefix => s.to_string(),
         CaseMode::Upper => s.to_uppercase(),
         CaseMode::Title => {
             let mut out = String::with_capacity(s.len());
@@ -219,6 +236,12 @@ mod tests {
         assert_eq!(m.alt, "её");
         assert_eq!(apply_case("привет", CaseMode::Title), "Привет");
         assert_eq!(apply_case("привет", CaseMode::Upper), "ПРИВЕТ");
+        let m = map_token("СВы", Direction::ToEn, false).unwrap();
+        assert_eq!(m.alt, "cds");
+        assert_eq!(m.cased_alt, "CDs");
+        assert_eq!(m.case, CaseMode::CapsPrefix);
+        assert!(map_token("СВы", Direction::ToRu, false).is_none());
+        assert!(map_token("СвЫ", Direction::ToEn, false).is_none());
     }
 
     #[test]

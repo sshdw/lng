@@ -1,5 +1,5 @@
 engine=v9 split=dev
-OVERALL total=88000 targets=48000 valid=40000 recall=99.87% precision=99.92% fp_rate=0.000% missed=26 wrong=38 fp=0
+OVERALL total=88000 targets=48000 valid=40000 recall=99.88% precision=99.92% fp_rate=0.000% missed=22 wrong=38 fp=0
 
 == by category ==
 bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
@@ -7,15 +7,15 @@ seq_en_to_ru                    4000       0   99.80%   99.87%    0.000%        
 seq_ru_to_en                    4000       0  100.00%  100.00%    0.000%        0       0       0
 valid_en                           0   20000    0.00%  100.00%    0.000%        0       0       0
 valid_ru                           0   20000    0.00%  100.00%    0.000%        0       0       0
-wrong_en_to_ru                 20000       0   99.73%   99.83%    0.000%       21      33       0
-wrong_ru_to_en                 20000       0   99.99%  100.00%    0.000%        2       0       0
+wrong_en_to_ru                 20000       0   99.74%   99.83%    0.000%       19      33       0
+wrong_ru_to_en                 20000       0  100.00%  100.00%    0.000%        0       0       0
 
 == by length and direction ==
 bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
 ToEn len 1                      1175    1962  100.00%  100.00%    0.000%        0       0       0
 ToEn len 11+                     213     733  100.00%  100.00%    0.000%        0       0       0
 ToEn len 2                      4455    2436  100.00%  100.00%    0.000%        0       0       0
-ToEn len 3                      5578    2530   99.96%  100.00%    0.000%        2       0       0
+ToEn len 3                      5578    2530  100.00%  100.00%    0.000%        0       0       0
 ToEn len 4                      5014    2328  100.00%  100.00%    0.000%        0       0       0
 ToEn len 5                      2653    2800  100.00%  100.00%    0.000%        0       0       0
 ToEn len 6-10                   4912    7211  100.00%  100.00%    0.000%        0       0       0
@@ -23,29 +23,29 @@ ToRu len 1                      2359     985   99.96%  100.00%    0.000%        
 ToRu len 11+                     887     178   99.66%   99.66%    0.000%        0       3       0
 ToRu len 2                      2943    3732   99.90%  100.00%    0.000%        3       0       0
 ToRu len 3                      3010    4607   99.80%   99.97%    0.000%        5       1       0
-ToRu len 4                      2769    4115   99.13%   99.64%    0.000%       14      10       0
+ToRu len 4                      2769    4115   99.17%   99.64%    0.000%       13      10       0
 ToRu len 5                      3327    2262   99.91%   99.91%    0.000%        0       3       0
-ToRu len 6-10                   8705    4121   99.75%   99.76%    0.000%        1      21       0
+ToRu len 6-10                   8705    4121   99.76%   99.76%    0.000%        0      21       0
 any  len 1                      3534    2947   99.97%  100.00%    0.000%        1       0       0
 any  len 11+                    1100     911   99.73%   99.73%    0.000%        0       3       0
 any  len 2                      7398    6168   99.96%  100.00%    0.000%        3       0       0
-any  len 3                      8588    7137   99.91%   99.99%    0.000%        7       1       0
-any  len 4                      7783    6443   99.69%   99.87%    0.000%       14      10       0
+any  len 3                      8588    7137   99.93%   99.99%    0.000%        5       1       0
+any  len 4                      7783    6443   99.70%   99.87%    0.000%       13      10       0
 any  len 5                      5980    5062   99.95%   99.95%    0.000%        0       3       0
-any  len 6-10                  13617   11332   99.84%   99.85%    0.000%        1      21       0
+any  len 6-10                  13617   11332   99.85%   99.85%    0.000%        0      21       0
 
 == by direction ==
 bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
-ToEn                           24000   20000   99.99%  100.00%    0.000%        2       0       0
-ToRu                           24000   20000   99.74%   99.84%    0.000%       24      38       0
+ToEn                           24000   20000  100.00%  100.00%    0.000%        0       0       0
+ToRu                           24000   20000   99.75%   99.84%    0.000%       22      38       0
 
 == by flag ==
 bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
-cap ToEn                        3221    3700   99.94%  100.00%    0.000%        2       0       0
+cap ToEn                        3221    3700  100.00%  100.00%    0.000%        0       0       0
 cap ToRu                        3700    3221   99.78%   99.84%    0.000%        2       6       0
 caps ToEn                         11       7  100.00%  100.00%    0.000%        0       0       0
 caps ToRu                          7      11   71.43%  100.00%    0.000%        2       0       0
-punctkeys ToRu                  4596       0   99.41%   99.52%    0.000%        5      22       0
+punctkeys ToRu                  4596       0   99.46%   99.52%    0.000%        3      22       0
 sequence ToEn                   4000       0  100.00%  100.00%    0.000%        0       0       0
 sequence ToRu                   4000       0   99.80%   99.87%    0.000%        3       5       0
 

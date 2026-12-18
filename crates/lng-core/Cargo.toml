@@ -1,0 +1,13 @@
+[package]
+name = "lng-core"
+version = "9.0.0"
+description = "Portable EN/RU keyboard-layout correction engine for LNG"
+publish = false
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lng-eval"
+path = "src/bin/lng-eval.rs"

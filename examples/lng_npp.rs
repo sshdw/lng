@@ -83,6 +83,7 @@ extern "C" fn about() {
 thread_local! {
     static HOST:Cell<Host>=Cell::default();
     static RUN:RefCell<correction::Run>=RefCell::default();
+    static SESSION:RefCell<correction::Session>=RefCell::default();
     static LAST:Cell<(usize,isize)>=Cell::default();
     static BUSY:Cell<bool>=const{Cell::new(false)};
 }
@@ -112,6 +113,24 @@ pub extern "C" fn messageProc(_: u32, _: usize, _: isize) -> isize {
 
 fn reset() {
     RUN.with_borrow_mut(|r| r.reset());
+}
+const CONTEXT_BYTES: usize = 240;
+fn context_before(byte: &impl Fn(usize) -> u8, start: usize) -> String {
+    let from = start.saturating_sub(CONTEXT_BYTES);
+    if from == start {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity(start - from);
+    for i in from..start {
+        buf.push(byte(i));
+    }
+    let mut first = 0;
+    while first < buf.len() && (buf[first] & 0xc0) == 0x80 {
+        first += 1;
+    }
+    std::str::from_utf8(&buf[first..])
+        .map(str::to_owned)
+        .unwrap_or_default()
 }
 fn enabled() -> bool {
     let mut flag = 0u32;
@@ -203,7 +222,8 @@ fn correct(h: Host, win: HWND, ch: i32) {
     let doc = get(2357);
     let key = (win.0 as usize, doc);
     if LAST.replace(key) != key {
-        reset()
+        reset();
+        SESSION.with_borrow_mut(|s| *s = correction::Session::default());
     }
     let layout = unsafe { GetKeyboardLayout(0) };
     let pos = get(2008);
@@ -228,7 +248,7 @@ fn correct(h: Host, win: HWND, ch: i32) {
         return;
     };
     let end = pos as usize;
-    if start >= end || end - start > 66 || get(2009) != pos {
+    if start >= end || end - start > 67 || get(2009) != pos {
         return;
     }
     let byte = |i| sci(2007, i, 0) as u8;
@@ -249,9 +269,16 @@ fn correct(h: Host, win: HWND, ch: i32) {
     let Ok(token) = std::str::from_utf8(slice) else {
         return;
     };
-    let Some(mut fixed) = correction::correction(token, direction) else {
+    let ctx = context_before(&byte, start);
+    let prior = SESSION.with_borrow(|s| s.prior());
+    let corrected = correction::correction_context(token, direction, &ctx, prior);
+    SESSION.with_borrow_mut(|s| s.observe(&ctx, corrected.as_deref().unwrap_or(token)));
+    let Some(mut fixed) = corrected else {
         return;
     };
+    if fixed.chars().count() != token.chars().count() {
+        return;
+    }
     fixed.push(' ');
     if !focused()
         || !enabled()

@@ -49,7 +49,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
     SetCursor, SetTimer, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, HCURSOR, HICON, HTCLIENT, HTTRANSPARENT,
     IDC_ARROW, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WNDCLASS_STYLES,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
@@ -65,10 +65,17 @@ use crate::pill_geom::{self, HitSeg, Rect};
 use crate::switch_layout::{self, FocusOwner, InputTarget};
 
 pub const WM_APP_ACCENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 4;
+/// Posted to the pill window (handled in `present.rs`) by
+/// [`invalidate_backdrop`]. `focus_track` may call `present::invalidate_backdrop()`
+/// from the WinEvent hook thread on scroll/location/foreground changes; it is
+/// coalesced and safe from any thread.
+pub const WM_APP_BACKDROP_DIRTY: u32 =
+    windows::Win32::UI::WindowsAndMessaging::WM_APP + 8;
 
 const WM_PREVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 7;
 const WM_MOUSELEAVE_LOCAL: u32 = 0x02A3;
 const TIMER_DRAG: usize = 1; // pill HWND only; independent of tray timers
+const TIMER_BACKDROP: usize = 2; // pill HWND only, one-shot TTL expiry wake
 const DRAG_POLL_MS: u32 = 16;
 const DRAG_CUTOFF_MS: u64 = 12_000;
 const SHOW_MS: u64 = 165;
@@ -82,6 +89,7 @@ static PRESENTER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static HIT: AtomicPtr<HitSnap> = AtomicPtr::new(std::ptr::null_mut());
 static ACCENT_READY: AtomicBool = AtomicBool::new(false);
 static ACCENT_PACKED: AtomicU32 = AtomicU32::new(0);
+static BACKDROP_DIRTY_POSTED: AtomicBool = AtomicBool::new(false);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -133,16 +141,33 @@ pub fn set_labels(owner: FocusOwner, labels: Vec<PillLabel>, active: usize) {
             presenter.glyphs.clear();
             presenter.measured.clear();
         }
+        if presenter.labels_owner != Some(owner) {
+            presenter.last_side = None;
+            presenter.side_flipped = false;
+            if presenter.anchor_owner.is_some_and(|anchor| anchor != owner) {
+                presenter.anchor_owner = None;
+                presenter.pending_show = false;
+            }
+        }
         presenter.labels = labels;
         presenter.labels_owner = Some(owner);
         presenter.active = active;
         presenter.placed_owner = None;
+        presenter.last_frame = None;
         if !presenter.labels_ready() {
-            presenter.begin_hide();
+            // Keep a pending show_at anchor while waiting for labels; only an
+            // already visible pill needs to hide.
+            if presenter.on_screen {
+                presenter.begin_hide();
+            }
             return;
         }
-        if presenter.on_screen && presenter.anchor_owner == Some(owner) {
-            presenter.place_current(false, false);
+        if presenter.anchor_owner == Some(owner) {
+            if presenter.on_screen {
+                presenter.place_current(false, false);
+            } else if presenter.pending_show {
+                presenter.place_current(true, false);
+            }
         }
     });
 }
@@ -152,12 +177,23 @@ pub fn show_at(anchor: Rect, cursor_fallback: bool) {
         return;
     };
     let _ = with_presenter(|presenter| {
+        if presenter.anchor_owner != Some(owner) {
+            presenter.last_side = None;
+            presenter.side_flipped = false;
+        }
+        if !presenter.labels_ready() && presenter.on_screen {
+            // Do not leave the previous owner's pixels visible while waiting
+            // for this owner's labels.
+            presenter.hide_now();
+        }
         presenter.anchor = anchor;
         presenter.cursor = cursor_fallback;
         presenter.anchor_owner = Some(owner);
         if !presenter.labels_ready() {
+            presenter.pending_show = true;
             return;
         }
+        presenter.pending_show = false;
         let fresh = !presenter.on_screen;
         let reversing = presenter.hiding;
         presenter.place_current(fresh, reversing);
@@ -180,7 +216,10 @@ pub fn on_accent() {
         publish_accent(presenter.palette.accent());
         if presenter.on_screen {
             let now = ticks();
-            let _ = presenter.redraw(now);
+            if !presenter.redraw(now) {
+                presenter.hide_now();
+            }
+            presenter.sync_timer(now);
         }
     });
 }
@@ -189,10 +228,13 @@ pub fn on_anim_frame() {
     let _ = with_presenter(|presenter| {
         if !presenter.on_screen {
             presenter.stop_timer();
+            presenter.stop_backdrop_timer();
             return;
         }
         let now = ticks();
-        let _ = presenter.redraw(now);
+        if !presenter.redraw(now) {
+            presenter.hide_now();
+        }
         if presenter.hiding && presenter.opacity.arrived(now) {
             presenter.hide_now();
         }
@@ -217,22 +259,93 @@ pub fn on_motion_settings_change() {
         if presenter.animate == enabled { return; }
         presenter.animate = enabled;
         if enabled { return; }
+        let now = ticks();
         if presenter.hiding {
             presenter.hide_now();
         } else if presenter.on_screen {
-            let now = ticks();
             presenter.snap_motion(now);
-            let _ = presenter.redraw(now);
+            presenter.last_frame = None;
+            if !presenter.redraw(now) {
+                presenter.hide_now();
+            }
         }
         presenter.stop_timer();
+        presenter.sync_timer(now);
     });
 }
 
 pub fn on_display_change() {
     let _ = with_presenter(|presenter| {
-        if presenter.on_screen && presenter.anchor_owner.is_some() {
+        presenter.backdrop.invalidate();
+        presenter.last_frame = None;
+        let active = switch_layout::active_owner();
+        let owner = presenter.anchor_owner;
+        let alive = owner.is_some_and(|owner| window_alive(owner.window()));
+        if display_placement_valid(
+            presenter.on_screen,
+            owner,
+            presenter.labels_owner,
+            active,
+            alive,
+        ) {
             presenter.place_current(false, false);
+        } else {
+            cancel_interaction();
+            presenter.hide_now();
         }
+        presenter.sync_backdrop_timer(ticks());
+    });
+}
+
+/// Drop any captured backdrop and recompose live material once. Safe to call
+/// from any thread (for example `focus_track`'s WinEvent hook on scroll or
+/// location changes); coalesced into a posted `WM_APP_BACKDROP_DIRTY` message
+/// handled on the UI thread by the pill window procedure.
+pub fn invalidate_backdrop() {
+    let hwnd = pill_hwnd();
+    if hwnd.0.is_null() {
+        return;
+    }
+    if BACKDROP_DIRTY_POSTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if unsafe { PostMessageW(Some(hwnd), WM_APP_BACKDROP_DIRTY, WPARAM(0), LPARAM(0)) }.is_err() {
+        BACKDROP_DIRTY_POSTED.store(false, Ordering::Release);
+    }
+}
+
+fn on_backdrop_dirty() {
+    BACKDROP_DIRTY_POSTED.store(false, Ordering::Release);
+    let _ = with_presenter(|presenter| {
+        let now = ticks();
+        let had = presenter.backdrop.invalidate();
+        if had {
+            presenter.last_frame = None;
+            if presenter.on_screen && !presenter.redraw(now) {
+                presenter.hide_now();
+            }
+        }
+        presenter.sync_backdrop_timer(now);
+    });
+}
+
+fn on_backdrop_tick() {
+    let _ = with_presenter(|presenter| {
+        let now = ticks();
+        presenter.kill_backdrop_timer();
+        if !presenter.on_screen {
+            presenter.backdrop.clear();
+            return;
+        }
+        if presenter.backdrop.expire(now) {
+            presenter.last_frame = None;
+            if !presenter.redraw(now) {
+                // Never leave expired pixels frozen on screen.
+                presenter.hide_now();
+                return;
+            }
+        }
+        presenter.sync_backdrop_timer(now);
     });
 }
 
@@ -880,6 +993,18 @@ impl Drop for Dib {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubmittedFrame {
+    origin_x: i32,
+    origin_y: i32,
+    w: i32,
+    h: i32,
+    surface: u64,
+    hit: u64,
+}
+
+const HIDDEN_HIT: u64 = 0;
+
 struct Presenter {
     glyphs: Vec<u8>,
     // Off-screen sample grid, retained only while this pill is visible.
@@ -889,6 +1014,10 @@ struct Presenter {
     palette: Palette,
     // Reuse the DIB when neither the optics nor the sampled region change.
     last_frame: Option<(CapsulePose,Motion)>,
+    // Signature of the last bitmap successfully submitted to the layered window.
+    submitted: Option<SubmittedFrame>,
+    surface_hash: u64,
+    backdrop_deadline: Option<u64>,
     hover: Travel,
     pointer: f32,
     press: Travel,
@@ -909,6 +1038,9 @@ struct Presenter {
     cursor: bool,
     anchor_owner: Option<FocusOwner>,
     placed_owner: Option<FocusOwner>,
+    pending_show: bool,
+    last_side: Option<pill_geom::Side>,
+    side_flipped: bool,
     metrics: FrameMetrics,
     layout: BodyLayout,
     target_xy: (f64, f64),
@@ -928,6 +1060,7 @@ struct Presenter {
 impl Drop for Presenter {
     fn drop(&mut self) {
         self.stop_timer();
+        self.stop_backdrop_timer();
         if let (Some(settings), Some(cookie)) = (self.settings.as_ref(), self.cookie.take()) {
             let _ = settings.RemoveColorValuesChanged(cookie);
         }
@@ -951,7 +1084,8 @@ impl Presenter {
         Self {
             glyphs: Vec::new(), samples: Vec::new(), measured: Vec::new(), palette,
             backdrop: Default::default(),
-            last_frame: None, hover: Travel::snap(0.,now), pointer:0.,
+            last_frame: None, submitted: None, surface_hash: 0, backdrop_deadline: None,
+            hover: Travel::snap(0.,now), pointer:0.,
             press: Travel::snap(0., now), contact: 0.,
             format: None,
             format_px: 0.0,
@@ -966,6 +1100,9 @@ impl Presenter {
             cursor: false,
             anchor_owner: None,
             placed_owner: None,
+            pending_show: false,
+            last_side: None,
+            side_flipped: false,
             metrics: frame_metrics(96),
             layout: BodyLayout::default(),
             target_xy: (0.0, 0.0),
@@ -992,13 +1129,29 @@ impl Presenter {
         // with new labels over a previous focus's measured geometry.
         self.placed_owner = None;
         let Some(owner) = self.anchor_owner.filter(|owner| Some(*owner) == self.labels_owner) else {
+            if self.on_screen {
+                self.hide_now();
+            }
+            self.anchor_owner = None;
+            self.pending_show = false;
+            self.last_side = None;
+            self.side_flipped = false;
             return;
         };
+        if fresh {
+            self.last_side = None;
+            self.side_flipped = false;
+        }
         if !self.layout_now() {
-            free_hit(); cancel_interaction();
+            self.pending_show = false;
+            cancel_interaction();
+            self.hide_now();
             return;
         }
+        let side_flipped = self.side_flipped;
         self.placed_owner = Some(owner);
+        self.last_frame = None;
+        self.pending_show = false;
         let now = ticks();
         let (tx, ty) = self.target_xy;
         let (cx, cw) = self.target_cap;
@@ -1018,12 +1171,14 @@ impl Presenter {
             self.opacity.retarget(now, 1.0, SHOW_MS);
             self.rise.retarget(now, 0.0, SHOW_MS);
             self.hiding = false;
-            self.aim_motion(now, tx, ty, cx, cw);
+            self.aim_motion(now, tx, ty, cx, cw, side_flipped);
         } else {
-            self.aim_motion(now, tx, ty, cx, cw);
+            self.aim_motion(now, tx, ty, cx, cw, side_flipped);
         }
         self.last_center = Some(anchor_center(self.anchor, self.cursor));
         if !self.redraw(now) {
+            cancel_interaction();
+            self.hide_now();
             return;
         }
         if fresh || reversing {
@@ -1033,16 +1188,18 @@ impl Presenter {
         self.sync_timer(now);
     }
 
-    fn aim_motion(&mut self, now: u64, tx: f64, ty: f64, cx: f64, cw: f64) {
-        let snap = match self.last_center {
+    fn aim_motion(&mut self, now: u64, tx: f64, ty: f64, cx: f64, cw: f64, side_flipped: bool) {
+        let (snap_x, snap_y) = match self.last_center {
             Some(prev) => {
                 let next = anchor_center(self.anchor, self.cursor);
-                !eases_position(distance(prev, next), self.metrics.dpi)
+                motion_snap(distance(prev, next), self.metrics.dpi, side_flipped)
             }
-            None => true,
+            None => (true, true),
         };
-        aim(&mut self.win_x, now, tx, MOVE_MS, snap);
-        aim(&mut self.win_y, now, ty, MOVE_MS, snap);
+        aim(&mut self.win_x, now, tx, MOVE_MS, snap_x);
+        // A sticky above/below flip must never ease vertically across the
+        // caret/text between the old and new side.
+        aim(&mut self.win_y, now, ty, MOVE_MS, snap_y);
         self.aim_capsule(now, CapsulePose::from_edges(cx, cw));
     }
 
@@ -1074,6 +1231,12 @@ impl Presenter {
         cancel_interaction();
         free_hit();
         if !self.on_screen {
+            // Cancel any pending show_at that was waiting for labels.
+            self.anchor_owner = None;
+            self.placed_owner = None;
+            self.pending_show = false;
+            self.last_side = None;
+            self.side_flipped = false;
             return;
         }
         let now = ticks();
@@ -1087,11 +1250,15 @@ impl Presenter {
         let frozen = self.rise.sample(now);
         self.rise = Travel::snap(frozen, now);
         self.hiding = true;
-        let _ = self.redraw(now);
+        if !self.redraw(now) {
+            self.hide_now();
+        }
         self.sync_timer(now);
     }
 
     fn hide_now(&mut self) {
+        self.stop_timer();
+        self.stop_backdrop_timer();
         let hwnd = pill_hwnd();
         if !hwnd.0.is_null() {
             unsafe {
@@ -1102,12 +1269,19 @@ impl Presenter {
         self.samples = Vec::new();
         self.backdrop.clear();
         self.last_frame = None;
+        self.submitted = None;
+        self.surface_hash = 0;
         self.hover=Travel::snap(0.,ticks());
         self.press = Travel::snap(0., ticks());
         if self.glyphs.capacity() > 65536 { self.glyphs = Vec::new(); }
         self.on_screen = false;
         self.hiding = false;
+        self.anchor_owner = None;
         self.placed_owner = None;
+        self.pending_show = false;
+        self.last_side = None;
+        self.side_flipped = false;
+        self.last_center = None;
         LIFT.with(|lift| lift.set(None));
         free_hit();
     }
@@ -1116,7 +1290,9 @@ impl Presenter {
         if !self.labels_ready() {
             return false;
         }
-        let (dpi, work) = monitor_work(self.anchor, self.cursor);
+        let Some((dpi, work)) = monitor_work(self.anchor, self.cursor) else {
+            return false;
+        };
         let mut metrics = frame_metrics(dpi);
         if !self.ensure_format(metrics.font_px) {
             return false;
@@ -1165,16 +1341,21 @@ impl Presenter {
         } else {
             pill_geom::px(8, dpi)
         };
-        let (x, y) = pill_geom::place(&pill_geom::PlaceInput {
-            anchor: self.anchor,
-            cursor_fallback: self.cursor,
-            pill_body: (body.body_w, body.body_h),
-            shadow_pad: metrics.shadow_pad,
-            work,
-            gap,
-        });
+        let placement = pill_geom::place_sticky(
+            &pill_geom::PlaceInput {
+                anchor: self.anchor,
+                cursor_fallback: self.cursor,
+                pill_body: (body.body_w, body.body_h),
+                shadow_pad: metrics.shadow_pad,
+                work,
+                gap,
+            },
+            self.last_side,
+            pill_geom::px(4, dpi),
+        );
+        self.side_flipped = update_side(&mut self.last_side, placement.side);
         self.target_cap = capsule_target(&body, self.active, metrics.shadow_pad);
-        self.target_xy = (x as f64, y as f64);
+        self.target_xy = (placement.x as f64, placement.y as f64);
         if self.layout.body_w != body.body_w || self.layout.body_h != body.body_h || self.metrics.dpi != metrics.dpi {
             self.glyphs.clear();
         }
@@ -1236,7 +1417,11 @@ impl Presenter {
 
     fn redraw(&mut self, now: u64) -> bool {
         let ok = self.draw_once(now);
-        if !ok { free_hit(); cancel_interaction(); }
+        if !ok {
+            free_hit();
+            self.submitted = None;
+            cancel_interaction();
+        }
         ok
     }
 
@@ -1305,9 +1490,11 @@ impl Presenter {
             hover:if self.animate {self.hover.sample(now) as f32}else{0.},pointer:self.pointer};
         let cap=snap.capsule;
         let steady=opacity>=1. && rise_px==0;
+        let px_per_unit = metrics.outer_h as f32 / 32.0;
         if self.backdrop.prepare(
             pill_hwnd(), origin_x, origin_y.saturating_add(rise_px), w, h, now,
             self.palette.refract && !self.palette.solid && !self.hiding,
+            px_per_unit,
         ) {
             self.last_frame = None;
         }
@@ -1319,9 +1506,35 @@ impl Presenter {
         }
         let bitmap=self.dib.as_ref().unwrap().bitmap;
         let hiding = self.hiding;
-        submit_frame(snap, || unsafe {layered_update(pill_hwnd(), bitmap, w, h, origin_x, origin_y)}, |s| {
+        let surface = self.surface_hash;
+        let hit = if hiding { HIDDEN_HIT } else { hit_digest(&snap) };
+        if let Some(last) = self.submitted {
+            if same_submission(&last, origin_x, origin_y, w, h, surface) {
+                if hiding {
+                    if last.hit != HIDDEN_HIT {
+                        free_hit();
+                        self.submitted = Some(SubmittedFrame { hit: HIDDEN_HIT, ..last });
+                    }
+                    return true;
+                }
+                let hit_present = !HIT.load(Ordering::Acquire).is_null();
+                if last.hit == hit && hit_present {
+                    return true;
+                }
+                publish_hit(snap);
+                self.submitted = Some(SubmittedFrame { hit, ..last });
+                return true;
+            }
+        }
+        let ticket = SubmittedFrame { origin_x, origin_y, w, h, surface, hit };
+        if submit_frame(snap, || unsafe {layered_update(pill_hwnd(), bitmap, w, h, origin_x, origin_y)}, |s| {
             if hiding { free_hit(); } else { publish_hit(s); }
-        })
+        }) {
+            self.submitted = Some(ticket);
+            true
+        } else {
+            false
+        }
     }
 
     // Rasterize type only on layout/font changes. A single coverage byte per
@@ -1396,6 +1609,8 @@ impl Presenter {
         }
         shift_rows(pixels,w as usize*4,h as usize,rise.max(0) as usize);
         scale_premul(pixels,opacity);
+        let hash = hash_bytes(pixels);
+        self.surface_hash = hash;
         Some(())
     }
 
@@ -1416,6 +1631,11 @@ impl Presenter {
     }
 
     fn sync_timer(&mut self, now: u64) {
+        self.sync_anim_timer(now);
+        self.sync_backdrop_timer(now);
+    }
+
+    fn sync_anim_timer(&mut self, now: u64) {
         let want = self.animate && self.on_screen && !self.settled(now);
         if want == self.timer_on {
             return;
@@ -1436,6 +1656,46 @@ impl Presenter {
         }
     }
 
+    /// One-shot TTL wake on the pill HWND, armed only while a backdrop frame
+    /// is alive and the pill is on screen. No timer runs in the live fallback.
+    fn sync_backdrop_timer(&mut self, now: u64) {
+        let want = if self.on_screen {
+            self.backdrop.next_deadline()
+        } else {
+            None
+        };
+        if want == self.backdrop_deadline {
+            return;
+        }
+        self.kill_backdrop_timer();
+        let Some(deadline) = want else {
+            return;
+        };
+        let hwnd = pill_hwnd();
+        if hwnd.0.is_null() {
+            return;
+        }
+        let ms = backdrop_timer_ms(deadline, now);
+        let id = unsafe { SetTimer(Some(hwnd), TIMER_BACKDROP, ms, None) };
+        if id != 0 {
+            self.backdrop_deadline = Some(deadline);
+        }
+    }
+
+    fn kill_backdrop_timer(&mut self) {
+        let hwnd = pill_hwnd();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_BACKDROP);
+            }
+        }
+        self.backdrop_deadline = None;
+    }
+
+    fn stop_backdrop_timer(&mut self) {
+        self.kill_backdrop_timer();
+    }
+
     fn settled(&self, now: u64) -> bool {
         self.hover.arrived(now) && self.press.arrived(now) && self.opacity.arrived(now)
             && self.rise.arrived(now)
@@ -1453,6 +1713,25 @@ impl Presenter {
         }
         self.timer_on = false;
     }
+}
+
+fn backdrop_timer_ms(deadline: u64, now: u64) -> u32 {
+    deadline.saturating_sub(now).clamp(1, u32::MAX as u64) as u32
+}
+
+fn same_submission(
+    last: &SubmittedFrame,
+    origin_x: i32,
+    origin_y: i32,
+    w: i32,
+    h: i32,
+    surface: u64,
+) -> bool {
+    last.origin_x == origin_x
+        && last.origin_y == origin_y
+        && last.w == w
+        && last.h == h
+        && last.surface == surface
 }
 
 // At 100–150% scaling the glass highlight is narrower than one pixel.
@@ -1607,6 +1886,20 @@ fn hit_ranges(body_x: i32, body_y: i32, body: &BodyLayout, _gap: i32) -> (Rect, 
 
 fn eases_position(distance: f64, dpi: u32) -> bool {
     distance < pill_geom::px(80, dpi) as f64
+}
+
+/// Track the sticky above/below side and report whether it flipped.
+fn update_side(last: &mut Option<pill_geom::Side>, next: pill_geom::Side) -> bool {
+    let flipped = last.is_some_and(|previous| previous != next);
+    *last = Some(next);
+    flipped
+}
+
+/// Decide per-axis snapping. A side flip always snaps vertically so the pill
+/// never eases across the caret/text between above and below.
+fn motion_snap(distance: f64, dpi: u32, side_flipped: bool) -> (bool, bool) {
+    let base = !eases_position(distance, dpi);
+    (base, base || side_flipped)
 }
 
 fn anchor_center(anchor: Rect, cursor: bool) -> (f64, f64) {
@@ -1789,7 +2082,46 @@ fn choose_weight(factory: &IDWriteFactory) -> Option<DWRITE_FONT_WEIGHT> {
     }
 }
 
-fn monitor_work(anchor: Rect, cursor: bool) -> (u32, Rect) {
+fn window_alive(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+fn display_placement_valid(
+    on_screen: bool,
+    anchor_owner: Option<FocusOwner>,
+    labels_owner: Option<FocusOwner>,
+    active_owner: Option<FocusOwner>,
+    alive: bool,
+) -> bool {
+    on_screen
+        && anchor_owner.is_some()
+        && anchor_owner == active_owner
+        && anchor_owner == labels_owner
+        && alive
+}
+
+/// Shrink a monitor work rectangle by `margin` on every side, rejecting
+/// degenerate or overflowing rectangles instead of fabricating a fallback.
+fn work_from_monitor(work: windows::Win32::Foundation::RECT, margin: i32) -> Option<Rect> {
+    let margin = i64::from(margin.max(0));
+    let left = i64::from(work.left).checked_add(margin)?;
+    let top = i64::from(work.top).checked_add(margin)?;
+    let right = i64::from(work.right).checked_sub(margin)?;
+    let bottom = i64::from(work.bottom).checked_sub(margin)?;
+    let w = right.checked_sub(left)?;
+    let h = bottom.checked_sub(top)?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(Rect {
+        x: i32::try_from(left).ok()?,
+        y: i32::try_from(top).ok()?,
+        w: i32::try_from(w).ok()?,
+        h: i32::try_from(h).ok()?,
+    })
+}
+
+fn monitor_work(anchor: Rect, cursor: bool) -> Option<(u32, Rect)> {
     let point = if cursor {
         POINT { x: anchor.x, y: anchor.y }
     } else {
@@ -1800,28 +2132,19 @@ fn monitor_work(anchor: Rect, cursor: bool) -> (u32, Rect) {
     };
     unsafe {
         let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let dpi = dpi_of(monitor);
-        let margin = pill_geom::px(4, dpi);
+        if monitor.is_invalid() {
+            return None;
+        }
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..MONITORINFO::default()
         };
-        if monitor.is_invalid() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return (
-                dpi,
-                Rect { x: point.x - 2000, y: point.y - 1200, w: 4000, h: 2400 },
-            );
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
         }
-        let work = info.rcWork;
-        (
-            dpi,
-            Rect {
-                x: work.left.saturating_add(margin),
-                y: work.top.saturating_add(margin),
-                w: work.right.saturating_sub(work.left).saturating_sub(margin.saturating_mul(2)).max(0),
-                h: work.bottom.saturating_sub(work.top).saturating_sub(margin.saturating_mul(2)).max(0),
-            },
-        )
+        let dpi = dpi_of(monitor);
+        let margin = pill_geom::px(4, dpi);
+        work_from_monitor(info.rcWork, margin).map(|work| (dpi, work))
     }
 }
 
@@ -1950,6 +2273,60 @@ fn submit_frame(snap: HitSnap, present: impl FnOnce() -> bool, publish: impl FnO
     true
 }
 
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+fn hash_u64(mut hash: u64, value: u64) -> u64 {
+    for byte in value.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn hit_digest(snap: &HitSnap) -> u64 {
+    let mut hash = FNV_OFFSET;
+    hash = hash_u64(hash, snap.owner.hwnd as u64);
+    hash = hash_u64(hash, snap.owner.epoch);
+    hash = hash_u64(hash, snap.origin_x as i64 as u64);
+    hash = hash_u64(hash, snap.origin_y as i64 as u64);
+    hash = hash_u64(hash, snap.pill.x as i64 as u64);
+    hash = hash_u64(hash, snap.pill.y as i64 as u64);
+    hash = hash_u64(hash, snap.pill.w as i64 as u64);
+    hash = hash_u64(hash, snap.pill.h as i64 as u64);
+    hash = hash_u64(hash, snap.active as u64);
+    hash = hash_u64(hash, snap.segs.len() as u64);
+    for seg in &snap.segs {
+        hash = hash_u64(hash, seg.index as u64);
+        hash = hash_u64(hash, seg.x0 as i64 as u64);
+        hash = hash_u64(hash, seg.x1 as i64 as u64);
+    }
+    hash = hash_u64(hash, snap.request_hkls.len() as u64);
+    for hkl in &snap.request_hkls {
+        match hkl {
+            Some(value) => {
+                hash = hash_u64(hash, 1);
+                hash = hash_u64(hash, *value as u64);
+            }
+            None => hash = hash_u64(hash, 0),
+        }
+    }
+    hash = hash_u64(hash, snap.capsule.center.to_bits());
+    hash = hash_u64(hash, snap.capsule.width.to_bits());
+    hash = hash_u64(hash, snap.track.left.to_bits());
+    hash = hash_u64(hash, snap.track.right.to_bits());
+    hash | 1
+}
+
 fn publish_hit(snap: HitSnap) {
     let new = Box::into_raw(Box::new(snap));
     let old = HIT.swap(new, Ordering::AcqRel);
@@ -2038,6 +2415,15 @@ fn signed_point(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+/// Prefer the 32-bit screen cursor over the 16-bit signed NCHITTEST lParam so
+/// cursors on multi-monitor coordinates beyond ±32767 resolve correctly.
+fn hit_test_point(cursor: Option<POINT>, lparam: LPARAM) -> (i32, i32) {
+    match cursor {
+        Some(point) => (point.x, point.y),
+        None => signed_point(lparam),
+    }
+}
+
 fn nchit(screen_x: i32, screen_y: i32) -> LRESULT {
     let Some(snap) = hit_snapshot() else {
         return LRESULT(HTTRANSPARENT as isize);
@@ -2106,7 +2492,9 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         return LRESULT(MA_NOACTIVATE as isize);
     }
     if msg == WM_NCHITTEST {
-        let (x, y) = signed_point(lparam);
+        let mut point = POINT::default();
+        let cursor = unsafe { GetCursorPos(&mut point) }.is_ok().then_some(point);
+        let (x, y) = hit_test_point(cursor, lparam);
         return nchit(x, y);
     }
     if msg == WM_LBUTTONDOWN {
@@ -2130,10 +2518,21 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         let _ = with_presenter(|p| {
             if p.on_screen && !p.hiding {
                 let now = ticks();
-                let _ = p.redraw(now);
-                p.sync_timer(now);
+                if !p.redraw(now) {
+                    p.hide_now();
+                } else {
+                    p.sync_timer(now);
+                }
             }
         });
+        return LRESULT(0);
+    }
+    if msg == WM_APP_BACKDROP_DIRTY {
+        on_backdrop_dirty();
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == TIMER_BACKDROP {
+        on_backdrop_tick();
         return LRESULT(0);
     }
     if msg == WM_MOUSELEAVE_LOCAL || (msg == WM_TIMER && wparam.0 == TIMER_DRAG) {
@@ -2642,6 +3041,174 @@ mod tests {
     }
 
     #[test]
+    fn sticky_side_tracks_flips_and_snaps_vertical_motion() {
+        let dpi = 96;
+        let input = pill_geom::PlaceInput {
+            anchor: Rect { x: 500, y: 70, w: 2, h: 18 },
+            cursor_fallback: false,
+            pill_body: (120, 32),
+            shadow_pad: frame_metrics(dpi).shadow_pad,
+            work: Rect { x: 4, y: 4, w: 1912, h: 1032 },
+            gap: pill_geom::px(8, dpi),
+        };
+        let fresh = pill_geom::place_sticky(&input, None, pill_geom::px(4, dpi));
+        assert_eq!(fresh.side, pill_geom::Side::Above);
+        let sticky = pill_geom::place_sticky(&input, Some(pill_geom::Side::Below), pill_geom::px(4, dpi));
+        assert_eq!(sticky.side, pill_geom::Side::Below);
+        assert_eq!((sticky.x, sticky.y), (fresh.x, 80));
+
+        let mut side = None;
+        assert!(!update_side(&mut side, pill_geom::Side::Above));
+        assert_eq!(side, Some(pill_geom::Side::Above));
+        assert!(!update_side(&mut side, pill_geom::Side::Above));
+        assert!(update_side(&mut side, pill_geom::Side::Below));
+        assert_eq!(side, Some(pill_geom::Side::Below));
+        assert!(update_side(&mut side, pill_geom::Side::Above));
+        side = None;
+        assert!(!update_side(&mut side, pill_geom::Side::Below));
+
+        // 65 px is below the normal 80 px ease threshold, but a side flip
+        // still snaps vertical motion while horizontal stays eased.
+        assert_eq!(motion_snap(65.0, 96, false), (false, false));
+        assert_eq!(motion_snap(65.0, 96, true), (false, true));
+        assert_eq!(motion_snap(80.0, 96, false), (true, true));
+        assert_eq!(motion_snap(119.0, 144, false), (false, false));
+        assert_eq!(motion_snap(119.0, 144, true), (false, true));
+        assert_eq!(motion_snap(120.0, 144, false), (true, true));
+    }
+
+    #[test]
+    fn monitor_work_rejects_degenerate_rectangles() {
+        let normal = windows::Win32::Foundation::RECT {
+            left: 0, top: 0, right: 1920, bottom: 1040,
+        };
+        assert_eq!(
+            work_from_monitor(normal, 4),
+            Some(Rect { x: 4, y: 4, w: 1912, h: 1032 })
+        );
+        let negative = windows::Win32::Foundation::RECT {
+            left: -1920, top: -1080, right: 0, bottom: 0,
+        };
+        assert_eq!(
+            work_from_monitor(negative, 8),
+            Some(Rect { x: -1912, y: -1072, w: 1904, h: 1064 })
+        );
+        let empty = windows::Win32::Foundation::RECT {
+            left: 10, top: 10, right: 10, bottom: 20,
+        };
+        assert_eq!(work_from_monitor(empty, 4), None);
+        let inverted = windows::Win32::Foundation::RECT {
+            left: 100, top: 0, right: 50, bottom: 100,
+        };
+        assert_eq!(work_from_monitor(inverted, 0), None);
+        let tiny = windows::Win32::Foundation::RECT {
+            left: 0, top: 0, right: 8, bottom: 100,
+        };
+        assert_eq!(work_from_monitor(tiny, 4), None);
+        let full = windows::Win32::Foundation::RECT {
+            left: i32::MIN, top: 0, right: i32::MAX, bottom: 10,
+        };
+        assert_eq!(work_from_monitor(full, 0), None);
+    }
+
+    #[test]
+    fn display_change_requires_matching_live_owner() {
+        let a = FocusOwner { hwnd: 8, epoch: 3 };
+        let b = FocusOwner { hwnd: 9, epoch: 4 };
+        assert!(display_placement_valid(true, Some(a), Some(a), Some(a), true));
+        assert!(!display_placement_valid(false, Some(a), Some(a), Some(a), true));
+        assert!(!display_placement_valid(true, None, Some(a), Some(a), true));
+        assert!(!display_placement_valid(true, Some(a), Some(a), Some(b), true));
+        assert!(!display_placement_valid(true, Some(a), Some(a), None, true));
+        assert!(!display_placement_valid(true, Some(a), Some(b), Some(a), true));
+        assert!(!display_placement_valid(true, Some(a), Some(a), Some(a), false));
+    }
+
+    #[test]
+    fn nchittest_prefers_32_bit_cursor_with_16_bit_fallback() {
+        let packed = LPARAM((0x0102u32 | (0x0304u32 << 16)) as isize);
+        let cursor = POINT { x: 40_000, y: -40_000 };
+        assert_eq!(hit_test_point(Some(cursor), packed), (40_000, -40_000));
+        assert_eq!(hit_test_point(None, packed), (0x0102, 0x0304));
+        let negative = POINT { x: -35_000, y: 33_000 };
+        assert_eq!(hit_test_point(Some(negative), packed), (-35_000, 33_000));
+    }
+
+    #[test]
+    fn hidden_and_failed_placement_clear_pending_anchor_and_side() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        struct Com;
+        impl Drop for Com {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() }
+            }
+        }
+        let _com = Com;
+        let mut p = Presenter::open();
+        let owner = FocusOwner { hwnd: 8, epoch: 3 };
+        p.labels = vec![PillLabel { text: "EN".into(), request_hkl: Some(1) }];
+        p.labels_owner = Some(owner);
+        p.active = 0;
+
+        // hide() on a not-yet-visible pill cancels a pending show_at.
+        p.anchor_owner = Some(owner);
+        p.pending_show = true;
+        p.last_side = Some(pill_geom::Side::Above);
+        p.side_flipped = true;
+        p.begin_hide();
+        assert!(p.anchor_owner.is_none());
+        assert!(!p.pending_show);
+        assert!(p.last_side.is_none());
+        assert!(!p.side_flipped);
+
+        // An actual hide clears stale anchors, side memory and placement state.
+        p.anchor_owner = Some(owner);
+        p.pending_show = true;
+        p.last_side = Some(pill_geom::Side::Below);
+        p.side_flipped = true;
+        p.placed_owner = Some(owner);
+        p.last_center = Some((10.0, 20.0));
+        p.hide_now();
+        assert!(p.anchor_owner.is_none());
+        assert!(!p.pending_show);
+        assert!(p.last_side.is_none());
+        assert!(!p.side_flipped);
+        assert!(p.placed_owner.is_none());
+        assert!(p.last_center.is_none());
+
+        // A stale visible pill with an owner mismatch hides instead of
+        // keeping ghost pixels.
+        p.anchor_owner = Some(owner);
+        p.labels_owner = Some(FocusOwner { hwnd: 9, epoch: 4 });
+        p.pending_show = true;
+        p.on_screen = true;
+        p.place_current(false, false);
+        assert!(p.anchor_owner.is_none());
+        assert!(!p.pending_show);
+        assert!(!p.on_screen);
+        assert!(p.placed_owner.is_none());
+
+        // A layout_now failure in place_current also hides/clears all state.
+        p.labels_owner = Some(owner);
+        p.anchor_owner = Some(owner);
+        p.active = 9; // not labels_ready -> layout_now fails
+        p.pending_show = true;
+        p.last_side = Some(pill_geom::Side::Above);
+        p.side_flipped = true;
+        p.on_screen = false;
+        p.place_current(true, false);
+        assert!(p.anchor_owner.is_none());
+        assert!(!p.pending_show);
+        assert!(p.last_side.is_none());
+        assert!(!p.side_flipped);
+        assert!(p.placed_owner.is_none());
+        assert!(!p.on_screen);
+    }
+
+    #[test]
     fn optical_shadow_fades_to_zero_at_bitmap_edges() {
         let mut v=vec![0;160*64*4];
         Lens{w:160,h:64,pad:16,height:32,center:37.,width:36.,cap_h:26.,
@@ -2650,6 +3217,65 @@ mod tests {
         assert_eq!(v[3],0);
         assert!(v[(50*160+80)*4+3]>0);
         assert_eq!(v[(63*160+80)*4+3],0);
+    }
+
+    #[test]
+    fn backdrop_timer_wait_is_bounded_and_one_shot() {
+        assert_eq!(backdrop_timer_ms(1_480, 1_000), 480);
+        assert_eq!(backdrop_timer_ms(1_480, 1_480), 1);
+        assert_eq!(backdrop_timer_ms(1_480, 2_000), 1);
+        assert_eq!(backdrop_timer_ms(u64::MAX, 0), u32::MAX);
+        assert_eq!(TIMER_BACKDROP, 2);
+        assert_ne!(TIMER_BACKDROP, TIMER_DRAG);
+    }
+
+    #[test]
+    fn submitted_frame_suppression_tracks_geometry_surface_and_hit() {
+        let last = SubmittedFrame {
+            origin_x: 10,
+            origin_y: 20,
+            w: 160,
+            h: 64,
+            surface: 77,
+            hit: 101,
+        };
+        assert!(same_submission(&last, 10, 20, 160, 64, 77));
+        assert!(!same_submission(&last, 11, 20, 160, 64, 77));
+        assert!(!same_submission(&last, 10, 21, 160, 64, 77));
+        assert!(!same_submission(&last, 10, 20, 161, 64, 77));
+        assert!(!same_submission(&last, 10, 20, 160, 65, 77));
+        assert!(!same_submission(&last, 10, 20, 160, 64, 78));
+        let a = FocusOwner { hwnd: 8, epoch: 3 };
+        let m = frame_metrics(96);
+        let body = layout_body(&[20, 20, 20], &m);
+        let (pill, segs) = hit_ranges(m.shadow_pad, m.shadow_pad, &body, m.gap);
+        let snap = HitSnap {
+            owner: a,
+            origin_x: 10,
+            origin_y: 20,
+            pill,
+            segs,
+            active: 0,
+            request_hkls: vec![Some(1), Some(2), None],
+            capsule: CapsulePose { center: 35.0, width: 40.0 },
+            track: Track { left: 15.0, right: 147.0 },
+        };
+        let base = hit_digest(&snap);
+        assert_ne!(base, 0);
+        assert_ne!(base, HIDDEN_HIT);
+        assert_eq!(base, hit_digest(&snap.clone()));
+        let changes = [
+            HitSnap { owner: FocusOwner { epoch: 4, ..a }, ..snap.clone() },
+            HitSnap { origin_x: 11, ..snap.clone() },
+            HitSnap { origin_y: 21, ..snap.clone() },
+            HitSnap { active: 1, ..snap.clone() },
+            HitSnap { request_hkls: vec![Some(1), Some(3), None], ..snap.clone() },
+            HitSnap { capsule: CapsulePose { center: 36.0, ..snap.capsule }, ..snap.clone() },
+            HitSnap { track: Track { left: 16.0, ..snap.track }, ..snap.clone() },
+        ];
+        for changed in changes {
+            assert_ne!(base, hit_digest(&changed));
+        }
     }
 }
 

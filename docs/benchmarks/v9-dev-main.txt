@@ -1,0 +1,77 @@
+engine=v9 split=dev
+OVERALL total=88000 targets=48000 valid=40000 recall=99.87% precision=99.92% fp_rate=0.000% missed=26 wrong=38 fp=0
+
+== by category ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+seq_en_to_ru                    4000       0   99.80%   99.87%    0.000%        3       5       0
+seq_ru_to_en                    4000       0  100.00%  100.00%    0.000%        0       0       0
+valid_en                           0   20000    0.00%  100.00%    0.000%        0       0       0
+valid_ru                           0   20000    0.00%  100.00%    0.000%        0       0       0
+wrong_en_to_ru                 20000       0   99.73%   99.83%    0.000%       21      33       0
+wrong_ru_to_en                 20000       0   99.99%  100.00%    0.000%        2       0       0
+
+== by length and direction ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+ToEn len 1                      1175    1962  100.00%  100.00%    0.000%        0       0       0
+ToEn len 11+                     213     733  100.00%  100.00%    0.000%        0       0       0
+ToEn len 2                      4455    2436  100.00%  100.00%    0.000%        0       0       0
+ToEn len 3                      5578    2530   99.96%  100.00%    0.000%        2       0       0
+ToEn len 4                      5014    2328  100.00%  100.00%    0.000%        0       0       0
+ToEn len 5                      2653    2800  100.00%  100.00%    0.000%        0       0       0
+ToEn len 6-10                   4912    7211  100.00%  100.00%    0.000%        0       0       0
+ToRu len 1                      2359     985   99.96%  100.00%    0.000%        1       0       0
+ToRu len 11+                     887     178   99.66%   99.66%    0.000%        0       3       0
+ToRu len 2                      2943    3732   99.90%  100.00%    0.000%        3       0       0
+ToRu len 3                      3010    4607   99.80%   99.97%    0.000%        5       1       0
+ToRu len 4                      2769    4115   99.13%   99.64%    0.000%       14      10       0
+ToRu len 5                      3327    2262   99.91%   99.91%    0.000%        0       3       0
+ToRu len 6-10                   8705    4121   99.75%   99.76%    0.000%        1      21       0
+any  len 1                      3534    2947   99.97%  100.00%    0.000%        1       0       0
+any  len 11+                    1100     911   99.73%   99.73%    0.000%        0       3       0
+any  len 2                      7398    6168   99.96%  100.00%    0.000%        3       0       0
+any  len 3                      8588    7137   99.91%   99.99%    0.000%        7       1       0
+any  len 4                      7783    6443   99.69%   99.87%    0.000%       14      10       0
+any  len 5                      5980    5062   99.95%   99.95%    0.000%        0       3       0
+any  len 6-10                  13617   11332   99.84%   99.85%    0.000%        1      21       0
+
+== by direction ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+ToEn                           24000   20000   99.99%  100.00%    0.000%        2       0       0
+ToRu                           24000   20000   99.74%   99.84%    0.000%       24      38       0
+
+== by flag ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+cap ToEn                        3221    3700   99.94%  100.00%    0.000%        2       0       0
+cap ToRu                        3700    3221   99.78%   99.84%    0.000%        2       6       0
+caps ToEn                         11       7  100.00%  100.00%    0.000%        0       0       0
+caps ToRu                          7      11   71.43%  100.00%    0.000%        2       0       0
+punctkeys ToRu                  4596       0   99.41%   99.52%    0.000%        5      22       0
+sequence ToEn                   4000       0  100.00%  100.00%    0.000%        0       0       0
+sequence ToRu                   4000       0   99.80%   99.87%    0.000%        3       5       0
+
+== sample errors (25 shown) ==
+[dev/wrong_en_to_ru] ToRu len=3 token="R'`" expected="Кэё" got=None before="Вас порекомендовал нам господин Хаяси из "
+[dev/wrong_en_to_ru] ToRu len=10 token="kblbhe.oe." expected="лидирующую" got=Some("лидирующу.") before="Гениальные труды товарища Сталина позволили советской лингвистике занять "
+[dev/wrong_en_to_ru] ToRu len=7 token="gjvjom." expected="помощью" got=Some("помощь.") before="Тайна диалектики Гегеля заключается на конечном этапе только в этом: он опровергает теологию с "
+[dev/wrong_en_to_ru] ToRu len=7 token="gjvjom." expected="помощью" got=Some("помощь.") before="Тайна диалектики Гегеля заключается на конечном этапе только в этом: он опровергает теологию с помощью философии, чтобы потом опровергнуть философию с "
+[dev/wrong_en_to_ru] ToRu len=8 token="gjhjxye." expected="порочную" got=Some("порочну.") before="Он вёл "
+[dev/wrong_en_to_ru] ToRu len=4 token="KLGZ." expected="ЛДПЯ." got=None before="Дело Японской ассоциации дантистов — это инцидент, касающийся получения тайных пожертвований от ассоциации членами парламента, принадлежащим "
+[dev/wrong_en_to_ru] ToRu len=6 token="hf,jnf." expected="работа." got=Some("работаю") before="Но она любила детей, и ей нравилась "
+[dev/wrong_en_to_ru] ToRu len=2 token="uj." expected="го." got=None before="Когда бы вы ни пришли, я сыграю с вами в "
+[dev/wrong_en_to_ru] ToRu len=6 token=";bpym." expected="жизнью" got=Some("жизнь.") before="Тед удовлетворён "
+[dev/wrong_en_to_ru] ToRu len=4 token="e.nt" expected="уюте" got=None before="Снег сохраняет молодые растения в "
+[dev/wrong_en_to_ru] ToRu len=12 token="ghjbcitcndb." expected="происшествию" got=Some("происшестви.") before="Я не имел к "
+[dev/wrong_en_to_ru] ToRu len=4 token="yjxm." expected="ночь." got=Some("ночью") before="Начальник заставил их работать всю "
+[dev/wrong_en_to_ru] ToRu len=6 token="Cfylf." expected="Сандаю" got=Some("Санда.") before="Он — "
+[dev/wrong_en_to_ru] ToRu len=5 token="lheue." expected="другу." got=Some("другую") before="Две улицы идут параллельно друг "
+[dev/wrong_en_to_ru] ToRu len=6 token="gjkbdf." expected="полива." got=Some("поливаю") before="Цветочный сад требует "
+[dev/wrong_en_to_ru] ToRu len=4 token="xnj," expected="чтоб" got=Some("что,") before="Сейчас пока слишком рано, "
+[dev/wrong_en_to_ru] ToRu len=7 token=",tueoe." expected="бегущую" got=Some("бегущу.") before="Я видел кошку, "
+[dev/wrong_en_to_ru] ToRu len=4 token="yjxm." expected="ночь." got=Some("ночью") before="Ребенок плакал всю "
+[dev/wrong_en_to_ru] ToRu len=4 token="rybu?" expected="книг?" got=None before="Сколько у тебя "
+[dev/wrong_en_to_ru] ToRu len=4 token="rybu." expected="книг." got=None before="Я хотел бы прочитать много "
+[dev/wrong_en_to_ru] ToRu len=7 token="djctvm." expected="восемью" got=Some("восемь.") before="Я прикупил к своей пенсии ферму с "
+[dev/wrong_en_to_ru] ToRu len=4 token="rybu." expected="книг." got=None before="Я прочитал сотни "
+[dev/wrong_en_to_ru] ToRu len=4 token="buhf." expected="игра." got=Some("играю") before="Футбол — моя самая любимая "
+[dev/wrong_en_to_ru] ToRu len=3 token="yt." expected="нею" got=Some("не.") before="На пороге сидит его старуха, а пред "
+[dev/wrong_en_to_ru] ToRu len=4 token="K.c." expected="Люсю" got=Some("Люс.") before=""

@@ -1,6 +1,6 @@
 //! Opt-in scratch editor. Running this process separately lets the normal
 //! accessibility pipeline see a real native edit with the same focus rules.
-use crate::correction::{self, Run};
+use crate::correction::{self, Run, Session};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
@@ -13,6 +13,8 @@ const EM_SETSEL: u32 = 0xb1;
 const EM_REPLACESEL: u32 = 0xc2;
 const EM_GETTEXTRANGE: u32 = WM_USER + 75;
 const EM_STOPGROUPTYPING: u32 = WM_USER + 88;
+const CONTEXT_CHARS: usize = 120;
+const MAX_TOKEN: usize = 33;
 
 fn send(h: HWND, id: u32, wp: usize, lp: isize) -> isize {
     unsafe { SendMessageW(h, id, Some(WPARAM(wp)), Some(LPARAM(lp))).0 }
@@ -50,6 +52,50 @@ fn suffix(h: HWND, from: usize, to: usize) -> Option<String> {
     }
     String::from_utf16(&buf[..n as usize]).ok()
 }
+/// Bounded document text before the target word for context estimation.
+fn context(h: HWND, start: usize) -> Option<String> {
+    let from = start.saturating_sub(CONTEXT_CHARS);
+    let len = start - from;
+    if len == 0 {
+        return Some(String::new());
+    }
+    if len > CONTEXT_CHARS || start > i32::MAX as usize {
+        return None;
+    }
+    let mut buf = [0u16; CONTEXT_CHARS + 1];
+    let mut range = Range {
+        from: from as i32,
+        to: start as i32,
+        buf: buf.as_mut_ptr(),
+    };
+    let n = send(h, EM_GETTEXTRANGE, 0, (&mut range as *mut Range) as isize);
+    if n != len as isize {
+        return None;
+    }
+    String::from_utf16(&buf[..n as usize]).ok()
+}
+/// Build the NUL-terminated replacement (corrected token plus the space that
+/// is already at the caret), preserving UTF-16 width and staying in 36 units.
+fn replacement(token: &str, corrected: &str) -> Option<[u16; 36]> {
+    let width = token.encode_utf16().count();
+    if width == 0 || width > MAX_TOKEN || corrected.encode_utf16().count() != width {
+        return None;
+    }
+    let mut out = [0u16; 36];
+    let mut len = 0;
+    for unit in corrected.encode_utf16() {
+        if len >= out.len() - 1 {
+            return None;
+        }
+        out[len] = unit;
+        len += 1;
+    }
+    if len >= out.len() - 1 {
+        return None;
+    }
+    out[len] = b' ' as u16;
+    Some(out)
+}
 fn boundary(h: HWND, start: usize, end: usize) -> Option<String> {
     if start > 0
         && !suffix(h, start - 1, start)?
@@ -68,7 +114,14 @@ fn boundary(h: HWND, start: usize, end: usize) -> Option<String> {
 }
 // This HWND is our own plain, unmasked RichEdit. All range operations
 // execute synchronously on its owner thread, outside window callbacks.
-fn input(root: HWND, h: HWND, msg: &MSG, run: &mut Run, enabled: bool) {
+fn input(
+    root: HWND,
+    h: HWND,
+    msg: &MSG,
+    run: &mut Run,
+    session: &mut Session,
+    enabled: bool,
+) {
     let dir = unsafe { GetKeyboardLayout(0) };
     let active = || unsafe {
         GetForegroundWindow() == root && GetFocus() == h && GetKeyboardLayout(0) == dir
@@ -94,7 +147,10 @@ fn input(root: HWND, h: HWND, msg: &MSG, run: &mut Run, enabled: bool) {
             | WM_INPUTLANGCHANGE
             | WM_KILLFOCUS
     ) || (msg.message == WM_KEYDOWN
-        && matches!(msg.wParam.0, 8 | 9 | 13 | 17 | 18 | 33..=40 | 45 | 46))
+        && matches!(
+            msg.wParam.0,
+            8 | 9 | 13 | 17 | 18 | 19 | 27 | 33..=40 | 45 | 46 | 91 | 92
+        ))
     {
         run.reset()
     }
@@ -118,23 +174,35 @@ fn input(root: HWND, h: HWND, msg: &MSG, run: &mut Run, enabled: bool) {
     let Some(token) = boundary(h, start, after) else {
         return;
     };
-    let Some(mut fixed) = correction::correction(&token, d) else {
+    let Some(ctx) = context(h, start) else {
         return;
     };
+    let prior = session.prior();
+    let corrected = correction::correction_context(&token, d, &ctx, prior);
+    let Some(corrected) = corrected else {
+        session.observe(&ctx, &token);
+        return;
+    };
+    let Some(out) = replacement(&token, &corrected) else {
+        session.observe(&ctx, &token);
+        return;
+    };
+    let mut fixed = corrected.clone();
     fixed.push(' ');
-    let mut out = [0u16; 36];
-    for (t, c) in out.iter_mut().zip(fixed.encode_utf16()) {
-        *t = c
-    }
     if !active() || caret(h) != Some(after) || boundary(h, start, after).as_deref() != Some(&token)
     {
+        session.observe(&ctx, &token);
         return;
     }
     send(h, EM_STOPGROUPTYPING, 0, 0);
     send(h, EM_SETSEL, start, after as isize);
     send(h, EM_REPLACESEL, 1, out.as_ptr() as isize);
     send(h, EM_STOPGROUPTYPING, 0, 0);
-    if active() && caret(h) == Some(after) && suffix(h, start, after).as_deref() == Some(&fixed) {
+    let confirmed = active()
+        && caret(h) == Some(after)
+        && suffix(h, start, after).as_deref() == Some(&fixed);
+    session.observe(&ctx, if confirmed { &corrected } else { &token });
+    if confirmed {
         unsafe {
             let _ = PostMessageW(
                 Some(root),
@@ -226,13 +294,35 @@ pub fn open() -> windows::core::Result<()> {
         let _ = ShowWindow(root, SW_SHOWNORMAL);
         let _ = SetFocus(Some(edit));
         let mut run = Run::default();
+        let mut session = Session::default();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let enabled = msg.message == WM_CHAR
                 && crate::glass::preference(crate::glass::AUTO) == 1
                 && FindWindowW(w!("LngTray"), PCWSTR::null()).is_ok();
-            input(root, edit, &msg, &mut run, enabled);
+            input(root, edit, &msg, &mut run, &mut session, enabled);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replacement_fits_buffer_and_preserves_width() {
+        let out = replacement("ghbdtn", "привет").unwrap();
+        assert_eq!(out[0], 'п' as u16);
+        assert_eq!(out[6], b' ' as u16);
+        assert_eq!(out[7], 0);
+        assert!(replacement("ghbdtn", "привет!").is_none());
+        assert!(replacement("", "").is_none());
+        assert!(replacement("GHBDTN", "ПРИВЕТ").is_some());
+        let max = "a".repeat(MAX_TOKEN);
+        let out = replacement(&max, &max).unwrap();
+        assert_eq!(out[MAX_TOKEN], b' ' as u16);
+        assert_eq!(out[MAX_TOKEN + 1], 0);
+        let over = "a".repeat(MAX_TOKEN + 1);
+        assert!(replacement(&over, &over).is_none());
     }
 }

@@ -1,0 +1,73 @@
+engine=v9 split=dev
+OVERALL total=4425 targets=2207 valid=2218 recall=99.41% precision=99.86% fp_rate=0.000% missed=10 wrong=3 fp=0
+
+== by category ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+brand_guard                        0      13    0.00%  100.00%    0.000%        0       0       0
+kazakh_guard                       0      29    0.00%  100.00%    0.000%        0       0       0
+mixed_valid                        0      72    0.00%  100.00%    0.000%        0       0       0
+seq_en_to_ru                      45       0  100.00%  100.00%    0.000%        0       0       0
+seq_ru_to_en                      47       0  100.00%  100.00%    0.000%        0       0       0
+stretch_valid                      0      48    0.00%  100.00%    0.000%        0       0       0
+translit_guard                     0      61    0.00%  100.00%    0.000%        0       0       0
+valid_en                           0     917    0.00%  100.00%    0.000%        0       0       0
+valid_ru                           0    1078    0.00%  100.00%    0.000%        0       0       0
+wrong_en_to_ru                   987       0   98.99%   99.69%    0.000%        7       3       0
+wrong_en_to_ru_stretch            99       0   98.99%  100.00%    0.000%        1       0       0
+wrong_punctkeys_en_to_ru          62       0   98.39%  100.00%    0.000%        1       0       0
+wrong_ru_to_en                   899       0   99.89%  100.00%    0.000%        1       0       0
+wrong_ru_to_en_stretch            68       0  100.00%  100.00%    0.000%        0       0       0
+
+== by length and direction ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+ToEn len 1                         0      37    0.00%  100.00%    0.000%        0       0       0
+ToEn len 11+                      25      41  100.00%  100.00%    0.000%        0       0       0
+ToEn len 2                        79      75  100.00%  100.00%    0.000%        0       0       0
+ToEn len 3                       183     102   99.45%  100.00%    0.000%        1       0       0
+ToEn len 4                       175     133  100.00%  100.00%    0.000%        0       0       0
+ToEn len 5                       156     199  100.00%  100.00%    0.000%        0       0       0
+ToEn len 6-10                    396     599  100.00%  100.00%    0.000%        0       0       0
+ToRu len 1                         0      19    0.00%  100.00%    0.000%        0       0       0
+ToRu len 11+                      39      27  100.00%  100.00%    0.000%        0       0       0
+ToRu len 2                        72      76   90.28%  100.00%    0.000%        7       0       0
+ToRu len 3                        96     183  100.00%  100.00%    0.000%        0       0       0
+ToRu len 4                       137     174   99.27%  100.00%    0.000%        1       0       0
+ToRu len 5                       205     156   99.02%   99.02%    0.000%        0       2       0
+ToRu len 6-10                    644     397   99.69%   99.84%    0.000%        1       1       0
+any  len 1                         0      56    0.00%  100.00%    0.000%        0       0       0
+any  len 11+                      64      68  100.00%  100.00%    0.000%        0       0       0
+any  len 2                       151     151   95.36%  100.00%    0.000%        7       0       0
+any  len 3                       279     285   99.64%  100.00%    0.000%        1       0       0
+any  len 4                       312     307   99.68%  100.00%    0.000%        1       0       0
+any  len 5                       361     355   99.45%   99.45%    0.000%        0       2       0
+any  len 6-10                   1040     996   99.81%   99.90%    0.000%        1       1       0
+
+== by direction ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+ToEn                            1014    1186   99.90%  100.00%    0.000%        1       0       0
+ToRu                            1193    1032   98.99%   99.75%    0.000%        9       3       0
+
+== by flag ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+cap ToEn                          19      13  100.00%  100.00%    0.000%        0       0       0
+cap ToRu                          14      38   92.86%  100.00%    0.000%        1       0       0
+caps ToEn                         15      15  100.00%  100.00%    0.000%        0       0       0
+caps ToRu                         15      19   93.33%  100.00%    0.000%        1       0       0
+punctkeys ToRu                   340       0   98.53%   99.11%    0.000%        2       3       0
+sequence ToEn                     47       0  100.00%  100.00%    0.000%        0       0       0
+sequence ToRu                     45       0  100.00%  100.00%    0.000%        0       0       0
+
+== sample errors (13 shown) ==
+[dev/wrong_punctkeys_en_to_ru] ToRu len=4 token=".pf." expected="юзаю" got=None before=""
+[dev/wrong_en_to_ru] ToRu len=2 token="Uj" expected="Го" got=None before=""
+[dev/wrong_en_to_ru] ToRu len=2 token="UJ" expected="ГО" got=None before=""
+[dev/wrong_en_to_ru_stretch] ToRu len=6 token="ldbbb;" expected="двиииж" got=None before=""
+[dev/wrong_en_to_ru] ToRu len=2 token="uj" expected="го" got=None before=""
+[dev/wrong_en_to_ru] ToRu len=2 token="uj" expected="го" got=None before=""
+[dev/wrong_en_to_ru] ToRu len=2 token="uj" expected="го" got=None before=""
+[dev/wrong_en_to_ru] ToRu len=6 token="afhvk." expected="фармлю" got=Some("фармл.") before="я "
+[dev/wrong_en_to_ru] ToRu len=2 token="uj" expected="го" got=None before=""
+[dev/wrong_en_to_ru] ToRu len=2 token="uj" expected="го" got=None before=""
+[dev/wrong_en_to_ru] ToRu len=5 token="htdm." expected="ревью" got=Some("ревь.") before="я закоммитил изменения, глянь "
+[dev/wrong_en_to_ru] ToRu len=5 token="htdm." expected="ревью" got=Some("ревь.") before="он опять смержил ветку без "
+[dev/wrong_ru_to_en] ToEn len=3 token="где" expected="ult" got=None before="he got a pentakill with one "

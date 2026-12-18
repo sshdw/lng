@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/lng-core"]
+resolver = "2"
+
 [package]
 name = "lng"
 version = "8.1.0"
@@ -11,6 +15,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[dependencies]
+lng-core = { path = "crates/lng-core" }
 
 [dependencies.windows]
 version = "0.61"

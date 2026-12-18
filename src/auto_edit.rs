@@ -1,7 +1,9 @@
 //! Cross-app replacement is opt-in. The callback does not translate keys or
 //! store characters. It only counts a typing run and schedules a space check.
-//! Only the UI Automation worker can inspect an actual word, after verifying
-//! the editor. Requests are invalidated by further typing or focus changes.
+//! Pause/Break queues a manual check for the word immediately before the caret.
+//! Only the UI Automation worker can inspect an actual word and its bounded
+//! context, after verifying the editor. Requests are invalidated by further
+//! typing or focus changes.
 use crate::{correction, focus_track as focus, glass};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -19,29 +21,121 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// High bit of the UIA_CORRECT WPARAM marks a manual Pause/Break request.
+/// `focus_track::post_correction` and `message_loop` pass the full usize
+/// through WPARAM/msg.wParam.0, so no focus_track change is needed.
+const MANUAL_BIT: usize = 1usize << (usize::BITS - 1);
+const MAX_TOKEN: usize = 33;
+const CONTEXT_CHARS: i32 = 160;
+const MAX_READ: i32 = 200;
+const MAX_AGE: Duration = Duration::from_millis(500);
+const RETRY_MS: [u64; 3] = [10, 30, 50];
+const MOD_CTRL: u8 = 1;
+const MOD_ALT: u8 = 2;
+const MOD_SHIFT: u8 = 4;
+const MOD_WIN: u8 = 8;
+
 #[derive(Clone, Copy)]
 struct Check {
+    /// Base serial with the manual bit clear; compared against `SERIAL`.
     serial: usize,
+    manual: bool,
     root: usize,
     input: usize,
     layout: usize,
+    /// Typed character count for automatic checks; 0 for manual checks.
     count: i32,
     at: Instant,
 }
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
 const LNG_INPUT: usize = 0x4c4e4738;
 static PENDING: Mutex<Option<Check>> = Mutex::new(None);
+/// Numeric typing-session prior only. Context text is never retained.
+static SESSION: Mutex<Option<correction::Session>> = Mutex::new(None);
 thread_local! {
-    static HOOK:Cell<Option<HHOOK>>=const {Cell::new(None)};
-    static LENGTH:Cell<u8>=const {Cell::new(0)};
+    static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
+    static LENGTH: Cell<u8> = const { Cell::new(0) };
+    static MODS: Cell<u8> = const { Cell::new(0) };
+}
+
+fn bump_serial() -> usize {
+    let mut cur = SERIAL.load(Relaxed);
+    loop {
+        let next = cur.wrapping_add(1) & !MANUAL_BIT;
+        match SERIAL.compare_exchange_weak(cur, next, AcqRel, Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+fn wire_serial(serial: usize, manual: bool) -> usize {
+    if manual {
+        serial | MANUAL_BIT
+    } else {
+        serial & !MANUAL_BIT
+    }
+}
+fn unwire_serial(wire: usize) -> (usize, bool) {
+    (wire & !MANUAL_BIT, wire & MANUAL_BIT != 0)
+}
+fn modifier_bit(vk: u32) -> u8 {
+    match vk {
+        0x11 | 0xa2 | 0xa3 => MOD_CTRL,  // VK_CONTROL, L/R
+        0x12 | 0xa4 | 0xa5 => MOD_ALT,   // VK_MENU, L/R
+        0x10 | 0xa0 | 0xa1 => MOD_SHIFT, // VK_SHIFT, L/R
+        0x5b | 0x5c => MOD_WIN,          // VK_LWIN, VK_RWIN
+        _ => 0,
+    }
+}
+fn held(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
+}
+fn async_mods() -> u8 {
+    let mut m = 0;
+    if held(VK_CONTROL) || held(VK_LCONTROL) || held(VK_RCONTROL) {
+        m |= MOD_CTRL;
+    }
+    if held(VK_MENU) || held(VK_LMENU) || held(VK_RMENU) {
+        m |= MOD_ALT;
+    }
+    if held(VK_SHIFT) || held(VK_LSHIFT) || held(VK_RSHIFT) {
+        m |= MOD_SHIFT;
+    }
+    if held(VK_LWIN) || held(VK_RWIN) {
+        m |= MOD_WIN;
+    }
+    m
+}
+fn current_mods() -> u8 {
+    MODS.with(|m| m.get()) | async_mods()
+}
+fn session_prior() -> f32 {
+    SESSION
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.prior()))
+        .unwrap_or(0.0)
+}
+fn observe(context_before: &str, output_token: &str) {
+    if let Ok(mut g) = SESSION.lock() {
+        g.get_or_insert_with(correction::Session::default)
+            .observe(context_before, output_token);
+    }
 }
 
 pub fn cancel() {
     LENGTH.set(0);
-    SERIAL.fetch_add(1, AcqRel);
+    bump_serial();
 }
 pub fn enable(on: bool) {
     cancel();
+    LENGTH.set(0);
+    MODS.set(0);
+    if !on {
+        if let Ok(mut g) = SESSION.lock() {
+            *g = None;
+        }
+    }
     unsafe {
         if let Some(h) = HOOK.take() {
             let _ = UnhookWindowsHookEx(h);
@@ -56,27 +150,71 @@ pub fn enable(on: bool) {
 }
 
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == 0 && matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
-        let event = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+    if code == 0 {
+        let event = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         if event.dwExtraInfo == LNG_INPUT && event.flags.contains(LLKHF_INJECTED) {
             return CallNextHookEx(None, code, wp, lp);
         }
         let vk = event.vkCode;
-        let serial = SERIAL.fetch_add(1, AcqRel).wrapping_add(1);
+        let bit = modifier_bit(vk);
+        let msg = wp.0 as u32;
+        if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+            if bit != 0 {
+                MODS.set(MODS.get() & !bit);
+            }
+            return CallNextHookEx(None, code, wp, lp);
+        }
+        if !matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            return CallNextHookEx(None, code, wp, lp);
+        }
+        if bit != 0 {
+            MODS.set(MODS.get() | bit);
+        }
+        let mods = current_mods();
+        let combo = mods & (MOD_CTRL | MOD_ALT | MOD_WIN) != 0;
+        let serial = bump_serial();
+        // Every keydown consumes the count, so only the arms below preserve or
+        // update it. Arrows, Enter/Tab/Esc/Delete, IME keys and modifier
+        // combos leave the run reset to zero and cannot fire on a later Space.
         let count = LENGTH.take();
         match vk {
-            0x20 if (4..=33).contains(&count) => queue(serial, count as i32),
-            0x41..=0x5a | 0x30..=0x39 | 0xba..=0xc0 | 0xdb..=0xde => {
-                LENGTH.set(count.saturating_add(1))
+            0x20 => {
+                // Space: check words of 1..=33 typed characters.
+                if !combo && (1..=MAX_TOKEN as u8).contains(&count) {
+                    queue(serial, count as i32, false);
+                }
             }
-            0x10 | 0xa0 | 0xa1 => LENGTH.set(count), // shift
-            8 => LENGTH.set(count.saturating_sub(1)),
+            0x13 => {
+                // VK_PAUSE: opt-in manual check; no modifiers may be held.
+                if mods == 0 {
+                    queue(serial, 0, true);
+                }
+            }
+            0x41..=0x5a | 0x30..=0x39 | 0xba..=0xc0 | 0xdb..=0xde => {
+                if !combo {
+                    LENGTH.set(count.saturating_add(1));
+                }
+            }
+            0x10 | 0xa0 | 0xa1 => {
+                // Shift preserves the run count.
+                if !combo {
+                    LENGTH.set(count);
+                }
+            }
+            8 => {
+                if !combo {
+                    LENGTH.set(count.saturating_sub(1));
+                }
+            }
             _ => {}
         }
     }
     CallNextHookEx(None, code, wp, lp)
 }
-fn queue(serial: usize, count: i32) {
+fn queue(serial: usize, count: i32, manual: bool) {
+    if manual && (glass::preference(glass::AUTO) != 1 || current_mods() != 0) {
+        return;
+    }
     unsafe {
         let root = GetForegroundWindow();
         let Some(input) = focus::foreground_input(root) else {
@@ -89,13 +227,14 @@ fn queue(serial: usize, count: i32) {
         if let Ok(mut slot) = PENDING.try_lock() {
             *slot = Some(Check {
                 serial,
+                manual,
                 root: root.0 as usize,
                 input: input.0 as usize,
                 layout,
                 count,
                 at: Instant::now(),
             });
-            focus::post_correction(serial);
+            focus::post_correction(wire_serial(serial, manual));
         }
     }
 }
@@ -109,7 +248,7 @@ impl Check {
     fn valid(self) -> bool {
         unsafe {
             SERIAL.load(Acquire) == self.serial
-                && self.at.elapsed() < Duration::from_millis(180)
+                && self.at.elapsed() < MAX_AGE
                 && GetForegroundWindow() == self.root()
                 && focus::foreground_input(self.root()) == Some(self.input())
                 && GetKeyboardLayout(GetWindowThreadProcessId(self.input(), None)).0 as usize
@@ -146,26 +285,73 @@ fn matching(a: &IUIAutomation, e: &IUIAutomationElement) -> bool {
     }
 }
 
-fn candidate(text: &str, count: i32, dir: correction::Direction) -> Option<String> {
-    // Blink sometimes represents a trailing space as a nonbreaking space.
-    let word = text.strip_suffix([' ', '\u{a0}'])?;
-    let n = word.chars().count() as i32;
-    let word = if n == count + 1 {
-        word.strip_prefix(char::is_whitespace)?
-    } else if n == count {
-        word
-    } else {
-        return None;
-    };
-    let mut out = correction::correction(word, dir)?;
-    if out.encode_utf16().count() != count as usize {
-        return None;
-    }
-    out.push(' ');
-    Some(out)
+fn corrected_word(
+    context_before: &str,
+    word: &str,
+    dir: correction::Direction,
+    prior: f32,
+) -> Option<String> {
+    let width = word.encode_utf16().count();
+    let out = correction::correction_context(word, dir, context_before, prior)?;
+    (out.encode_utf16().count() == width).then_some(out)
 }
 
-fn read_at(p: &IUIAutomationTextPattern, r: &IUIAutomationTextRange, n: i32) -> Option<String> {
+/// Parse a bounded automatic read ending in the typed space (including the
+/// Blink nonbreaking space) into the document context and the last `count`
+/// characters before the space. The character before the word must be
+/// whitespace unless the word begins the bounded text.
+fn split_auto(text: &str, count: i32) -> Option<(&str, &str)> {
+    let count = usize::try_from(count).ok()?;
+    if !(1..=MAX_TOKEN).contains(&count) {
+        return None;
+    }
+    let body = text.strip_suffix([' ', '\u{a0}'])?;
+    let chars: Vec<(usize, char)> = body.char_indices().collect();
+    if chars.len() < count {
+        return None;
+    }
+    let word_index = chars.len() - count;
+    let word_byte = chars[word_index].0;
+    let word = &body[word_byte..];
+    if word.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if word_index > 0 {
+        let (prev_byte, _) = chars[word_index - 1];
+        let prev = body[prev_byte..].chars().next()?;
+        if !prev.is_whitespace() {
+            return None;
+        }
+    }
+    Some((&body[..word_byte], word))
+}
+
+/// Parse a bounded manual read ending at the caret (no trailing space) into
+/// context and the word immediately before the caret. Words longer than 33
+/// characters or reads ending in whitespace are rejected.
+fn split_manual(text: &str) -> Option<(&str, &str)> {
+    if text.chars().last()?.is_whitespace() {
+        return None;
+    }
+    let mut word_start = 0usize;
+    for (i, c) in text.char_indices() {
+        if c.is_whitespace() {
+            word_start = i + c.len_utf8();
+        }
+    }
+    let word = &text[word_start..];
+    let n = word.chars().count();
+    if !(1..=MAX_TOKEN).contains(&n) || word.encode_utf16().count() > MAX_TOKEN {
+        return None;
+    }
+    Some((&text[..word_start], word))
+}
+
+fn read_at(
+    p: &IUIAutomationTextPattern,
+    r: &IUIAutomationTextRange,
+    c: Check,
+) -> Option<(String, bool)> {
     unsafe {
         let right = r.Clone().ok()?;
         if right.MoveEndpointByUnit(END, CHAR, 1).ok()? != 0
@@ -179,25 +365,39 @@ fn read_at(p: &IUIAutomationTextPattern, r: &IUIAutomationTextRange, n: i32) -> 
             return None;
         }
         let span = r.Clone().ok()?;
-        // WinForms can report the requested movement even when the endpoint
-        // clamped to offset zero. Validate the actual range, not that count.
-        span.MoveEndpointByUnit(START, CHAR, -(n + 2)).ok()?;
-        let s = span.GetText(n + 3).ok()?.to_string();
-        let width = s.chars().count() as i32;
-        if width == n + 1
-            && span
-                .CompareEndpoints(START, &p.DocumentRange().ok()?, START)
-                .ok()?
-                != 0
-        {
+        let back = if c.manual {
+            -(CONTEXT_CHARS + MAX_TOKEN as i32 + 2)
+        } else {
+            -(c.count + CONTEXT_CHARS + 2)
+        };
+        let _ = span.MoveEndpointByUnit(START, CHAR, back).ok()?;
+        let s = span.GetText(MAX_READ).ok()?.to_string();
+        if s.chars().count() > MAX_READ as usize {
             return None;
         }
-        (width == n + 1 || width == n + 2).then_some(s)
+        let doc = p.DocumentRange().ok()?;
+        let at_doc_start = span.CompareEndpoints(START, &doc, START).ok()? == 0;
+        if !at_doc_start {
+            // WinForms can report the requested movement even when the
+            // endpoint clamped. Require real text before the target word.
+            let min = if c.manual {
+                2
+            } else {
+                c.count.saturating_add(2) as usize
+            };
+            if s.chars().count() < min {
+                return None;
+            }
+        }
+        Some((s, at_doc_start))
     }
 }
-pub fn apply(auto: &IUIAutomation, serial: usize) {
+pub fn apply(auto: &IUIAutomation, wire: usize) {
+    let (serial, manual) = unwire_serial(wire);
     let check = PENDING.lock().ok().and_then(|mut p| {
-        if p.as_ref()?.serial == serial {
+        if p.as_ref()
+            .is_some_and(|c| c.serial == serial && c.manual == manual)
+        {
             p.take()
         } else {
             None
@@ -228,9 +428,9 @@ pub fn apply(auto: &IUIAutomation, serial: usize) {
     {
         return;
     }
-    // The hook runs before the host sees Space. Give the application a turn
-    // and retry once if the accessibility tree has not caught up yet.
-    for delay in [10, 32] {
+    // The hook runs before the host sees Space (or Pause). Give the
+    // application a turn and retry while the accessibility tree catches up.
+    for delay in RETRY_MS {
         std::thread::sleep(Duration::from_millis(delay));
         if !c.valid() {
             return;
@@ -256,54 +456,91 @@ unsafe fn attempt(
     dir: correction::Direction,
     native: bool,
 ) -> Option<bool> {
-    let e = a.GetFocusedElement().ok()?;
-    let kind = e.CurrentControlType().ok()?;
-    if !(kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId)
-        || focus::explicit_password(&e) != Some(false)
-        || !e.CurrentIsEnabled().ok()?.as_bool()
-        || !e.CurrentHasKeyboardFocus().ok()?.as_bool()
-    {
-        return Some(false);
+    unsafe {
+        let e = a.GetFocusedElement().ok()?;
+        let kind = e.CurrentControlType().ok()?;
+        if !(kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId)
+            || focus::explicit_password(&e) != Some(false)
+            || !e.CurrentIsEnabled().ok()?.as_bool()
+            || !e.CurrentHasKeyboardFocus().ok()?.as_bool()
+        {
+            return Some(false);
+        }
+        let host = HWND(focus::element_host(a, &e) as _);
+        if host != c.input()
+            && host != c.root()
+            && !IsChild(c.input(), host).as_bool()
+            && !IsChild(host, c.input()).as_bool()
+        {
+            return Some(false);
+        }
+        let p: IUIAutomationTextPattern = e.GetCurrentPattern(UIA_TextPatternId).ok()?.cast().ok()?;
+        let r = selection(&p)?;
+        let control_ro = focus::value_readonly(&e);
+        let range_ro = r
+            .GetAttributeValue(UIA_IsReadOnlyAttributeId)
+            .ok()
+            .and_then(|v| focus::explicit_bool(&v));
+        if !editable(control_ro, range_ro) || !c.valid() {
+            return Some(false);
+        }
+        let (text, at_doc_start) = read_at(&p, &r, c)?;
+        let parsed = if c.manual {
+            split_manual(&text)
+        } else {
+            if !text.ends_with([' ', '\u{a0}']) {
+                return None;
+            }
+            split_auto(&text, c.count)
+        };
+        let Some((context, word)) = parsed else {
+            return Some(false);
+        };
+        if context.is_empty() && !at_doc_start {
+            return Some(false);
+        }
+        let word_width = word.encode_utf16().count();
+        if word_width == 0
+            || word_width > MAX_TOKEN
+            || (!c.manual && word_width != c.count as usize)
+        {
+            return Some(false);
+        }
+        let prior = session_prior();
+        let corrected = corrected_word(context, word, dir, prior);
+        let Some(corrected) = corrected else {
+            observe(context, word);
+            return Some(false);
+        };
+        let same = match selection(&p) {
+            Some(now) => {
+                r.Compare(&now).ok().is_some_and(|v| v.as_bool())
+                    && read_at(&p, &now, c).map(|(t, _)| t).as_deref() == Some(text.as_str())
+                    && matching(a, &e)
+                    && focus::explicit_password(&e) == Some(false)
+                    && c.valid()
+            }
+            None => false,
+        };
+        if !same {
+            observe(context, word);
+            return Some(false);
+        }
+        let mut out = corrected.clone();
+        let units = if c.manual {
+            word_width
+        } else {
+            out.push(' ');
+            word_width + 1
+        } as u32;
+        let edited = if native && host == c.input() {
+            replace_edit(c, &out, units)
+        } else {
+            replace_unicode(c, &out)
+        };
+        observe(context, if edited { &corrected } else { word });
+        Some(edited)
     }
-    let host = HWND(focus::element_host(a, &e) as _);
-    if host != c.input()
-        && host != c.root()
-        && !IsChild(c.input(), host).as_bool()
-        && !IsChild(host, c.input()).as_bool()
-    {
-        return Some(false);
-    }
-    let p: IUIAutomationTextPattern = e.GetCurrentPattern(UIA_TextPatternId).ok()?.cast().ok()?;
-    let r = selection(&p)?;
-    let control_ro = focus::value_readonly(&e);
-    let range_ro = r
-        .GetAttributeValue(UIA_IsReadOnlyAttributeId)
-        .ok()
-        .and_then(|v| focus::explicit_bool(&v));
-    if !editable(control_ro, range_ro) || !c.valid() {
-        return Some(false);
-    }
-    let text = read_at(&p, &r, c.count)?;
-    if !text.ends_with([' ', '\u{a0}']) {
-        return None;
-    }
-    let Some(out) = candidate(&text, c.count, dir) else {
-        return Some(false);
-    };
-    let now = selection(&p)?;
-    if !r.Compare(&now).ok()?.as_bool()
-        || read_at(&p, &now, c.count)? != text
-        || !matching(a, &e)
-        || focus::explicit_password(&e) != Some(false)
-        || !c.valid()
-    {
-        return Some(false);
-    }
-    Some(if native && host == c.input() {
-        replace_edit(c, &out)
-    } else {
-        replace_unicode(c, &out)
-    })
 }
 
 fn editable(control: Option<bool>, range: Option<bool>) -> bool {
@@ -336,12 +573,15 @@ unsafe fn positions(h: HWND) -> Option<(u32, u32)> {
     ) && b < i32::MAX as u32)
         .then_some((a, b))
 }
-unsafe fn replace_edit(c: Check, out: &str) -> bool {
+unsafe fn replace_edit(c: Check, out: &str, units: u32) -> bool {
+    if out.encode_utf16().count() != units as usize {
+        return false;
+    }
     let h = c.input();
     let Some((a, end)) = positions(h) else {
         return false;
     };
-    let Some(start) = end.checked_sub(c.count as u32 + 1) else {
+    let Some(start) = end.checked_sub(units) else {
         return false;
     };
     let buf: Vec<u16> = out.encode_utf16().chain([0]).collect();
@@ -402,6 +642,29 @@ unsafe fn replace_unicode(c: Check, out: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(test)]
+    fn candidate(
+        text: &str,
+        count: i32,
+        dir: correction::Direction,
+        prior: f32,
+    ) -> Option<String> {
+        let (context, word) = split_auto(text, count)?;
+        if word.encode_utf16().count() != count as usize {
+            return None;
+        }
+        let mut out = corrected_word(context, word, dir, prior)?;
+        if out.encode_utf16().count() != count as usize {
+            return None;
+        }
+        out.push(' ');
+        Some(out)
+    }
+    #[cfg(test)]
+    fn manual_candidate(text: &str, dir: correction::Direction, prior: f32) -> Option<String> {
+        let (context, word) = split_manual(text)?;
+        corrected_word(context, word, dir, prior)
+    }
     #[test]
     fn require_positive_editable_evidence() {
         assert!(editable(Some(false), None));
@@ -411,18 +674,134 @@ mod tests {
         assert!(!editable(Some(false), Some(true)));
     }
     #[test]
+    fn serial_manual_bit_round_trips() {
+        for serial in [0usize, 1, 42, MANUAL_BIT - 1] {
+            assert_eq!(unwire_serial(wire_serial(serial, false)), (serial, false));
+            assert_eq!(unwire_serial(wire_serial(serial, true)), (serial, true));
+            assert_eq!(wire_serial(serial, false) & MANUAL_BIT, 0);
+            assert_ne!(wire_serial(serial, true) & MANUAL_BIT, 0);
+        }
+    }
+    #[test]
+    fn modifier_classification() {
+        assert_eq!(modifier_bit(0x11), MOD_CTRL);
+        assert_eq!(modifier_bit(0xa3), MOD_CTRL);
+        assert_eq!(modifier_bit(0x12), MOD_ALT);
+        assert_eq!(modifier_bit(0xa5), MOD_ALT);
+        assert_eq!(modifier_bit(0x10), MOD_SHIFT);
+        assert_eq!(modifier_bit(0xa1), MOD_SHIFT);
+        assert_eq!(modifier_bit(0x5b), MOD_WIN);
+        assert_eq!(modifier_bit(0x13), 0); // Pause is not a modifier
+        assert_eq!(modifier_bit(0x20), 0);
+    }
+    #[test]
+    fn context_parsing_and_boundaries() {
+        use correction::Direction::*;
+        assert_eq!(split_auto("ghbdtn ", 6), Some(("", "ghbdtn")));
+        assert_eq!(split_auto(" ghbdtn ", 6), Some((" ", "ghbdtn")));
+        assert_eq!(
+            split_auto("\nghbdtn\u{a0}", 6),
+            Some(("\n", "ghbdtn"))
+        );
+        assert_eq!(
+            split_auto("I know ghbdtn ", 6),
+            Some(("I know ", "ghbdtn"))
+        );
+        assert_eq!(split_auto("ghbdtn", 6), None);
+        assert_eq!(split_auto("ghbdtn  ", 6), None);
+        assert_eq!(split_auto("noghbdtn ", 6), None);
+        assert_eq!(split_auto("foo(ghbdtn ", 6), None);
+        assert_eq!(split_manual("ghbdtn"), Some(("", "ghbdtn")));
+        assert_eq!(
+            split_manual("I know ghbdtn"),
+            Some(("I know ", "ghbdtn"))
+        );
+        assert_eq!(split_manual("ghbdtn "), None);
+        assert_eq!(split_manual(""), None);
+        assert_eq!(split_manual(&"a".repeat(34)), None);
+        assert_eq!(
+            manual_candidate("ghbdtn", ToRu, 0.0).as_deref(),
+            Some("привет")
+        );
+        assert_eq!(
+            manual_candidate("Я постараюсь z", ToRu, 0.0).as_deref(),
+            Some("я")
+        );
+        assert_eq!(manual_candidate("руддщ", ToEn, 0.0).as_deref(), Some("hello"));
+        assert_eq!(manual_candidate("ghbdtn ", ToRu, 0.0), None);
+    }
+    #[test]
     fn require_exact_run_and_boundary() {
         use correction::Direction::*;
         for t in ["ghbdtn ", " ghbdtn ", "\nghbdtn\u{a0}"] {
-            assert_eq!(candidate(t, 6, ToRu).as_deref(), Some("привет "));
+            assert_eq!(candidate(t, 6, ToRu, 0.0).as_deref(), Some("привет "));
         }
-        assert_eq!(candidate("руддщ ", 5, ToEn).as_deref(), Some("hello "));
+        assert_eq!(
+            candidate("руддщ ", 5, ToEn, 0.0).as_deref(),
+            Some("hello ")
+        );
+        assert_eq!(
+            candidate("GHBDTN ", 6, ToRu, 0.0).as_deref(),
+            Some("ПРИВЕТ ")
+        );
+        assert_eq!(
+            candidate("ghbdtttn ", 8, ToRu, 0.0).as_deref(),
+            Some("привееет ")
+        );
         for t in [
-            "xghbdtn ", "@ghbdtn ", "ghbdtn", "ghbdtn  ", "ghbdtn\n", "ghb tn ", "https ",
+            "xghbdtn ",
+            "@ghbdtn ",
+            "foo(ghbdtn ",
+            "foo.ghbdtn ",
+            "ghbdtn",
+            "ghbdtn  ",
+            "ghbdtn\n",
+            "ghb tn ",
+            "https ",
         ] {
-            assert_eq!(candidate(t, 6, ToRu), None);
+            assert_eq!(candidate(t, 6, ToRu, 0.0), None, "{t:?}");
         }
-        assert_eq!(candidate("ghbdtn ", 5, ToRu), None);
+        assert_eq!(candidate("ghbdtn ", 5, ToRu, 0.0), None);
+        assert_eq!(candidate("ghbdtn ", 7, ToRu, 0.0), None);
+    }
+    #[test]
+    fn short_words_use_context() {
+        use correction::Direction::*;
+        let ru = "Я постараюсь ";
+        let en = "I just don't know what to ";
+        assert_eq!(
+            candidate(&format!("{ru}z "), 1, ToRu, 0.0).as_deref(),
+            Some("я ")
+        );
+        assert_eq!(candidate(&format!("{en}z "), 1, ToRu, 0.0), None);
+        assert_eq!(
+            candidate("lf ", 2, ToRu, 0.0).as_deref(),
+            Some("да ")
+        );
+        assert_eq!(
+            candidate("ytn ", 3, ToRu, 0.0).as_deref(),
+            Some("нет ")
+        );
+        assert_eq!(
+            candidate(&format!("{ru}vs "), 2, ToRu, 0.0).as_deref(),
+            Some("мы ")
+        );
+        assert_eq!(candidate(&format!("{en}vs "), 2, ToRu, 0.0), None);
+    }
+    #[test]
+    fn output_utf16_length_equals_count() {
+        use correction::Direction::*;
+        for (text, count, dir, want) in [
+            ("ghbdtn ", 6, ToRu, "привет "),
+            ("GHBDTN ", 6, ToRu, "ПРИВЕТ "),
+            ("ghbdtttn ", 8, ToRu, "привееет "),
+            ("руддщ ", 5, ToEn, "hello "),
+            ("Cgfcb,j! ", 8, ToRu, "Спасибо! "),
+        ] {
+            let out = candidate(text, count, dir, 0.0).expect(text);
+            assert_eq!(out, want);
+            assert_eq!(out.encode_utf16().count(), count as usize + 1);
+        }
     }
     #[test]
     fn unicode_batch_uses_exact_width() {

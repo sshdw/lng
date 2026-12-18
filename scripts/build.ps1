@@ -17,7 +17,7 @@ try {
     $flags += "--remap-path-prefix=$sysroot=/rust"
     $flags += "--remap-path-prefix=$root=/lng"
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
-    cargo build --locked --release --bin lng --example lng_npp
+    cargo build --locked --release -p lng --bin lng --example lng_npp
     if ($LASTEXITCODE) { throw 'Release build failed' }
 }
 finally {

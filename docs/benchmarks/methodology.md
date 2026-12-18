@@ -251,6 +251,15 @@ also recorded there.
 - **Wrong**: target row changed to something other than `expected`.
 - **FP**: valid row changed to anything else.
 
+Evaluator session modes: by default `lng-eval` keeps one `Session` across the
+whole input file and calls `observe()` after every row (sequential mode, used
+for historical comparability). `--fresh-session` resets `Session::default()`
+before every row, giving a per-row independent decision; both modes are
+reported in the final benchmark (`docs/benchmarks/evaluation.md`). Sequential
+mode is order-sensitive for very short/isolated tokens because a category
+grouped file gives them a carry-over language prior; fresh mode is the
+conservative lower bound.
+
 Metrics printed by `lng-eval`:
 
 - **Recall** = `correct / targets` = corrected targets / all targets. Missed
@@ -306,7 +315,14 @@ The v8.1 baseline was evaluated on `special_dev.tsv` (output saved as
   `valid_unknown_*`) in this dev run except the two `ghbdtn` code/shell rows;
   this is the baseline context for v9 protection claims, not a v9 result.
 
-## 6. v9 independent DEV-only verification (2026-12-18, fixed special suite)
+## 6. Pre-freeze independent DEV audit (historical, superseded by Section 9)
+
+> **Historical note.** This section records the DEV-only audit performed before
+> the final engine freeze and sealed run. The engine and special suite were
+> subsequently finalized (32 core tests, final dev results and sealed outputs);
+> authoritative final numbers, sealed false positives, and frozen hashes are in
+> Section 9 and `docs/benchmarks/evaluation.md`. The figures below are retained
+> for audit provenance only.
 
 This section records the independent verification of the v9 engine on the
 regenerated DEV special suite, alongside the earlier DEV audit. **No sealed
@@ -709,9 +725,65 @@ run with both engines as appropriate and do not tune on sealed):
 | `eval_sealed.tsv` (frozen main sealed) | `f0e6a38fbbeb380505ba6a4f7b6f2e5e20867d7f8cc0343fd86c5368ba3d9995` |
 | `special_dev.tsv` (v9 special dev, fixed) | `c9a264901e6a9d173e4d96a3676160eb9d02e668b15a224f17f263a7f45001c1` |
 | `special_sealed.tsv` (v9 special sealed, fixed) | `42bee8a0c93a6ae3da442de1b2a5fc3f84452df8681b2fb1683e2b138fe7112f` |
+| `informal_dev.tsv` | `f0f7070f3a3190ead52c47f6b12360a84ab291fcc8c5b48119b7ced6e53e82a9` |
+| `informal_sealed.tsv` | `6f3b8b3142d2453c736232390627f0825f53d54bb8804677c300a247414fa1d3` |
 | `lexicon_train_en.txt` | `d5a39bf837bbbea18143f34e358e7d34997b7f464991ce6694579d3d193317ba` |
 | `lexicon_train_ru.txt` | `b76c9a7fb28fbd3180b30d43eb83e0a037ac122e4c0009f9450b2ff5139d5091` |
 
 Line counts: `eval_dev.tsv` 88,001 lines, `eval_sealed.tsv` 88,001 lines,
-`special_dev.tsv` 12,602 lines, `special_sealed.tsv` 12,462 lines (all include
+`special_dev.tsv` 12,602 lines, `special_sealed.tsv` 12,462 lines,
+`informal_dev.tsv` 4,426 lines, `informal_sealed.tsv` 4,499 lines (all include
 one `#` header line).
+
+## 9. Frozen final evaluation reference (2026-12-18)
+
+Authoritative final results and analysis are in
+[`evaluation.md`](evaluation.md). Frozen artifacts:
+
+- Engine: `lng-core` 9.0.0 frozen commit `b686302` (core file manifest SHA-256
+  `480170e1d10ee90d0b6c72fd6578a6ef65fba38f2fa74279c5c179a644d3510a`,
+  byte-identical before build, before sealed evaluation, and after all runs).
+  HEAD moved from `3832b1e` to `b686302` during the run (Release Steward
+  freeze/version bump); `crates/lng-core` did not change.
+- Final evaluator: clean locked release build in `target-final/`
+  (`cargo build --locked --release --bin lng-eval`), SHA-256
+  `202e93f76faa616faf9dc43374ea21460f38d9c7c198b788ef089a2fc3a29e40`;
+  `cargo test --locked --release` passed 32/32.
+- Final v9 overview (sequential primary / `--fresh-session` ablation):
+
+| Split | Suite | Sequential recall / precision / FP rate (M/W/FP) | Fresh recall / precision / FP rate (M/W/FP) |
+| --- | --- | --- | --- |
+| dev | main | 99.88% / 99.92% / 0.000% (22/38/0) | 97.34% / 99.92% / 0.000% (1,239/37/0) |
+| dev | special | 99.84% / 99.86% / 0.000% (1/6/0) | 98.68% / 99.86% / 0.000% (51/6/0) |
+| dev | informal | 99.37% / 99.77% / 0.000% (9/5/0) | 96.69% / 99.81% / 0.000% (69/4/0) |
+| sealed | main | 99.86% / 99.91% / 0.005% (28/39/2) | 97.21% / 99.91% / 0.005% (1,301/38/2) |
+| sealed | special | 99.72% / 99.67% / 0.073% (4/8/6) | 98.37% / 99.67% / 0.073% (62/8/6) |
+| sealed | informal | 99.42% / 99.82% / 0.000% (9/4/0) | 97.04% / 99.82% / 0.000% (62/4/0) |
+
+- Frozen SEALED outputs (saved with `--errors 50`):
+  `final-sealed-main.txt` / `-fresh.txt`, `final-sealed-special.txt` /
+  `-fresh.txt`, `final-sealed-informal.txt` / `-fresh.txt`.
+  DEV outputs refreshed: `v9-dev-main*.txt`, `v9-dev-special*.txt`,
+  `v9-dev-informal*.txt` (sequential and `-fresh` counterparts).
+- Sealed false positives (8 total): `valid_ru` `аферу.`→`fathe.` and
+  `Иуды,`→`Bels,` (main); `valid_technical_ru` `ИНН`→`BYY` ×3 and
+  `ОС`→`JC` ×3 in English-context carriers (special); 0 in informal. The
+  special `valid_technical_ru` subcategory FP rate is 1.961% (6/306), above
+  0.1%, while overall suite FP rates are 0.005% / 0.073% / 0.000%. DEV has 0
+  FPs in all suites/modes.
+- Sealed wrong changes (39 main, 8 special, 4 informal) are all trailing
+  punctuation-key / stretch-suffix ambiguity (`.`/`ю`, `,`/`б`, multi-dot),
+  not semantic substitutions. All misses are safe abstentions.
+- Sealed suites were evaluated once, after freeze, with no subsequent engine,
+  threshold, or dataset changes and no tuning from sealed results.
+- Final latency (5 runs over 88,000 main DEV rows): median 3.863 s,
+  43.90 µs/row, 22,780 rows/s (min 3.808 s / 43.27 µs; mean 4.006 s) on
+  Linux aarch64, 2 vCPU Neoverse-N1, rustc 1.99.0, release profile. Embedded
+  tables total 1,180,251 bytes (`en.lex` 414,377; `ru.lex` 706,877; `en.tri`
+  19,688; `ru.tri` 39,309).
+- Final dataset hashes (SHA-256): main dev `456d85c1…dc34214`, main sealed
+  `f0e6a38f…d9995`, special dev `c9a26490…001c1`, special sealed
+  `42bee8a0…112f`, informal dev `f0f7070f…82a9`, informal sealed
+  `6f3b8b31…a1d3` (full hashes in Section 8 and `evaluation.md`); frozen
+  output-file hashes are recorded in `evaluation.md` and the output files.
+

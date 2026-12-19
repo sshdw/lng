@@ -14,7 +14,9 @@
 //! * [`PersonalEvidence::CorrectedTo`]: the user explicitly changed LNG's
 //!   output to a different token. This produces a `Prefer` preference for
 //!   `(direction, typed token, candidate, context bucket)` and yields a
-//!   positive `log10_delta` bias for that candidate.
+//!   positive `log10_delta` bias for that candidate. A correction whose
+//!   normalized candidate equals the normalized typed token is rejected
+//!   (`CandidateEqualsTyped`); it can never create an active `Prefer`.
 //!
 //! Events are accepted only when [`EvidenceFlags::explicit_user_edit`] is
 //! true and every exclusion flag (`sensitive_surface`, `pasted`,
@@ -23,13 +25,17 @@
 //! evidence and have no API here.
 //!
 //! Each entry needs at least [`ACTIVE_EVIDENCE_THRESHOLD`] independent events
-//! (distinct `independent_stamp` values, at most the recent
-//! [`STAMP_RING_LEN`] stamps are remembered per entry) for bias to be active.
-//! Each accepted event for one target decrements conflicting sibling targets
-//! in the same `(direction, typed token, context bucket)` group by one, so
-//! alternating or conflicting edits neutralize each other and repeated
-//! reversals can turn a preference around. Stored weights saturate at
-//! [`MAX_WEIGHT`].
+//! for bias to be active. `independent_stamp` is a host-supplied strictly
+//! monotonic counter per entry: each entry stores the highest accepted stamp
+//! (its high-water mark) and rejects any stamp `<= max_stamp` as a duplicate,
+//! replay, or counter wrap. Counters must not wrap within an entry's
+//! lifetime; if a host's 32-bit counter wraps, it must reset the store or
+//! rotate the key (events with wrapped stamps are conservatively ignored,
+//! since a wrapped-only comparison would reopen replay). Each accepted event
+//! for one target decrements conflicting sibling targets in the same
+//! `(direction, typed token, context bucket)` group by one, so alternating or
+//! conflicting edits neutralize each other and repeated reversals can turn a
+//! preference around. Stored weights saturate at [`MAX_WEIGHT`].
 //!
 //! Lookup combines effective (decayed) sibling weights:
 //!
@@ -39,9 +45,10 @@
 //! ```
 //!
 //! Bias is active only when the winning entry has at least
-//! [`ACTIVE_EVIDENCE_THRESHOLD`] stored events and its net effective weight is
-//! at least `1.0`. Therefore ties, sub-threshold, expired, decayed, or
-//! conflicting states return an inactive bias. Magnitudes:
+//! [`ACTIVE_EVIDENCE_THRESHOLD`] stored events and its net effective
+//! (decayed) weight is at least `1.0`. Therefore ties, sub-threshold,
+//! expired, decayed, or conflicting states return an inactive bias.
+//! Magnitudes:
 //!
 //! * `Prefer`: `log10_delta = 0.5 + 0.3 * confidence` in `[0.5, +0.8]`.
 //! * `Keep`: `log10_delta = -(0.8 + 0.4 * confidence)` in `[-1.2, -0.8]`.
@@ -51,15 +58,19 @@
 //! all safety and hard-exclusion guards first, then add the returned
 //! `log10_delta` only when `active` is true.
 //!
-//! # Decay and bounds
+//! # Decay, rollback, and bounds
 //!
 //! Time is an explicit `now_day: u32` supplied by the host; this module never
 //! reads a system clock. Weight decays with a 30-day half-life. Entries idle
 //! for 180 days expire; `record` and `prune` remove them and `lookup` ignores
-//! them. At most [`MAX_ENTRIES`] entries are kept; inserting into a full
-//! store deterministically evicts the entry with the lowest stored weight,
-//! then oldest `last_day`, then lexicographically smallest identifier.
-//! Lookup and record are O(n) with n <= 512.
+//! them. If `now_day` moves backwards relative to an entry's `last_day`
+//! (host clock/counter rollback), that entry is conservatively treated as
+//! expired: `prune` removes it, `lookup` ignores it, and it never freezes at
+//! full weight or gains weight. At most [`MAX_ENTRIES`] entries are kept;
+//! inserting into a full store deterministically evicts the entry with the
+//! lowest effective (decayed) weight at `now_day`, then oldest `last_day`,
+//! then lexicographically smallest identifier. Lookup and record are O(n)
+//! with n <= 512.
 //!
 //! # Keyed identifiers
 //!
@@ -82,38 +93,52 @@
 //!
 //! Context buckets are coarse only: English, Russian, Other, Unknown.
 //!
-//! # Persistence format (schema version 1)
+//! # Persistence format (schema version 2)
 //!
 //! All integers are little-endian. The layout is fixed-size:
 //!
 //! ```text
 //! offset  size  field
 //! 0       8     magic "LNGPERS\0"
-//! 8       2     schema_version = 1
+//! 8       2     schema_version = 2
 //! 10      2     entry_count (<= 512)
 //! 12      4     reserved = 0
 //! 16      8     key fingerprint tag (non-secret keyed check value)
 //! 24      56*n  entries, sorted by entry_id when encoded
-//! 24+56n  16    keyed MAC (128-bit, SipHash-based PRF over all prior bytes)
+//! 24+56n  16    integrity tag (two SipHash-2-4 halves over all prior bytes)
 //! ```
 //!
 //! Each 56-byte entry holds `group_id` (16), `entry_id` (16), target byte
-//! (0 = keep, 1 = prefer), weight (`u16`), `last_day` (`u32`), four
-//! `independent_stamp` values (`u32` each), and stamp count (`u8`).
+//! (0 = keep, 1 = prefer), weight (`u16`), `last_day` (`u32`), stamp
+//! high-water mark (`u32`), stamp-present flag (`u8`, must be 1), and 12
+//! reserved bytes (must be zero). Schema version 1 (an earlier unshipped
+//! layout with a stamp ring) is rejected like any other unsupported version.
 //!
 //! Decoding enforces the 64 KiB serialized bound, exact lengths (no trailing
-//! bytes), magic, version, count, reserved field, key fingerprint, keyed MAC
-//! in constant time, and per-entry field invariant checks. Schema v0 and
+//! bytes), magic, version, count, reserved fields, keyed integrity tag, and
+//! per-entry field invariant checks. The keyed integrity tag is verified
+//! *before* classifying a fingerprint mismatch: an integrity failure
+//! (corruption or a wrong key) returns [`PersonalError::ChecksumMismatch`],
+//! and only a valid-tag file whose fingerprint differs from the supplied key's
+//! fingerprint returns [`PersonalError::WrongKey`]. Schema v0, v1, and
 //! unknown/future versions return [`PersonalError::UnsupportedVersion`].
 //! There is currently no older supported schema; a future migration should
 //! dispatch on the version before parsing the current layout and report
 //! `DecodeStatus::migrated_from`.
 //!
+//! The 16-byte integrity tag is formed from two SipHash-2-4 evaluations for
+//! local corruption/tamper detection. It is not a standardized 128-bit MAC.
+//!
 //! [`PersonalStore::load_or_recover`] reads at most the size bound, returns a
-//! fresh empty store when the file is absent, leaves the file untouched on a
-//! wrong key, and quarantines corrupt/truncated/unsupported files under a
-//! fixed sibling name (no tokens in file names) before returning an empty
-//! store. Leftover temp files from interrupted writes are ignored on load.
+//! fresh empty store when the file is absent, and never includes tokens in
+//! quarantine names. Structural/format failures are preserved under unique
+//! `.corrupt[.N]` sibling names; integrity failures (which may also mean a
+//! wrong key, since the keyed tag cannot distinguish the two) are preserved
+//! under unique `.unverified[.N]` names; unsupported-version files are
+//! preserved under unique `.unsupported-vN[.M]` names and reported through
+//! [`LoadStatus::UnsupportedVersion`]. A fingerprint mismatch with a valid
+//! integrity tag leaves the file untouched and returns [`LoadStatus::WrongKey`].
+//! Leftover temp files from interrupted writes are ignored on load.
 //!
 //! [`PersonalStore::reset`] clears all entries while keeping the key and
 //! fingerprint. Disabling personalization is host-controlled (simply do not
@@ -125,23 +150,34 @@
 //! * Keyed identifiers prevent casual plaintext recovery from the file, but
 //!   low-entropy words are vulnerable to offline dictionary attacks by anyone
 //!   who obtains both the file and the key (or can test candidate keys via the
-//!   fingerprint/MAC). This is not a legal or absolute anonymity guarantee.
+//!   fingerprint/integrity tag). This is not a legal or absolute anonymity
+//!   guarantee.
 //! * Host key custody (for example Windows DPAPI) is planned outside this
-//!   portable core. Losing the key makes old data unreadable; a different key
-//!   is rejected via the fingerprint rather than silently reused.
+//!   portable core. Losing the key makes old data unreadable. Because the
+//!   integrity tag is verified first, a wrong key normally reports
+//!   `ChecksumMismatch` rather than `WrongKey` (indistinguishable from
+//!   corruption without the right key); `load_or_recover` preserves rights-
+//!   holder data under `.unverified[.N]`.
 //! * The file leaks bounded frequency and timing patterns: entry count,
-//!   weights, last-use days, recent stamps, and coarse context buckets. It
-//!   contains no raw text, sentences, context, logs, or telemetry.
+//!   weights, last-use days, stamp high-water marks, and coarse context
+//!   buckets. It contains no raw text, sentences, context, logs, or
+//!   telemetry. `Debug` formatting of keys, events, and evidence is redacted
+//!   to kinds and lengths.
 //! * On a shared machine/profile, anyone who can invoke LNG under the same OS
 //!   account and key shares the learned preferences. Separate profiles need
 //!   separate keys or files.
-//! * Integrity is keyed, so accidental corruption and unauthenticated edits
-//!   are detected. Written files do not contain the secret key itself, but
-//!   the 8-byte fingerprint allows checking a candidate key offline.
-//! * [`atomic_write`] uses a sibling temp file with `sync_all` and `rename`
-//!   for Unix-style atomic replacement. On Windows, `std::fs::rename` does
-//!   not atomically replace an existing destination; the Windows host layer
-//!   is expected to provide platform-specific replacement semantics.
+//! * Integrity uses two SipHash-2-4 halves as a local keyed tamper/corruption
+//!   check, not a standardized 128-bit MAC construction. It does not contain
+//!   the secret key itself, but the 8-byte fingerprint allows checking a
+//!   candidate key offline.
+//! * [`atomic_write`] uses a sibling temp file created exclusively (mode 0600
+//!   on Unix) with `sync_all`, then platform replacement: `rename` on Unix
+//!   and `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` on Windows. The
+//!   temp file is removed if replacement fails. [`atomic_write_with`] and
+//!   [`PersonalStore::save_atomic_with`] let a host supply its own atomic
+//!   replace callback. On Unix the parent directory is also synced. Windows
+//!   replacement guarantees depend on the underlying filesystem; no
+//!   cross-platform power-loss transaction is claimed.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -156,7 +192,7 @@ pub const MAX_ENTRIES: usize = 512;
 /// Maximum serialized store size in bytes (64 KiB).
 pub const MAX_SERIALIZED_BYTES: usize = 64 * 1024;
 /// Current persistence schema version.
-pub const SCHEMA_VERSION: u16 = 1;
+pub const SCHEMA_VERSION: u16 = 2;
 /// Idle half-life for weight decay, in days.
 pub const HALF_LIFE_DAYS: u32 = 30;
 /// Idle age after which an entry expires, in days.
@@ -174,7 +210,6 @@ pub const PREFER_LOG10_CAP: f64 = 0.8;
 /// Maximum negative `log10_delta` returned by lookup.
 pub const KEEP_LOG10_CAP: f64 = -1.2;
 
-const STAMP_RING_LEN: usize = 4;
 const CONFLICT_DECREMENT: u16 = 1;
 const ACTIVE_MIN_NET: f64 = 1.0;
 const SATURATION_EVENTS: f64 = 6.0;
@@ -324,15 +359,38 @@ impl EvidenceFlags {
 }
 
 /// Explicit user edit evidence accepted by [`PersonalStore::record`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `Debug` is redacted: it prints only variant kind and token byte lengths,
+/// never raw tokens.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PersonalEvidence<'a> {
     /// User reverted an LNG correction back to the originally typed token.
     RevertedToTyped { typed_token: &'a str },
-    /// User corrected LNG's output to a different token.
+    /// User corrected LNG's output to a different token. Normalized equality
+    /// with the typed token is rejected by `record`.
     CorrectedTo {
         typed_token: &'a str,
         candidate_output: &'a str,
     },
+}
+
+impl fmt::Debug for PersonalEvidence<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PersonalEvidence::RevertedToTyped { typed_token } => f
+                .debug_struct("RevertedToTyped")
+                .field("typed_bytes", &typed_token.len())
+                .finish(),
+            PersonalEvidence::CorrectedTo {
+                typed_token,
+                candidate_output,
+            } => f
+                .debug_struct("CorrectedTo")
+                .field("typed_bytes", &typed_token.len())
+                .field("candidate_bytes", &candidate_output.len())
+                .finish(),
+        }
+    }
 }
 
 impl<'a> PersonalEvidence<'a> {
@@ -348,15 +406,31 @@ impl<'a> PersonalEvidence<'a> {
 }
 
 /// One explicit-user-edit evidence event.
-#[derive(Clone, Copy, Debug)]
+///
+/// `Debug` is redacted (see [`PersonalEvidence`]); it never prints raw tokens.
+#[derive(Clone, Copy)]
 pub struct PersonalEvent<'a> {
     pub direction: Direction,
     pub context: ContextBucket,
     pub flags: EvidenceFlags,
-    /// Host edit instance id / monotonic counter. Repeats for the same entry
-    /// are ignored (bounded recent-stamp ring).
+    /// Host edit instance id / strictly monotonic per-entry counter. Any
+    /// stamp `<=` the entry's stored high-water mark is ignored as a
+    /// duplicate, replay, or counter wrap (events are not accepted after a
+    /// wrap; reset or rotate the key at counter exhaustion).
     pub independent_stamp: u32,
     pub evidence: PersonalEvidence<'a>,
+}
+
+impl fmt::Debug for PersonalEvent<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersonalEvent")
+            .field("direction", &self.direction)
+            .field("context", &self.context)
+            .field("flags", &self.flags)
+            .field("independent_stamp", &self.independent_stamp)
+            .field("evidence", &self.evidence)
+            .finish()
+    }
 }
 
 /// Why an event was not learned.
@@ -366,6 +440,10 @@ pub enum IgnoreReason {
     ForbiddenEvidenceFlag,
     ExplicitEditMissing,
     InvalidToken,
+    /// `CorrectedTo` candidate normalized equal to the typed token.
+    CandidateEqualsTyped,
+    /// Stamp was not strictly greater than the entry's high-water mark
+    /// (duplicate, replay, out-of-order, or counter wrap).
     DuplicateStamp,
 }
 
@@ -443,7 +521,9 @@ pub enum PersonalError {
         actual: usize,
     },
     BadMagic,
-    /// Schema v0 or an unknown/future version. Host should recover empty.
+    /// Schema v0, superseded v1, or an unknown/future version. Host should
+    /// recover empty and preserve/quarantine the file under a clearly named
+    /// unsupported-version sibling.
     UnsupportedVersion(u16),
     /// Entry count exceeds [`MAX_ENTRIES`].
     InvalidCount {
@@ -460,9 +540,11 @@ pub enum PersonalError {
     DuplicateEntry {
         index: usize,
     },
-    /// Key fingerprint did not match the supplied key.
+    /// Valid-integrity file whose fingerprint did not match the supplied key.
+    /// (Ordinary wrong-key attempts fail the keyed integrity tag first and
+    /// report `ChecksumMismatch`.)
     WrongKey,
-    /// Keyed MAC verification failed.
+    /// Keyed integrity tag verification failed (corruption or wrong key).
     ChecksumMismatch,
     /// File I/O failure.
     Io(io::Error),
@@ -582,7 +664,7 @@ pub struct DecodeStatus {
     /// Number of entries loaded.
     pub entries: usize,
     /// Set when a legacy schema was migrated on load. No legacy schema is
-    /// currently supported, so this is `None` for schema v1.
+    /// currently supported, so this is `None` for schema v2.
     pub migrated_from: Option<u16>,
 }
 
@@ -593,13 +675,24 @@ pub enum LoadStatus {
     Fresh,
     /// Existing file decoded successfully.
     Loaded(DecodeStatus),
-    /// File was corrupt, truncated, oversized, or unsupported. It was
-    /// quarantined under a fixed sibling name (best effort) and an empty
-    /// store is returned.
+    /// File had a structural, format, or integrity failure. It was preserved
+    /// under a unique sibling quarantine name (`.corrupt[.N]` for structural
+    /// errors, `.unverified[.N]` for integrity failures that may also mean a
+    /// wrong key) when possible, and an empty store is returned.
     Recovered(PersonalError),
-    /// Supplied key did not match the file's fingerprint. The file is left
-    /// untouched and an empty store is returned.
+    /// File had a valid integrity tag but its key fingerprint did not match
+    /// the supplied key. The file is left untouched and an empty store is
+    /// returned.
     WrongKey,
+    /// File declared an unsupported/unknown schema version (including legacy
+    /// v0/v1 or a future version). It is preserved under a unique
+    /// `.unsupported-v{version}[.N]` sibling when the rename succeeded, the
+    /// returned `quarantine` path is set accordingly, and an empty store is
+    /// returned.
+    UnsupportedVersion {
+        version: u16,
+        quarantine: Option<PathBuf>,
+    },
     /// I/O error reading the file. The file is left untouched and an empty
     /// store is returned.
     IoError,
@@ -614,8 +707,8 @@ struct Entry {
     target: u8,
     weight: u16,
     last_day: u32,
-    stamps: [u32; STAMP_RING_LEN],
-    stamp_count: u8,
+    max_stamp: u32,
+    has_stamp: bool,
 }
 
 /// Bounded local personalization store.
@@ -672,17 +765,26 @@ impl PersonalStore {
         self.entries.clear();
     }
 
-    /// Remove expired entries, returning how many were removed.
+    /// Remove expired entries (including entries whose `last_day` is in the
+    /// future relative to `now_day`, treated conservatively as rollback
+    /// expiry), returning how many were removed.
     pub fn prune(&mut self, now_day: u32) -> usize {
         let before = self.entries.len();
         self.entries
-            .retain(|e| now_day.saturating_sub(e.last_day) < EXPIRE_DAYS);
+            .retain(|e| match elapsed_days(e.last_day, now_day) {
+                Some(idle) => idle < EXPIRE_DAYS,
+                None => false,
+            });
         before - self.entries.len()
     }
 
     /// Record one explicit-user-edit evidence event at `now_day`.
     ///
     /// Invalid/forbidden events are ignored and do not modify the store.
+    /// `CorrectedTo` whose normalized candidate equals the normalized typed
+    /// token is ignored as `CandidateEqualsTyped`. `independent_stamp` must
+    /// be strictly greater than the entry's high-water mark; otherwise the
+    /// event is ignored as `DuplicateStamp` without touching siblings.
     pub fn record(&mut self, event: &PersonalEvent<'_>, now_day: u32) -> RecordOutcome {
         if self.is_disabled() {
             return RecordOutcome::Ignored(IgnoreReason::KeyUnavailable);
@@ -707,6 +809,9 @@ impl PersonalStore {
         } else {
             String::new()
         };
+        if target == TARGET_PREFER && target_norm == typed_norm {
+            return RecordOutcome::Ignored(IgnoreReason::CandidateEqualsTyped);
+        }
 
         self.prune(now_day);
 
@@ -722,7 +827,7 @@ impl PersonalStore {
         let stamp = event.independent_stamp;
 
         if let Some(existing) = self.entries.iter().find(|e| e.id == entry_id) {
-            if stamp_seen(existing, stamp) {
+            if existing.has_stamp && stamp <= existing.max_stamp {
                 return RecordOutcome::Ignored(IgnoreReason::DuplicateStamp);
             }
         }
@@ -740,24 +845,24 @@ impl PersonalStore {
         if let Some(idx) = self.entries.iter().position(|e| e.id == entry_id) {
             let e = &mut self.entries[idx];
             e.weight = e.weight.saturating_add(1).min(MAX_WEIGHT);
-            e.last_day = e.last_day.max(now_day);
-            push_stamp(e, stamp);
+            // prune(now_day) removed future-dated entries, so last_day <= now_day.
+            e.last_day = now_day;
+            e.max_stamp = stamp;
+            e.has_stamp = true;
             return RecordOutcome::Recorded { weight: e.weight };
         }
 
         while self.entries.len() >= MAX_ENTRIES {
-            evict_weakest_oldest(&mut self.entries);
+            evict_weakest_oldest(&mut self.entries, now_day);
         }
-        let mut stamps = [0u32; STAMP_RING_LEN];
-        stamps[0] = stamp;
         self.entries.push(Entry {
             group_id,
             id: entry_id,
             target,
             weight: 1,
             last_day: now_day,
-            stamps,
-            stamp_count: 1,
+            max_stamp: stamp,
+            has_stamp: true,
         });
         RecordOutcome::Recorded { weight: 1 }
     }
@@ -809,8 +914,12 @@ impl PersonalStore {
             if e.group_id != group_id {
                 continue;
             }
-            let idle = now_day.saturating_sub(e.last_day);
-            if idle >= EXPIRE_DAYS || e.weight == 0 {
+            let idle = match elapsed_days(e.last_day, now_day) {
+                Some(idle) if idle < EXPIRE_DAYS => idle,
+                // Expired or future-dated (rollback): inactive, never frozen.
+                _ => continue,
+            };
+            if e.weight == 0 {
                 continue;
             }
             let eff = effective_weight(e.weight, idle);
@@ -857,7 +966,8 @@ impl PersonalStore {
         PersonalBias::none()
     }
 
-    /// Encode the store into the versioned binary format with keyed MAC.
+    /// Encode the store into the versioned binary format with a keyed
+    /// integrity tag (two SipHash-2-4 halves for local tamper detection).
     ///
     /// Deterministic for a given entry set: entries are sorted by identifier.
     pub fn encode(&self) -> Result<Vec<u8>, PersonalError> {
@@ -894,9 +1004,12 @@ impl PersonalStore {
     /// Decode and authenticate bytes with the supplied key.
     ///
     /// Strictly validates length, magic, schema version, count, reserved
-    /// field, key fingerprint, keyed MAC, and entry invariants. On error the
-    /// caller can simply start from [`PersonalStore::new`] with a clone of
-    /// the key.
+    /// fields, keyed integrity tag, key fingerprint, and entry invariants.
+    /// The integrity tag is checked first: a failed tag returns
+    /// [`PersonalError::ChecksumMismatch`] (corruption or wrong key), and only
+    /// a valid-tag file with a different fingerprint returns
+    /// [`PersonalError::WrongKey`]. On error the caller can simply start from
+    /// [`PersonalStore::new`] with a clone of the key.
     pub fn decode(
         key: &PersonalKey,
         bytes: &[u8],
@@ -920,8 +1033,10 @@ impl PersonalStore {
         let version = u16::from_le_bytes([bytes[8], bytes[9]]);
         if version != SCHEMA_VERSION {
             // Future migrations dispatch legacy versions here before parsing
-            // the current layout. Schema v0 and unknown versions are rejected
-            // so the host can recover an empty store and quarantine the file.
+            // the current layout. Schema v0, superseded v1, and unknown
+            // versions are rejected so the host can recover an empty store and
+            // preserve the file under a clearly named unsupported-version
+            // quarantine.
             return Err(PersonalError::UnsupportedVersion(version));
         }
         let count = u16::from_le_bytes([bytes[10], bytes[11]]);
@@ -949,15 +1064,18 @@ impl PersonalStore {
             });
         }
 
-        let expected_tag = key_tag(key);
-        if !ct_eq(&bytes[16..24], &expected_tag) {
-            return Err(PersonalError::WrongKey);
-        }
+        // Verify the keyed integrity tag first. A wrong key also fails here,
+        // and is indistinguishable from corruption without the correct key.
         let payload_len = bytes.len() - MAC_LEN;
         let (payload, supplied_mac) = bytes.split_at(payload_len);
         let expected_mac = compute_mac(key, payload);
         if !ct_eq(supplied_mac, &expected_mac) {
             return Err(PersonalError::ChecksumMismatch);
+        }
+        // Only a tag-valid file with a mismatching fingerprint is WrongKey.
+        let expected_tag = key_tag(key);
+        if !ct_eq(&bytes[16..24], &expected_tag) {
+            return Err(PersonalError::WrongKey);
         }
 
         let mut entries = Vec::with_capacity(count as usize);
@@ -968,10 +1086,11 @@ impl PersonalStore {
             entries.push(decode_entry(raw, i)?);
         }
         entries.sort_by(|a, b| a.id.cmp(&b.id));
-        for pair in entries.windows(2) {
+        for (pair_index, pair) in entries.windows(2).enumerate() {
             if pair[0].id == pair[1].id {
-                let index = entries.iter().position(|e| e.id == pair[1].id).unwrap_or(0);
-                return Err(PersonalError::DuplicateEntry { index });
+                return Err(PersonalError::DuplicateEntry {
+                    index: pair_index + 1,
+                });
             }
         }
 
@@ -990,15 +1109,35 @@ impl PersonalStore {
         ))
     }
 
-    /// Encode and atomically write the store to `path`.
+    /// Encode and atomically write the store to `path` using the platform
+    /// replacement primitive (`rename` on Unix,
+    /// `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` on Windows).
     pub fn save_atomic(&self, path: &Path) -> Result<(), PersonalError> {
         let bytes = self.encode()?;
         atomic_write(path, &bytes).map_err(PersonalError::Io)
     }
 
+    /// Encode and atomically write the store using a host-supplied replacement
+    /// callback `replace(temp_path, destination_path)`. The callback must
+    /// atomically move `temp_path` over `destination_path` (replacing an
+    /// existing destination) or return an error. If it returns an error, the
+    /// temp file is removed and the destination is expected to be unchanged.
+    pub fn save_atomic_with<F>(&self, path: &Path, replace: F) -> Result<(), PersonalError>
+    where
+        F: FnOnce(&Path, &Path) -> io::Result<()>,
+    {
+        let bytes = self.encode()?;
+        atomic_write_with(path, &bytes, replace).map_err(PersonalError::Io)
+    }
+
     /// Load a store from `path`, recovering cleanly from missing or bad files.
     ///
     /// See [`LoadStatus`] for the outcome. Never returns raw file contents.
+    /// Quarantine names are unique (`[.N]` suffix on collision) so prior
+    /// preserved files are never overwritten:
+    /// * structural/format failures -> `.corrupt[.N]`;
+    /// * integrity failures (possibly wrong key) -> `.unverified[.N]`;
+    /// * unsupported versions -> `.unsupported-v{version}[.N]`.
     pub fn load_or_recover(key: &PersonalKey, path: &Path) -> (PersonalStore, LoadStatus) {
         let empty = PersonalStore::new(key.clone());
         if !key.is_available() {
@@ -1025,9 +1164,33 @@ impl PersonalStore {
             Ok((store, status)) => (store, LoadStatus::Loaded(status)),
             Err(PersonalError::Disabled) => (empty, LoadStatus::Disabled),
             Err(PersonalError::WrongKey) => (empty, LoadStatus::WrongKey),
+            Err(PersonalError::UnsupportedVersion(version)) => {
+                let quarantine = quarantine_unique(path, &format!("unsupported-v{version}"))
+                    .ok()
+                    .and_then(|target| fs::rename(path, &target).ok().map(|_| target));
+                (
+                    empty,
+                    LoadStatus::UnsupportedVersion {
+                        version,
+                        quarantine,
+                    },
+                )
+            }
+            Err(PersonalError::ChecksumMismatch) => {
+                // Integrity failure can mean corruption or a wrong key; keep
+                // the bytes under a clearly unverified name instead of
+                // destroying potentially valid data.
+                if let Ok(target) = quarantine_unique(path, "unverified") {
+                    let _ = fs::rename(path, target);
+                }
+                (
+                    empty,
+                    LoadStatus::Recovered(PersonalError::ChecksumMismatch),
+                )
+            }
             Err(err) => {
-                if let Ok(quarantine) = quarantine_sibling_path(path) {
-                    let _ = fs::rename(path, quarantine);
+                if let Ok(target) = quarantine_unique(path, "corrupt") {
+                    let _ = fs::rename(path, target);
                 }
                 (empty, LoadStatus::Recovered(err))
             }
@@ -1076,14 +1239,29 @@ pub fn normalize_token(token: &str) -> Option<String> {
 }
 
 /// Atomically write `bytes` to `path` via a sibling temp file, `sync_all`, and
-/// `rename`. The temp file name contains only the destination file name,
-/// process id, and a counter (never store contents or tokens), is created
-/// exclusively with mode 0600 on Unix, and is removed on failure.
+/// the platform replacement primitive. The temp file name contains only the
+/// destination file name, process id, and a counter (never store contents or
+/// tokens), is created exclusively with mode 0600 on Unix, and is removed on
+/// failure.
 ///
-/// Enforces [`MAX_SERIALIZED_BYTES`]. On Unix this replaces the destination
-/// atomically; on Windows `std::fs::rename` does not overwrite an existing
-/// destination, so the Windows host layer must supply its own atomic replace.
+/// Enforces [`MAX_SERIALIZED_BYTES`]. On Unix replacement uses `rename` and
+/// best-effort parent directory sync. On Windows replacement uses
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` so an
+/// existing destination is atomically replaced rather than failing. For a
+/// host-provided replacement mechanism use [`atomic_write_with`].
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, bytes, replace_file)
+}
+
+/// Like [`atomic_write`], but uses `replace(temp_path, destination_path)` to
+/// move the synced temp file over the destination. The callback must replace
+/// an existing destination atomically (or fail without relying on partial
+/// state). On callback failure the temp file is removed and destination is
+/// left as-is.
+pub fn atomic_write_with<F>(path: &Path, bytes: &[u8], replace: F) -> io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
     if bytes.len() > MAX_SERIALIZED_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1095,7 +1273,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp_path, path)?;
+        replace(&temp_path, path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -1111,6 +1289,53 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
     }
     result
+}
+
+#[cfg(not(windows))]
+fn replace_file(temp: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(temp, destination)
+}
+
+#[cfg(windows)]
+fn replace_file(temp: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let from: Vec<u16> = temp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both paths are NUL-terminated UTF-16 buffers that live for the
+    // duration of the call; MoveFileExW does not retain the pointers.
+    let ok = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -1160,8 +1385,24 @@ fn create_temp_sibling(path: &Path) -> io::Result<(PathBuf, fs::File)> {
     ))
 }
 
-fn quarantine_sibling_path(path: &Path) -> io::Result<PathBuf> {
-    sibling_path(path, ".corrupt")
+/// Choose a unique sibling path `.<file>.<label>` (or `.<file>.<label>.<N>`
+/// when earlier quarantine files exist) so prior preserved files are never
+/// overwritten or silently ignored.
+fn quarantine_unique(path: &Path, label: &str) -> io::Result<PathBuf> {
+    let first = sibling_path(path, &format!(".{label}"))?;
+    if !first.exists() {
+        return Ok(first);
+    }
+    for n in 1..=9999u32 {
+        let candidate = sibling_path(path, &format!(".{label}.{n}"))?;
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free quarantine filename",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,6 +1572,16 @@ fn derive_entry_id(
 // Entry helpers, decay, eviction
 // ---------------------------------------------------------------------------
 
+/// Elapsed days for an entry, or `None` when `now_day` moved backwards
+/// relative to `last_day` (rollback is conservatively treated as expiry).
+fn elapsed_days(last_day: u32, now_day: u32) -> Option<u32> {
+    if now_day < last_day {
+        None
+    } else {
+        Some(now_day - last_day)
+    }
+}
+
 fn effective_weight(weight: u16, idle_days: u32) -> f64 {
     if idle_days == 0 {
         return weight as f64;
@@ -1338,23 +1589,17 @@ fn effective_weight(weight: u16, idle_days: u32) -> f64 {
     (weight as f64) * 2.0f64.powf(-(idle_days as f64) / (HALF_LIFE_DAYS as f64))
 }
 
-fn stamp_seen(entry: &Entry, stamp: u32) -> bool {
-    let count = (entry.stamp_count as usize).min(STAMP_RING_LEN);
-    entry.stamps[..count].contains(&stamp)
-}
-
-fn push_stamp(entry: &mut Entry, stamp: u32) {
-    let count = (entry.stamp_count as usize).min(STAMP_RING_LEN);
-    if count < STAMP_RING_LEN {
-        entry.stamps[count] = stamp;
-        entry.stamp_count = (count + 1) as u8;
-    } else {
-        entry.stamps.rotate_left(1);
-        entry.stamps[STAMP_RING_LEN - 1] = stamp;
+fn entry_effective_weight(entry: &Entry, now_day: u32) -> f64 {
+    match elapsed_days(entry.last_day, now_day) {
+        Some(idle) if idle < EXPIRE_DAYS => effective_weight(entry.weight, idle),
+        _ => 0.0,
     }
 }
 
-fn evict_weakest_oldest(entries: &mut Vec<Entry>) {
+/// Deterministically evict the entry with the lowest effective (decayed)
+/// weight at `now_day`, then oldest `last_day`, then lexicographically
+/// smallest entry identifier.
+fn evict_weakest_oldest(entries: &mut Vec<Entry>, now_day: u32) {
     if entries.is_empty() {
         return;
     }
@@ -1362,7 +1607,12 @@ fn evict_weakest_oldest(entries: &mut Vec<Entry>) {
     for i in 1..entries.len() {
         let a = &entries[i];
         let b = &entries[victim];
-        let ordering = (a.weight, a.last_day, a.id).cmp(&(b.weight, b.last_day, b.id));
+        let a_eff = entry_effective_weight(a, now_day);
+        let b_eff = entry_effective_weight(b, now_day);
+        let ordering = a_eff
+            .total_cmp(&b_eff)
+            .then_with(|| a.last_day.cmp(&b.last_day))
+            .then_with(|| a.id.cmp(&b.id));
         if ordering == std::cmp::Ordering::Less {
             victim = i;
         }
@@ -1375,15 +1625,16 @@ fn evict_weakest_oldest(entries: &mut Vec<Entry>) {
 // ---------------------------------------------------------------------------
 
 fn encode_entry(entry: &Entry, out: &mut Vec<u8>) {
+    // Layout (56 bytes): group_id(16), id(16), target(1), weight(2),
+    // last_day(4), max_stamp(4), has_stamp(1), reserved(12 zero bytes).
     out.extend_from_slice(&entry.group_id);
     out.extend_from_slice(&entry.id);
     out.push(entry.target);
     out.extend_from_slice(&entry.weight.to_le_bytes());
     out.extend_from_slice(&entry.last_day.to_le_bytes());
-    for stamp in entry.stamps {
-        out.extend_from_slice(&stamp.to_le_bytes());
-    }
-    out.push(entry.stamp_count);
+    out.extend_from_slice(&entry.max_stamp.to_le_bytes());
+    out.push(if entry.has_stamp { 1 } else { 0 });
+    out.extend_from_slice(&[0u8; 12]);
 }
 
 fn decode_entry(raw: &[u8], index: usize) -> Result<Entry, PersonalError> {
@@ -1407,25 +1658,30 @@ fn decode_entry(raw: &[u8], index: usize) -> Result<Entry, PersonalError> {
         });
     }
     let last_day = u32::from_le_bytes([raw[35], raw[36], raw[37], raw[38]]);
-    let mut stamps = [0u32; STAMP_RING_LEN];
-    for (i, slot) in stamps.iter_mut().enumerate() {
-        let start = 39 + i * 4;
-        *slot = u32::from_le_bytes([raw[start], raw[start + 1], raw[start + 2], raw[start + 3]]);
-    }
-    let stamp_count = raw[55];
-    if stamp_count == 0 || stamp_count as usize > STAMP_RING_LEN {
-        return Err(PersonalError::InvalidEntry {
-            index,
-            reason: "invalid stamp count",
-        });
-    }
-    for &unused in &stamps[stamp_count as usize..] {
-        if unused != 0 {
+    let max_stamp = u32::from_le_bytes([raw[39], raw[40], raw[41], raw[42]]);
+    let has_stamp = match raw[43] {
+        0 => false,
+        1 => true,
+        _ => {
             return Err(PersonalError::InvalidEntry {
                 index,
-                reason: "non-zero unused stamp slot",
-            });
+                reason: "invalid stamp high-water flag",
+            })
         }
+    };
+    // Every stored entry is created with an accepted independent stamp;
+    // canonical encoding requires the flag to be set.
+    if !has_stamp {
+        return Err(PersonalError::InvalidEntry {
+            index,
+            reason: "missing stamp high-water mark",
+        });
+    }
+    if raw[44..56].iter().any(|&b| b != 0) {
+        return Err(PersonalError::InvalidEntry {
+            index,
+            reason: "non-zero entry reserved bytes",
+        });
     }
     Ok(Entry {
         group_id,
@@ -1433,8 +1689,8 @@ fn decode_entry(raw: &[u8], index: usize) -> Result<Entry, PersonalError> {
         target,
         weight,
         last_day,
-        stamps,
-        stamp_count,
+        max_stamp,
+        has_stamp,
     })
 }
 
@@ -1457,12 +1713,39 @@ mod tests {
         ];
         let k0 = u64::from_le_bytes(key[0..8].try_into().unwrap());
         let k1 = u64::from_le_bytes(key[8..16].try_into().unwrap());
-        let expected: [u64; 5] = [
+        let expected: [u64; 32] = [
             0x726fdb47dd0e0e31,
             0x74f839c593dc67fd,
             0x0d6c8009d9a94f5a,
             0x85676696d7fb7e2d,
             0xcf2794e0277187b7,
+            0x18765564cd99a68d,
+            0xcbc9466e58fee3ce,
+            0xab0200f58b01d137,
+            0x93f5f5799a932462,
+            0x9e0082df0ba9e4b0,
+            0x7a5dbbc594ddb9f3,
+            0xf4b32f46226bada7,
+            0x751e8fbc860ee5fb,
+            0x14ea5627c0843d90,
+            0xf723ca908e7af2ee,
+            0xa129ca6149be45e5,
+            0x3f2acc7f57c29bdb,
+            0x699ae9f52cbe4794,
+            0x4bc1b3f0968dd39c,
+            0xbb6dc91da77961bd,
+            0xbed65cf21aa2ee98,
+            0xd0f2cbb02e3b67c7,
+            0x93536795e3a33e88,
+            0xa80c038ccd5ccec8,
+            0xb8ad50c6f649af94,
+            0xbce192de8a85b8ea,
+            0x17d835b85bbb15f3,
+            0x2f2e6163076bcfad,
+            0xde4daaaca71dc9a5,
+            0xa6a2506687956571,
+            0xad87a3535c49ef28,
+            0x32d892fad841c342,
         ];
         for (len, want) in expected.iter().enumerate() {
             let msg: Vec<u8> = (0..len as u8).collect();
@@ -1520,6 +1803,13 @@ mod tests {
         }
     }
 
+    fn forge_with_valid_tag(key: &PersonalKey, payload: &[u8]) -> Vec<u8> {
+        let mut forged = payload.to_vec();
+        let tag = compute_mac(key, payload);
+        forged.extend_from_slice(&tag);
+        forged
+    }
+
     #[test]
     fn personal_decode_rejects_malformed_authenticated_entries() {
         let key = test_key();
@@ -1543,46 +1833,175 @@ mod tests {
             ));
         }
         let good = store.encode().unwrap();
+        let payload = good[..good.len() - MAC_LEN].to_vec();
+        assert_eq!(compute_mac(&key, &payload), good[good.len() - MAC_LEN..]);
 
-        // Forge entries with a valid keyed MAC to exercise structural checks.
-        let mut payload = good[..good.len() - MAC_LEN].to_vec();
-        let bad_mac = compute_mac(&key, &payload);
-        assert_eq!(&good[good.len() - MAC_LEN..], &bad_mac);
-
-        // Weight zero.
-        let mut zero_weight = payload.clone();
-        zero_weight[HEADER_LEN + 33] = 0;
-        zero_weight[HEADER_LEN + 34] = 0;
-        let mut forged = zero_weight.clone();
-        forged.extend_from_slice(&compute_mac(&key, &zero_weight));
-        assert_eq!(
-            PersonalStore::decode(&key, &forged).unwrap_err(),
-            PersonalError::InvalidEntry {
-                index: 0,
-                reason: "weight out of range"
+        let cases: [(usize, u8, &str); 5] = [
+            (HEADER_LEN + 33, 0, "weight out of range"),
+            (HEADER_LEN + 32, 9, "unknown target tag"),
+            (HEADER_LEN + 43, 2, "invalid stamp high-water flag"),
+            (HEADER_LEN + 43, 0, "missing stamp high-water mark"),
+            (HEADER_LEN + 44, 1, "non-zero entry reserved bytes"),
+        ];
+        for (offset, value, reason) in cases {
+            let mut mutated = payload.clone();
+            mutated[offset] = value;
+            if offset == HEADER_LEN + 33 {
+                // weight is u16 LE; zero both bytes
+                mutated[offset + 1] = 0;
             }
-        );
-
-        // Unknown target tag.
-        payload[HEADER_LEN + 32] = 9;
-        let mut forged = payload.clone();
-        forged.extend_from_slice(&compute_mac(&key, &payload));
-        assert_eq!(
-            PersonalStore::decode(&key, &forged).unwrap_err(),
-            PersonalError::InvalidEntry {
-                index: 0,
-                reason: "unknown target tag"
-            }
-        );
+            let forged = forge_with_valid_tag(&key, &mutated);
+            assert_eq!(
+                PersonalStore::decode(&key, &forged).unwrap_err(),
+                PersonalError::InvalidEntry { index: 0, reason }
+            );
+        }
 
         // Non-zero reserved header field.
-        let mut reserved = good[..good.len() - MAC_LEN].to_vec();
+        let mut reserved = payload.clone();
         reserved[12] = 1;
-        let mut forged = reserved.clone();
-        forged.extend_from_slice(&compute_mac(&key, &reserved));
+        let forged = forge_with_valid_tag(&key, &reserved);
         assert_eq!(
             PersonalStore::decode(&key, &forged).unwrap_err(),
             PersonalError::InvalidHeader("reserved field is non-zero")
         );
+
+        // Duplicate entry identifiers (valid tag and valid entry fields).
+        let mut pair = PersonalStore::new(key.clone());
+        let e1 = PersonalEvent {
+            direction: Direction::ToRu,
+            context: ContextBucket::En,
+            flags: EvidenceFlags::explicit_user_edit(),
+            independent_stamp: 1,
+            evidence: PersonalEvidence::CorrectedTo {
+                typed_token: "ghbdtn",
+                candidate_output: "привет",
+            },
+        };
+        let e2 = PersonalEvent {
+            direction: Direction::ToEn,
+            context: ContextBucket::Ru,
+            flags: EvidenceFlags::explicit_user_edit(),
+            independent_stamp: 1,
+            evidence: PersonalEvidence::CorrectedTo {
+                typed_token: "руддщ",
+                candidate_output: "hello",
+            },
+        };
+        assert!(matches!(
+            pair.record(&e1, 0),
+            RecordOutcome::Recorded { .. }
+        ));
+        assert!(matches!(
+            pair.record(&e2, 0),
+            RecordOutcome::Recorded { .. }
+        ));
+        let pair_bytes = pair.encode().unwrap();
+        let mut dup_payload = pair_bytes[..pair_bytes.len() - MAC_LEN].to_vec();
+        let first_entry = dup_payload[HEADER_LEN..HEADER_LEN + ENTRY_LEN].to_vec();
+        dup_payload[HEADER_LEN + ENTRY_LEN..HEADER_LEN + 2 * ENTRY_LEN]
+            .copy_from_slice(&first_entry);
+        let forged = forge_with_valid_tag(&key, &dup_payload);
+        assert_eq!(
+            PersonalStore::decode(&key, &forged).unwrap_err(),
+            PersonalError::DuplicateEntry { index: 1 }
+        );
+
+        // MAC-valid fingerprint mismatch is the only WrongKey classification.
+        let mut bad_tag_payload = payload.clone();
+        bad_tag_payload[16] ^= 0x01;
+        let forged = forge_with_valid_tag(&key, &bad_tag_payload);
+        assert_eq!(
+            PersonalStore::decode(&key, &forged).unwrap_err(),
+            PersonalError::WrongKey
+        );
+
+        // Corrupt fingerprint byte without a valid tag is corruption.
+        let mut corrupt_tag = good.clone();
+        corrupt_tag[16] ^= 0x01;
+        assert_eq!(
+            PersonalStore::decode(&key, &corrupt_tag).unwrap_err(),
+            PersonalError::ChecksumMismatch
+        );
+
+        // Wrong key on a valid file fails the integrity tag first.
+        let other_key = PersonalKey::new([0x42; 16]);
+        assert_eq!(
+            PersonalStore::decode(&other_key, &good).unwrap_err(),
+            PersonalError::ChecksumMismatch
+        );
+    }
+
+    #[test]
+    fn personal_load_or_recover_valid_tag_fingerprint_mismatch_is_wrong_key() {
+        let key = test_key();
+        let mut store = PersonalStore::new(key.clone());
+        let ev = PersonalEvent {
+            direction: Direction::ToRu,
+            context: ContextBucket::En,
+            flags: EvidenceFlags::explicit_user_edit(),
+            independent_stamp: 1,
+            evidence: PersonalEvidence::CorrectedTo {
+                typed_token: "ghbdtn",
+                candidate_output: "привет",
+            },
+        };
+        assert!(matches!(
+            store.record(&ev, 0),
+            RecordOutcome::Recorded { .. }
+        ));
+        let good = store.encode().unwrap();
+        let mut payload = good[..good.len() - MAC_LEN].to_vec();
+        payload[16] ^= 0x01;
+        let forged = forge_with_valid_tag(&key, &payload);
+        assert_eq!(
+            PersonalStore::decode(&key, &forged).unwrap_err(),
+            PersonalError::WrongKey
+        );
+
+        let seq = TEMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lng-personal-unit-wrongkey-{}-{}.bin",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::write(&path, &forged);
+        let (loaded, status) = PersonalStore::load_or_recover(&key, &path);
+        assert!(loaded.is_empty());
+        assert!(matches!(status, LoadStatus::WrongKey));
+        assert_eq!(fs::read(&path).unwrap(), forged);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn personal_event_debug_is_redacted() {
+        let evidence = PersonalEvidence::CorrectedTo {
+            typed_token: "ZxqwyvSecret",
+            candidate_output: "ПриветСекрет",
+        };
+        let evidence_dbg = format!("{evidence:?}");
+        assert!(!evidence_dbg.contains("ZxqwyvSecret"));
+        assert!(!evidence_dbg.contains("ПриветСекрет"));
+        assert!(evidence_dbg.contains("typed_bytes"));
+        assert!(evidence_dbg.contains("candidate_bytes"));
+
+        let keep = PersonalEvidence::RevertedToTyped {
+            typed_token: "KeepSecret",
+        };
+        let keep_dbg = format!("{keep:?}");
+        assert!(!keep_dbg.contains("KeepSecret"));
+        assert!(keep_dbg.contains("RevertedToTyped"));
+
+        let event = PersonalEvent {
+            direction: Direction::ToRu,
+            context: ContextBucket::En,
+            flags: EvidenceFlags::explicit_user_edit(),
+            independent_stamp: 7,
+            evidence,
+        };
+        let event_dbg = format!("{event:?}");
+        assert!(!event_dbg.contains("ZxqwyvSecret"));
+        assert!(!event_dbg.contains("ПриветСекрет"));
+        assert!(event_dbg.contains("independent_stamp: 7"));
     }
 }

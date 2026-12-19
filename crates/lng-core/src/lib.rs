@@ -5,14 +5,21 @@
 //! keyboard-layout discovery, UI Automation and replacement.
 
 pub mod context;
+pub mod decision;
 pub mod engine;
+pub mod guard;
 pub mod kazakh;
 pub mod layout;
 pub mod score;
 pub mod tables;
 pub mod translit;
+pub mod typo;
 pub mod v81;
 
+pub use decision::{
+    decide, decide_context, decide_prefix, decide_with_info, Action, Decision, DecisionFeatures,
+    Trigger,
+};
 pub use engine::{correction, correction_context, decide_with_context, Run, Session};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

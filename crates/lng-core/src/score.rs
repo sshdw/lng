@@ -126,7 +126,6 @@ const PROTECTED: &[&str] = &[
     "bun",
     "cargo",
     "cd",
-    "cfg",
     "chatgpt",
     "chmod",
     "choco",

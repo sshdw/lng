@@ -251,7 +251,7 @@ fn personal_two_independent_events_activate_prefer_and_keep() {
 }
 
 #[test]
-fn personal_duplicate_stamp_is_ignored_per_entry() {
+fn personal_duplicate_stamp_is_ignored_globally() {
     let mut store = PersonalStore::new(key());
     let ev = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), 7);
     assert_eq!(store.record(&ev, 0), RecordOutcome::Recorded { weight: 1 });
@@ -271,8 +271,8 @@ fn personal_duplicate_stamp_is_ignored_per_entry() {
 
     let ev8 = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), 8);
     assert_eq!(store.record(&ev8, 0), RecordOutcome::Recorded { weight: 2 });
-    // Any stamp at or below the entry's high-water mark is ignored, even
-    // with other entries/events in between.
+    // Any stamp at or below the store's global high-water mark is ignored,
+    // even with other entries/events in between.
     assert_eq!(
         store.record(&ev, 0),
         RecordOutcome::Ignored(IgnoreReason::DuplicateStamp)
@@ -840,14 +840,21 @@ fn personal_capacity_is_bounded_and_evicts_weakest_then_oldest() {
     assert!(protected.active);
     assert_eq!(protected.kind, BiasKind::Prefer);
 
-    // Oldest weak entry was evicted: another event starts from weight 1
-    // (inactive) instead of reaching weight 2.
+    // Oldest weak entry was evicted: replaying its old stamp 3 is rejected by
+    // the persisted global high-water mark even though the entry is gone.
+    assert_eq!(
+        store.record(&oldest_ev, 4),
+        RecordOutcome::Ignored(IgnoreReason::DuplicateStamp)
+    );
+    assert_eq!(store.len(), MAX_ENTRIES);
+
+    // A fresh stamp starts from weight 1 (inactive) instead of reaching 2.
     let again = prefer_event(
         Direction::ToRu,
         &oldest_typed,
         &oldest_candidate,
         ctx(),
-        999_998,
+        1_000_000,
     );
     assert_eq!(
         store.record(&again, 5),
@@ -862,11 +869,11 @@ fn personal_capacity_is_bounded_and_evicts_weakest_then_oldest() {
         5,
     ));
 
-    // Encoding a full store stays under the 64 KiB bound.
+    // Encoding a full store stays under the 64 KiB bound (32-byte header).
     assert_eq!(store.len(), MAX_ENTRIES);
     let bytes = store.encode().unwrap();
     assert!(bytes.len() <= MAX_SERIALIZED_BYTES);
-    assert_eq!(bytes.len(), 24 + MAX_ENTRIES * 56 + 16);
+    assert_eq!(bytes.len(), 32 + MAX_ENTRIES * 56 + 16);
 }
 
 #[test]
@@ -874,10 +881,10 @@ fn personal_stamp_high_water_blocks_replay_out_of_order_and_wrap() {
     let mut store = PersonalStore::new(key());
     let ev = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), 42);
     assert_eq!(store.record(&ev, 0), RecordOutcome::Recorded { weight: 1 });
-    // Unrelated entries do not affect this entry's high-water mark.
-    for stamp in 1..=3u32 {
-        let typed = synthetic_word(stamp as usize, 'q');
-        let candidate = synthetic_cyrillic(stamp as usize);
+    // Other entries must use strictly greater global stamps.
+    for stamp in 43..=45u32 {
+        let typed = synthetic_word((stamp - 42) as usize, 'q');
+        let candidate = synthetic_cyrillic((stamp - 42) as usize);
         let other = prefer_event(
             Direction::ToEn,
             &typed,
@@ -890,12 +897,10 @@ fn personal_stamp_high_water_blocks_replay_out_of_order_and_wrap() {
             RecordOutcome::Recorded { weight: 1 }
         ));
     }
-    assert_eq!(
-        store.record(&ev, 0),
-        RecordOutcome::Ignored(IgnoreReason::DuplicateStamp)
-    );
-    // Many old stamps, not just a small recent ring, are rejected.
-    for stale in [0u32, 1, 7, 41, 42] {
+    assert_eq!(store.max_stamp(), Some(45));
+    // Replays and out-of-order stamps (including stamps of other entries) are
+    // rejected globally.
+    for stale in [0u32, 1, 7, 41, 42, 43, 44, 45] {
         let replay = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), stale);
         assert_eq!(
             store.record(&replay, 0),
@@ -905,11 +910,12 @@ fn personal_stamp_high_water_blocks_replay_out_of_order_and_wrap() {
     }
     assert_eq!(store.len(), 4);
     // Only a strictly greater stamp advances the high-water mark.
-    let next = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), 43);
+    let next = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), 46);
     assert_eq!(
         store.record(&next, 0),
         RecordOutcome::Recorded { weight: 2 }
     );
+    assert_eq!(store.max_stamp(), Some(46));
     assert_eq!(
         store.record(&ev, 0),
         RecordOutcome::Ignored(IgnoreReason::DuplicateStamp)
@@ -923,6 +929,7 @@ fn personal_stamp_high_water_blocks_replay_out_of_order_and_wrap() {
         wrap.record(&max_ev, 0),
         RecordOutcome::Recorded { weight: 1 }
     );
+    assert_eq!(wrap.max_stamp(), Some(u32::MAX));
     for wrapped in [0u32, 1, u32::MAX - 1, u32::MAX] {
         let replay = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), wrapped);
         assert_eq!(
@@ -938,6 +945,107 @@ fn personal_stamp_high_water_blocks_replay_out_of_order_and_wrap() {
         "привет",
         ctx(),
         0,
+    ));
+
+    // Reset clears the replay floor and entries so the host can restart its
+    // counter after exhaustion (documented host contract).
+    let mut restarted = wrap;
+    restarted.reset();
+    assert_eq!(restarted.max_stamp(), None);
+    assert!(restarted.is_empty());
+    let fresh = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), 0);
+    assert_eq!(
+        restarted.record(&fresh, 0),
+        RecordOutcome::Recorded { weight: 1 }
+    );
+    assert_eq!(restarted.max_stamp(), Some(0));
+}
+
+#[test]
+fn personal_global_stamp_blocks_replay_after_conflict_and_prune_removal() {
+    // Conflict removes the Prefer entry; replaying its old stamps must not
+    // resurrect it or re-increment any weight.
+    let mut store = PersonalStore::new(key());
+    record_prefer(
+        &mut store,
+        Direction::ToRu,
+        "ghbdtn",
+        "привет",
+        ctx(),
+        [1, 2],
+        0,
+    );
+    assert!(lookup_prefer(&store, Direction::ToRu, "ghbdtn", "привет", ctx(), 0).active);
+    record_keep(&mut store, Direction::ToRu, "ghbdtn", ctx(), [3, 4], 0);
+    assert_eq!(store.len(), 1, "prefer entry removed by conflict");
+    assert_eq!(store.max_stamp(), Some(4));
+    let keep_before = lookup_prefer(&store, Direction::ToRu, "ghbdtn", "привет", ctx(), 0);
+    assert_eq!(keep_before.kind, BiasKind::Keep);
+    for old in [1u32, 2, 3, 4] {
+        let replay = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), old);
+        assert_eq!(
+            store.record(&replay, 0),
+            RecordOutcome::Ignored(IgnoreReason::DuplicateStamp),
+            "replay stamp {old} after conflict removal"
+        );
+    }
+    assert_eq!(store.len(), 1);
+    assert_eq!(
+        lookup_prefer(&store, Direction::ToRu, "ghbdtn", "привет", ctx(), 0),
+        keep_before
+    );
+    // A new stamp works, but starts from weight 1 (no resurrected weight).
+    let fresh = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), 5);
+    assert_eq!(
+        store.record(&fresh, 0),
+        RecordOutcome::Recorded { weight: 1 }
+    );
+    assert_eq!(store.max_stamp(), Some(5));
+
+    // Prune removes an entry; its stamps stay below the persisted global mark.
+    let mut pruned = PersonalStore::new(key());
+    record_prefer(
+        &mut pruned,
+        Direction::ToRu,
+        "ghbdtn",
+        "привет",
+        ctx(),
+        [10, 11],
+        0,
+    );
+    assert_eq!(pruned.prune(EXPIRE_DAYS), 1);
+    assert!(pruned.is_empty());
+    assert_eq!(pruned.max_stamp(), Some(11));
+    for old in [10u32, 11] {
+        let replay = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), old);
+        assert_eq!(
+            pruned.record(&replay, EXPIRE_DAYS + 1),
+            RecordOutcome::Ignored(IgnoreReason::DuplicateStamp),
+            "replay stamp {old} after prune"
+        );
+    }
+    assert!(pruned.is_empty());
+    // Survives encode/decode: the replay floor is persisted in the header.
+    let bytes = pruned.encode().unwrap();
+    let (mut decoded, _) = PersonalStore::decode(&key(), &bytes).unwrap();
+    assert_eq!(decoded.max_stamp(), Some(11));
+    let replay = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), 11);
+    assert_eq!(
+        decoded.record(&replay, EXPIRE_DAYS + 1),
+        RecordOutcome::Ignored(IgnoreReason::DuplicateStamp)
+    );
+    let fresh = prefer_event(Direction::ToRu, "ghbdtn", "привет", ctx(), 12);
+    assert_eq!(
+        decoded.record(&fresh, EXPIRE_DAYS + 1),
+        RecordOutcome::Recorded { weight: 1 }
+    );
+    assert_inactive(&lookup_prefer(
+        &decoded,
+        Direction::ToRu,
+        "ghbdtn",
+        "привет",
+        ctx(),
+        EXPIRE_DAYS + 1,
     ));
 }
 
@@ -1188,6 +1296,14 @@ fn personal_roundtrip_is_deterministic_and_leaks_no_raw_tokens() {
     assert_eq!(&bytes1[0..8], b"LNGPERS\0");
     assert_eq!(u16::from_le_bytes([bytes1[8], bytes1[9]]), SCHEMA_VERSION);
     assert_eq!(u16::from_le_bytes([bytes1[10], bytes1[11]]), 2);
+    // Schema v3 header: global max_stamp=202, has_stamp=1, reserved zero.
+    assert_eq!(
+        u32::from_le_bytes([bytes1[12], bytes1[13], bytes1[14], bytes1[15]]),
+        202
+    );
+    assert_eq!(bytes1[16], 1);
+    assert!(bytes1[17..24].iter().all(|&b| b == 0));
+    assert_eq!(store.max_stamp(), Some(202));
 
     // Raw tokens in original or case-folded form must not appear.
     for probe in [
@@ -1218,6 +1334,23 @@ fn personal_roundtrip_is_deterministic_and_leaks_no_raw_tokens() {
     );
     assert_eq!(decoded.encode().unwrap(), bytes1);
     assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded.max_stamp(), Some(202));
+    // Old stamps remain rejected after decode.
+    let mut decoded = decoded;
+    assert_eq!(
+        decoded.record(
+            &prefer_event(
+                Direction::ToRu,
+                "zxqwyv",
+                "приветмир",
+                ContextBucket::En,
+                103,
+            ),
+            20,
+        ),
+        RecordOutcome::Ignored(IgnoreReason::DuplicateStamp)
+    );
+    assert_eq!(decoded.len(), 2);
 
     let prefer = lookup_prefer(
         &decoded,
@@ -1242,12 +1375,24 @@ fn personal_roundtrip_is_deterministic_and_leaks_no_raw_tokens() {
     assert_eq!(keep.kind, BiasKind::Keep);
     assert!((keep.weight - 2.0).abs() < 1e-9);
 
-    // Empty store roundtrip.
+    // Empty store roundtrip (32-byte header + 16-byte tag).
     let empty = PersonalStore::new(key());
+    assert_eq!(empty.max_stamp(), None);
     let empty_bytes = empty.encode().unwrap();
-    assert_eq!(empty_bytes.len(), 24 + 16);
+    assert_eq!(empty_bytes.len(), 32 + 16);
+    assert_eq!(empty_bytes[16], 0);
+    assert_eq!(
+        u32::from_le_bytes([
+            empty_bytes[12],
+            empty_bytes[13],
+            empty_bytes[14],
+            empty_bytes[15]
+        ]),
+        0
+    );
     let (decoded_empty, status) = PersonalStore::decode(&key(), &empty_bytes).unwrap();
     assert!(decoded_empty.is_empty());
+    assert_eq!(decoded_empty.max_stamp(), None);
     assert_eq!(status.entries, 0);
 }
 
@@ -1256,18 +1401,19 @@ fn personal_decode_errors_are_typed_and_clean() {
     let store = populated_store();
     let good = store.encode().unwrap();
 
-    // Wrong key on a valid file fails the integrity tag first. The key
-    // fingerprint is only classified after a valid integrity tag.
+    // Wrong key on a valid file: tag fails and fingerprint mismatches =>
+    // WrongKey classification (non-destructive; caller keeps the file).
     assert_eq!(
         PersonalStore::decode(&other_key(), &good).unwrap_err(),
-        PersonalError::ChecksumMismatch
+        PersonalError::WrongKey
     );
-    // A corrupt fingerprint byte with the right key is corruption too.
+    // A corrupt fingerprint byte with the right key follows the same
+    // mismatch path and is also classified WrongKey (ambiguity documented).
     let mut corrupt_fp = good.clone();
-    corrupt_fp[16] ^= 0x01;
+    corrupt_fp[24] ^= 0x01;
     assert_eq!(
         PersonalStore::decode(&key(), &corrupt_fp).unwrap_err(),
-        PersonalError::ChecksumMismatch
+        PersonalError::WrongKey
     );
     assert_eq!(
         PersonalStore::decode(&PersonalKey::zero(), &good).unwrap_err(),
@@ -1294,7 +1440,7 @@ fn personal_decode_errors_are_typed_and_clean() {
         PersonalError::ChecksumMismatch
     );
     let mut flipped_payload = good.clone();
-    flipped_payload[24 + 33] ^= 0x01;
+    flipped_payload[32 + 33] ^= 0x01;
     assert_eq!(
         PersonalStore::decode(&key(), &flipped_payload).unwrap_err(),
         PersonalError::ChecksumMismatch
@@ -1308,8 +1454,8 @@ fn personal_decode_errors_are_typed_and_clean() {
         PersonalError::BadMagic
     );
 
-    // Schema v0, superseded v1, and unknown/future versions.
-    for version in [0u16, 1, 3, 7, u16::MAX] {
+    // Schema v0, superseded v1/v2, and unknown/future versions.
+    for version in [0u16, 1, 2, 4, 7, u16::MAX] {
         let mut bad_version = good.clone();
         bad_version[8..10].copy_from_slice(&version.to_le_bytes());
         assert_eq!(
@@ -1318,8 +1464,8 @@ fn personal_decode_errors_are_typed_and_clean() {
         );
     }
 
-    // Truncation at header, body, and MAC boundaries.
-    for len in [0usize, 1, 23, 39, 40, good.len() - 1, good.len() - 16] {
+    // Truncation at header, body, and MAC boundaries (32-byte header).
+    for len in [0usize, 1, 31, 39, 40, 47, good.len() - 1, good.len() - 16] {
         let err = PersonalStore::decode(&key(), &good[..len]).unwrap_err();
         assert!(
             matches!(err, PersonalError::Truncated { .. }),
@@ -1360,9 +1506,11 @@ fn personal_decode_errors_are_typed_and_clean() {
 fn personal_reset_clears_entries_and_keeps_key() {
     let mut store = populated_store();
     assert_eq!(store.len(), 2);
+    assert_eq!(store.max_stamp(), Some(202));
     store.reset();
     assert!(store.is_empty());
     assert_eq!(store.len(), 0);
+    assert_eq!(store.max_stamp(), None);
     assert_inactive(&lookup_prefer(
         &store,
         Direction::ToRu,
@@ -1371,16 +1519,29 @@ fn personal_reset_clears_entries_and_keeps_key() {
         ContextBucket::En,
         20,
     ));
-    // Key is retained: new learning still works.
+    // Key is retained and the global replay floor is cleared so the host can
+    // restart its counter; lower stamps after reset are accepted.
     record_prefer(
         &mut store,
         Direction::ToRu,
         "zxqwyv",
         "приветмир",
         ContextBucket::En,
-        [301, 302],
+        [5, 6],
         20,
     );
+    assert_eq!(store.max_stamp(), Some(6));
+    let replay = prefer_event(Direction::ToRu, "zxqwyv", "приветмир", ContextBucket::En, 6);
+    assert_eq!(
+        store.record(&replay, 20),
+        RecordOutcome::Ignored(IgnoreReason::DuplicateStamp)
+    );
+    let next = prefer_event(Direction::ToRu, "zxqwyv", "приветмир", ContextBucket::En, 7);
+    assert_eq!(
+        store.record(&next, 20),
+        RecordOutcome::Recorded { weight: 3 }
+    );
+    assert_eq!(store.max_stamp(), Some(7));
     assert!(
         lookup_prefer(
             &store,
@@ -1614,6 +1775,42 @@ fn personal_atomic_replace_callback_failure_cleans_temp_and_preserves_dest() {
 }
 
 #[test]
+fn personal_atomic_replace_callback_ok_without_move_and_panic_cleanup() {
+    let dir = TempDir::new("callback-ok");
+    let path = dir.path().join("ok.bin");
+    fs::write(&path, b"old-destination").unwrap();
+    let payload = populated_store().encode().unwrap();
+
+    // Callback claims success but leaves the temp file in place: must report
+    // an error, remove the temp file, and leave destination unchanged.
+    let mut seen_temp: Option<PathBuf> = None;
+    let err = atomic_write_with(&path, &payload, |temp, _destination| {
+        seen_temp = Some(temp.to_path_buf());
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    let temp = seen_temp.expect("callback should have observed temp path");
+    assert!(!temp.exists(), "leftover temp must be removed");
+    assert!(temp_leftovers(dir.path(), "ok.bin").is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"old-destination");
+
+    // Panicking callback: catch_unwind guard removes temp and resumes panic.
+    let mut seen_panic: Option<PathBuf> = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = atomic_write_with(&path, &payload, |temp, _destination| {
+            seen_panic = Some(temp.to_path_buf());
+            panic!("injected replace panic");
+        });
+    }));
+    assert!(result.is_err());
+    let temp = seen_panic.expect("panicking callback should have observed temp");
+    assert!(!temp.exists(), "temp must be removed on callback panic");
+    assert!(temp_leftovers(dir.path(), "ok.bin").is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"old-destination");
+}
+
+#[test]
 fn personal_platform_replace_failure_cleans_temp() {
     let dir = TempDir::new("renamefail");
     // Destination is a non-empty directory so the platform replace must fail.
@@ -1728,10 +1925,15 @@ fn personal_load_or_recover_handles_corruption_truncation_version_and_size() {
     ));
     assert!(!p_trail.exists());
 
-    // Unsupported versions: v0, superseded v1, and future v9 are preserved
+    // Unsupported versions: v0, superseded v1/v2, and future v9 are preserved
     // under clearly named `.unsupported-vN` files (never `.corrupt`) and
     // reported distinctly.
-    for (name, version) in [("v0.bin", 0u16), ("v1.bin", 1u16), ("v9.bin", 9u16)] {
+    for (name, version) in [
+        ("v0.bin", 0u16),
+        ("v1.bin", 1u16),
+        ("v2.bin", 2u16),
+        ("v9.bin", 9u16),
+    ] {
         let path = dir.path().join(name);
         let mut bytes = valid.clone();
         bytes[8..10].copy_from_slice(&version.to_le_bytes());
@@ -1755,8 +1957,8 @@ fn personal_load_or_recover_handles_corruption_truncation_version_and_size() {
         assert!(!dir.path().join(format!(".{name}.corrupt")).exists());
     }
 
-    // Checksum mismatch (or wrong key): preserved under `.unverified`, not
-    // mislabeled `.corrupt`.
+    // Integrity failure with matching fingerprint is corruption: preserved
+    // under `.corrupt`, never `.unverified`.
     let p_mac = dir.path().join("mac.bin");
     let mut bad_mac = valid.clone();
     let mac_index = bad_mac.len() - 3;
@@ -1769,24 +1971,46 @@ fn personal_load_or_recover_handles_corruption_truncation_version_and_size() {
         LoadStatus::Recovered(PersonalError::ChecksumMismatch)
     ));
     assert!(!p_mac.exists());
-    let unverified = dir.path().join(".mac.bin.unverified");
-    assert!(unverified.exists());
-    assert_eq!(fs::read(&unverified).unwrap(), bad_mac);
-    assert!(!dir.path().join(".mac.bin.corrupt").exists());
+    let corrupt = dir.path().join(".mac.bin.corrupt");
+    assert!(corrupt.exists());
+    assert_eq!(fs::read(&corrupt).unwrap(), bad_mac);
+    assert!(!dir.path().join(".mac.bin.unverified").exists());
 
-    // Corrupt fingerprint byte with the right key is corruption, not WrongKey.
-    let p_fp = dir.path().join("fp.bin");
-    let mut bad_fp = valid.clone();
-    bad_fp[16] ^= 0x01;
-    fs::write(&p_fp, &bad_fp).unwrap();
-    let (store, status) = PersonalStore::load_or_recover(&key(), &p_fp);
+    // Corrupt payload byte with matching fingerprint: also `.corrupt`.
+    let p_payload = dir.path().join("payload.bin");
+    let mut bad_payload = valid.clone();
+    bad_payload[32 + 33] ^= 0x04;
+    fs::write(&p_payload, &bad_payload).unwrap();
+    let (store, status) = PersonalStore::load_or_recover(&key(), &p_payload);
     assert!(store.is_empty());
     assert!(matches!(
         status,
         LoadStatus::Recovered(PersonalError::ChecksumMismatch)
     ));
-    assert!(!p_fp.exists());
-    assert!(dir.path().join(".fp.bin.unverified").exists());
+    assert!(!p_payload.exists());
+    assert_eq!(
+        fs::read(dir.path().join(".payload.bin.corrupt")).unwrap(),
+        bad_payload
+    );
+
+    // Corrupt fingerprint byte with the right key mismatches the fingerprint:
+    // non-destructive WrongKey/unverified — main file is left in place and no
+    // quarantine is created (ambiguity with wrong key documented).
+    let p_fp = dir.path().join("fp.bin");
+    let mut bad_fp = valid.clone();
+    bad_fp[24] ^= 0x01;
+    fs::write(&p_fp, &bad_fp).unwrap();
+    let (store, status) = PersonalStore::load_or_recover(&key(), &p_fp);
+    assert!(store.is_empty());
+    assert!(matches!(status, LoadStatus::WrongKey));
+    assert_eq!(fs::read(&p_fp).unwrap(), bad_fp);
+    assert!(!dir.path().join(".fp.bin.corrupt").exists());
+    assert!(!dir.path().join(".fp.bin.unverified").exists());
+    // Restoring the original file lets the rightful key load it again.
+    fs::write(&p_fp, &valid).unwrap();
+    let (recovered, status) = PersonalStore::load_or_recover(&key(), &p_fp);
+    assert!(matches!(status, LoadStatus::Loaded(_)));
+    assert_eq!(recovered.len(), 2);
 
     // Oversized main file (bounded read, then recovery).
     let p_big = dir.path().join("big.bin");
@@ -1812,26 +2036,22 @@ fn personal_load_or_recover_handles_corruption_truncation_version_and_size() {
 }
 
 #[test]
-fn personal_wrong_key_preserves_bytes_as_unverified_and_right_key_recovers() {
+fn personal_wrong_key_is_non_destructive_and_rightful_key_recovers() {
     let dir = TempDir::new("wrongkey");
     let path = dir.path().join("personal.bin");
     let store = populated_store();
     store.save_atomic(&path).unwrap();
     let original = fs::read(&path).unwrap();
 
-    // With a different key the keyed integrity tag fails first; the key
-    // fingerprint is only classified after a valid tag, so this reports
-    // ChecksumMismatch (indistinguishable from corruption without the key).
+    // Wrong key: integrity tag fails and stored fingerprint mismatches the
+    // derived supplied-key fingerprint => WrongKey, non-destructive.
     assert_eq!(
         PersonalStore::decode(&other_key(), &original).unwrap_err(),
-        PersonalError::ChecksumMismatch
+        PersonalError::WrongKey
     );
     let (loaded_wrong, status) = PersonalStore::load_or_recover(&other_key(), &path);
     assert!(loaded_wrong.is_empty());
-    assert!(matches!(
-        status,
-        LoadStatus::Recovered(PersonalError::ChecksumMismatch)
-    ));
+    assert!(matches!(status, LoadStatus::WrongKey));
     assert_inactive(&lookup_prefer(
         &loaded_wrong,
         Direction::ToRu,
@@ -1840,18 +2060,24 @@ fn personal_wrong_key_preserves_bytes_as_unverified_and_right_key_recovers() {
         ContextBucket::En,
         20,
     ));
-    // Bytes are preserved under `.unverified` (not destroyed/mislabeled
-    // corrupt), and the main path is cleared for recovery.
-    assert!(!path.exists());
-    let preserved = dir.path().join(".personal.bin.unverified");
-    assert!(preserved.exists());
-    assert_eq!(fs::read(&preserved).unwrap(), original);
+    // Main file is completely untouched and no quarantine sibling exists.
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let names: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["personal.bin".to_string()]);
+    assert!(!dir.path().join(".personal.bin.unverified").exists());
     assert!(!dir.path().join(".personal.bin.corrupt").exists());
 
-    // The rightful key can still decode the preserved bytes and learn/load.
-    let (loaded_right, status) = PersonalStore::decode(&key(), &original).unwrap();
-    assert_eq!(status.entries, 2);
+    // Immediate subsequent load with the rightful key recovers all entries.
+    let (loaded_right, status) = PersonalStore::load_or_recover(&key(), &path);
+    assert!(matches!(
+        status,
+        LoadStatus::Loaded(DecodeStatus { entries: 2, .. })
+    ));
     assert_eq!(loaded_right.len(), 2);
+    assert_eq!(loaded_right.max_stamp(), Some(202));
     assert!(
         lookup_prefer(
             &loaded_right,
@@ -1863,10 +2089,16 @@ fn personal_wrong_key_preserves_bytes_as_unverified_and_right_key_recovers() {
         )
         .active
     );
-    store.save_atomic(&path).unwrap();
-    let (reloaded, status) = PersonalStore::load_or_recover(&key(), &path);
-    assert!(matches!(status, LoadStatus::Loaded(_)));
-    assert_eq!(reloaded.len(), 2);
+    let keep = lookup_prefer(
+        &loaded_right,
+        Direction::ToEn,
+        "руддщцщкдв",
+        "whatever",
+        ContextBucket::Ru,
+        21,
+    );
+    assert!(keep.active);
+    assert_eq!(keep.kind, BiasKind::Keep);
 
     // Zero key never reads or writes.
     let original = fs::read(&path).unwrap();
@@ -1915,11 +2147,11 @@ fn personal_quarantine_preserves_prior_files_and_uses_clear_labels() {
     );
     assert_eq!(fs::read(&q1).unwrap(), second_corrupt);
 
-    // Repeated future-schema files get unique `.unsupported-vN[.M]` names.
+    // Repeated future-schema files get unique `.unsupported-v42[.M]` names.
     for (i, version) in [42u16, 42u16].into_iter().enumerate() {
         let mut future = valid.clone();
         future[8..10].copy_from_slice(&version.to_le_bytes());
-        future[16] ^= i as u8; // make the two preserved contents distinct
+        future[24] ^= i as u8; // make the two preserved contents distinct
         fs::write(&path, &future).unwrap();
         let (store, status) = PersonalStore::load_or_recover(&key(), &path);
         assert!(store.is_empty());
@@ -1946,28 +2178,32 @@ fn personal_quarantine_preserves_prior_files_and_uses_clear_labels() {
         .join(".store.bin.unsupported-v42.corrupt")
         .exists());
 
-    // Repeated integrity failures get unique `.unverified[.M]` names.
+    // Repeated integrity failures with matching fingerprint get unique
+    // `.corrupt[.M]` names and never overwrite prior preserved files.
+    let mac_path = dir.path().join("mac.bin");
     let mut bad1 = valid.clone();
     let last = bad1.len() - 1;
     bad1[last] ^= 1;
-    fs::write(&path, &bad1).unwrap();
-    let (_, status) = PersonalStore::load_or_recover(&key(), &path);
+    fs::write(&mac_path, &bad1).unwrap();
+    let (_, status) = PersonalStore::load_or_recover(&key(), &mac_path);
     assert!(matches!(
         status,
         LoadStatus::Recovered(PersonalError::ChecksumMismatch)
     ));
-    let u0 = dir.path().join(".store.bin.unverified");
-    assert_eq!(fs::read(&u0).unwrap(), bad1);
+    let c0 = dir.path().join(".mac.bin.corrupt");
+    assert_eq!(fs::read(&c0).unwrap(), bad1);
+    assert!(!dir.path().join(".mac.bin.unverified").exists());
 
     let mut bad2 = valid.clone();
-    bad2[16] ^= 1;
-    fs::write(&path, &bad2).unwrap();
-    let (_, status) = PersonalStore::load_or_recover(&key(), &path);
+    bad2[32 + 33] ^= 1;
+    fs::write(&mac_path, &bad2).unwrap();
+    let (_, status) = PersonalStore::load_or_recover(&key(), &mac_path);
     assert!(matches!(
         status,
         LoadStatus::Recovered(PersonalError::ChecksumMismatch)
     ));
-    let u1 = dir.path().join(".store.bin.unverified.1");
-    assert_eq!(fs::read(&u0).unwrap(), bad1, "prior unverified file kept");
-    assert_eq!(fs::read(&u1).unwrap(), bad2);
+    let c1 = dir.path().join(".mac.bin.corrupt.1");
+    assert_eq!(fs::read(&c0).unwrap(), bad1, "prior corrupt file kept");
+    assert_eq!(fs::read(&c1).unwrap(), bad2);
+    assert!(!dir.path().join(".mac.bin.unverified").exists());
 }

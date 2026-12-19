@@ -782,16 +782,21 @@ unsafe fn attempt(
     surface: &SurfaceKey,
 ) -> Attempt {
     unsafe {
+        let Ok(e) = a.GetFocusedElement() else {
+            return Attempt::Retry;
+        };
+        // Field identity for feedback: hash the focused UIA element's stable
+        // runtime id (fallback to the runtime-id property) without retaining
+        // or logging raw element properties. Unavailable identity stays None
+        // and fails closed in personal_host (no capture/learning).
         let feedback_surface = crate::personal_host::surface_id(
             c.root,
             c.input,
             &surface.root_class,
             &surface.input_class,
             &surface.process,
+            crate::personal_host::uia_element_hash(&e),
         );
-        let Ok(e) = a.GetFocusedElement() else {
-            return Attempt::Retry;
-        };
         let Ok(kind) = e.CurrentControlType() else {
             return Attempt::Retry;
         };
@@ -937,6 +942,11 @@ unsafe fn attempt(
             out.push(' ');
             word_width + 1
         } as u32;
+        // Capture the paste/injection barrier BEFORE the write and readback.
+        // If Ctrl+V/Shift+Insert/injection lands during readback or before the
+        // verified snapshot is stored, the later observation epoch mismatch
+        // invalidates the snapshot instead of absorbing the paste.
+        let feedback_epoch = crate::personal_host::current_paste_epoch();
         if native && host == c.input() {
             let Some((start, end)) = native_preflight(c, &out, units) else {
                 observe(context, word);
@@ -962,6 +972,7 @@ unsafe fn attempt(
                         !c.manual,
                         c.serial,
                         now_ms(),
+                        feedback_epoch,
                     );
                     Attempt::TextVerified { manual: c.manual }
                 }
@@ -1009,6 +1020,7 @@ unsafe fn attempt(
                         !c.manual,
                         c.serial,
                         now_ms(),
+                        feedback_epoch,
                     );
                     Attempt::TextVerified { manual: c.manual }
                 }

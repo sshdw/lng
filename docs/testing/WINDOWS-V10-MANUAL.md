@@ -218,15 +218,25 @@ Host files and preferences:
   Effective learning requires AutoCorrect=1 **and** DisablePersonalization!=1
   (D7 default: enabled with AutoCorrect, disabled when AutoCorrect is off).
 - Tray: checkable **Learn my corrections locally** toggles
-  `DisablePersonalization`; **Reset learned corrections** clears the store.
+  `DisablePersonalization`; it is checked only when learning is effective
+  (AutoCorrect=1 **and** DisablePersonalization!=1) and is greyed/unchecked
+  while AutoCorrect is off. **Reset learned corrections** clears the store.
   No new settings window or hotkeys; existing menu/focus behavior is kept.
+- Field identity: the transient feedback snapshot includes an opaque u64
+  fingerprint of the focused UIA element (integer runtime id via
+  `GetRuntimeId`/`UIA_RuntimeIdPropertyId`, hashed; no raw element properties
+  retained or logged). Missing/malformed identity fails closed (no capture and
+  no learning); a different element sharing an HWND revokes/ignores feedback.
+- Paste/injection barrier epoch is captured **before** the write/readback and
+  passed into snapshot capture, so a paste/injection landing during readback
+  invalidates the snapshot instead of being absorbed.
 
 ### Pure/compile evidence for this slice
 
 | Check | Status | Notes |
 | --- | --- | --- |
-| Pure feedback/custody helpers (stamp/day monotonicity and exhaustion, reversion, correction, unchanged/next-word, changed prefix, sliding bounded context, injected/pasted/stale/disabled, sensitive/forbidden flags, duplicate stamp, redacted debug/no raw tokens in encoded store, real bias mapping) | simulated | 17 tests in `src/personal_host.rs`; run on Linux with `rustc --test src/personal_host.rs --extern lng_core=<liblng_core.rlib>` |
-| Windows-target typecheck including tests and non-test | simulated (compile only) | `cargo check --locked --target x86_64-pc-windows-msvc [--tests]`; no link/runtime |
+| Pure feedback/custody helpers (stamp/day monotonicity and exhaustion, reversion, correction, unchanged/next-word, changed prefix, sliding bounded context, injected/pasted/stale/disabled, same-HWND different element identity, missing element identity, barrier epoch mismatch, sensitive/forbidden flags, duplicate stamp, redacted debug/no raw tokens in encoded store, real bias mapping, effective preference gate) | simulated | 20 tests in `src/personal_host.rs`; run on Linux with `rustc --test src/personal_host.rs --extern lng_core=<liblng_core.rlib>`. This standalone build includes only the pure section; the `#[cfg(windows)]` host section (DPAPI, UIA runtime-id extraction, tray/registry) is excluded and covered by Windows-target compile only. |
+| Windows-target typecheck including tests and non-test | simulated (compile only) | `cargo check --locked --target x86_64-pc-windows-msvc [--tests]`; compiles the `cfg(windows)` host/key/UIA code but does not link or run it; no runtime proof of DPAPI/UIA behavior |
 | Live DPAPI/key custody, tray toggles, store persistence, feedback capture in real apps | blocked | Requires interactive Windows 10 1809+/11 x64 desktop |
 
 ### Manual checklist
@@ -239,23 +249,26 @@ data behind on a shared machine: use **Reset learned corrections** and remove
 | Case | Steps / expected behavior | Status |
 | --- | --- | --- |
 | D7 default and first key creation | Fresh profile, AutoCorrect off: verify no-learning state (no events, no key use required, no `personal.dat` writes). Enable AutoCorrect with Learn checked and missing `DisablePersonalization` DWORD (or 0): verify `personal.key` is created once as a DPAPI blob (not 16 raw bytes), `personal.dat` appears only after an accepted feedback event; `DisablePersonalization` missing reads as enabled. | untested |
-| Tray enable/disable | Uncheck **Learn my corrections locally**: preference DWORD becomes 1, in-memory store is dropped from lookup immediately, pending feedback is revoked, no new events/saves occur; `personal.dat` remains on disk until reset. Re-check: store reloads from disk and learning resumes. Uncheck **Auto-correct**: learning stops even while Learn is checked; re-check Auto-correct and learning reloads. | untested |
+| Tray enable/disable | Uncheck **Learn my corrections locally**: preference DWORD becomes 1, in-memory store is dropped from lookup immediately, pending feedback is revoked, no new events/saves occur; `personal.dat` remains on disk until reset. Re-check: store reloads from disk and learning resumes. Uncheck **Auto-correct**: learning stops, pending feedback is revoked, and the Learn item appears unchecked/greyed (not togglable) while Auto-correct is off; re-check Auto-correct and learning reloads. Verify Learn is checked only when Auto-correct=1 and `DisablePersonalization`!=1. | untested |
 | Tray reset | With learned entries/pending feedback, choose **Reset learned corrections** (tray only; no window). Verify `personal.dat` is replaced by an empty keyed store (key/fingerprint retained), stamp high-water mark and feedback snapshot are cleared, and the next accepted event uses stamp 1. Verify this explicit reset is the only way a WrongKey file is overwritten. | untested |
 | Reversion (Keep), two independent edits | AutoCorrect on, Learn on, fresh state. In a disposable prose field type `ghbdtn ` in EN → verified edit to `привет `. Select/delete `привет` (not paste), type `ghbdtn` back, and trigger a later user check on the reverted token (manual Pause on the word, or type the next word + Space). Repeat independently a second time. Verify two distinct explicit Reversion events are recorded (stamp strictly increases; duplicate/replay stamp rejected); after two events host lookup bias is active Keep. Typing the next normal word after untouched `привет` must NOT record a reversion/correction. | untested |
 | Correction (Prefer), two independent edits | Same setup; after verified auto edit, replace the output with a different alphabetic token (e.g. `пока`) without pasting, then trigger a later user check (on that token or after typing the next word). Repeat independently a second time. Verify Prefer requires two events to become active; case-only change (`Привет`), punctuation-bearing/non-Latin/Cyrillic replacements, or over-long tokens do not create active bias; typing next normal word is NoChange. | untested |
 | No sensitive/code learning | Repeat attempted edits in password/secret fields, terminals/consoles (do not execute commands), and code editors/IDEs that are default-denied. Verify no snapshot capture, no event, no `personal.dat` update, and no raw token/context/password in the store file or any LNG log/output. | untested |
-| Paste/injected input ignored | After a verified auto edit, replace the output via `Ctrl+V`, `Shift+Insert`, or synthetic/injected keyboard input, then trigger a check. Verify paste/injection barrier invalidates the snapshot (no event). Note limitation: clipboard paste invoked only from a mouse/context menu with no keyboard event may be indistinguishable from typing; do not count it as live evidence in either direction. | untested |
-| Stale/changed/threshold guards | Leave >120 s, type/change preceding text (different doc prefix), switch field/window, or add enough text that bounded context slides ambiguously before the next check. Verify snapshot is stale/ignored/revoked and no event is recorded. Verify empty-context (document-start) snapshots require the later read to still reach document start. | untested |
-| Store corruption recovery | Close LNG; append bytes or flip a byte in `personal.dat` (keep `personal.key`). Start LNG: verify it does not crash, original is preserved as a uniquely named `personal.dat.corrupt[.N]` sibling per core contract, host starts from an empty usable store (or disabled on I/O error), and next accepted event writes a fresh valid `personal.dat`. For an unknown schema version verify `.unsupported-v{N}[.N]` quarantine; if quarantine fails, host must stay disabled rather than overwrite the original. | untested |
+| Two fields sharing one HWND (Chrome/Electron DOM) | AutoCorrect and Learn on. In field A (initially empty, e.g. chat composer) type `ghbdtn ` → verified edit to `привет ` (snapshot captures field A's hashed UIA element identity). Click field B in the same window/HWND (e.g. another empty input/textarea) and type `hello ` so a check runs on field B. Verify **no** Correction/Prefer (ghbdtn→hello) or Reversion event is recorded and field A's snapshot is revoked/ignored (different UIA element identity). Return to field A, revert `привет` to `ghbdtn`, and trigger a check: the old snapshot must not fire. Repeat within the same field: revert/correct on the same field still records once per explicit edit. On a provider without a usable runtime id, verify no snapshot/learning occurs (fail closed). | untested |
+| Paste/injected input ignored | Capture the barrier epoch before write/readback, then replace output via `Ctrl+V`, `Shift+Insert`, or synthetic/injected keyboard input (including during the readback window), then trigger a check. Verify the epoch mismatch invalidates the snapshot (no event). Note limitation: clipboard paste invoked only from a mouse/context menu with no keyboard event may be indistinguishable from typing; do not count it as live evidence in either direction. | untested |
+| Stale/changed/threshold guards | Leave >120 s, type/change preceding text (different doc prefix), switch field/window, or add enough text that bounded context slides ambiguously before the next check. Verify snapshot is stale/ignored/revoked and no event is recorded. Switching field or window (including same-HWND element change) revokes the snapshot; missing element identity also revokes/ignores. Verify empty-context (document-start) snapshots require the later read to still reach document start plus same element identity and unchanged barrier/serial. | untested |
+| Store corruption recovery | Close LNG; append bytes or flip a byte in `personal.dat` (keep `personal.key`). Start LNG: verify it does not crash, original is preserved as a uniquely named `personal.dat.corrupt[.N]` sibling per core contract, host starts from an empty usable store when the original path is gone, and next accepted event writes a fresh valid `personal.dat`. Because core `Recovered` does not report quarantine success, host checks that the original path no longer exists after `Recovered`; if it still exists (quarantine failed/ambiguous), host disables learning and must not overwrite it. For an unknown schema version verify `.unsupported-v{N}[.N]` quarantine; if quarantine fails (`quarantine: None`), host stays disabled rather than overwrite the original. | untested |
 | Key loss / wrong key | Close LNG; keep `personal.dat`, remove/replace `personal.key` with a newly generated key. Start LNG: verify `WrongKey` disables host personalization cleanly (no crash, no unkeyed fallback, no overwrite of `personal.dat`, no new saves/events). Restore the original key and restart: verify entries recover. Alternatively use tray **Reset learned corrections** to explicitly replace the unreadable store with an empty keyed store. Corrupt `personal.key` (not missing): verify clean disable without overwriting the corrupt key; remove/repair it manually to regenerate. | untested |
 | Key unavailability | Simulate missing/denied `LOCALAPPDATA` or DPAPI failure (e.g. restricted profile/ACL in a disposable VM). Verify personalization disables cleanly with no crash and no unkeyed store or plaintext key fallback. | untested |
-| DWORD toggle externally | Close LNG; set `HKCU\Software\LngPill\DisablePersonalization` DWORD to 1, restart: verify Learn unchecked and learning/lookup inactive while AutoCorrect still corrects. Set to 0 (or delete value), restart (or toggle via tray): verify learning reloads from disk. Set `AutoCorrect` to 0 while Learn remains allowed: verify learning is inactive despite `DisablePersonalization=0`. | untested |
+| DWORD toggle externally | Close LNG; set `HKCU\Software\LngPill\DisablePersonalization` DWORD to 1, restart: verify Learn unchecked and learning/lookup inactive while AutoCorrect still corrects. Set to 0 (or delete value), restart (or toggle via tray): verify learning reloads from disk. Set `AutoCorrect` to 0 while Learn remains allowed: verify learning is inactive and the Learn item is unchecked/greyed regardless of `DisablePersonalization=0`. | untested |
 
 ### Personalization limitations to record honestly
 
 - No live Windows verification has been run for this host slice; DPAPI,
-  `BCryptGenRandom`, `MoveFileExW` atomic replacement, tray toggles, and real
-  app feedback capture are covered only by compile checks and pure tests.
+  `BCryptGenRandom`, `MoveFileExW` atomic replacement, tray toggles, UIA
+  runtime-id extraction, and real app feedback capture are covered only by
+  compile checks (`cfg(windows)` excluded from Linux pure tests) and pure
+  tests.
 - **Engine wiring is deferred**: `personal_host::bias_for` (and pure
   `bias_from_store`) are implemented and tested, but `crates/lng-core` engine
   scoring does not yet call personalization. Learned events are persisted and
@@ -263,17 +276,29 @@ data behind on a shared machine: use **Reset learned corrections** and remove
   candidate correction output. Remaining wiring: engine accepts/applies an
   `Option<f64>`/`PersonalBias` after all hard safety guards, and `auto_edit`
   supplies direction, typed token, candidate, and bounded context bucket.
+- Field identity uses the focused UIA element's hashed integer runtime id.
+  If a provider fails/returns a malformed runtime id (direct or via the
+  RuntimeId property), capture is skipped and observations revoke/ignore
+  feedback: fail closed, so such surfaces do not learn. Field/window changes
+  revoke the snapshot rather than carrying it across focus changes.
 - Feedback snapshot (`context_tail` up to 160 chars, typed/output tokens,
-  surface hashes, timestamps, flags) lives only in process memory; it is
-  consumed/revoked on the next same-surface check, manual verified edit,
-  failed readback, disable, reset, or exit. It is never written to the store
-  or logs, but process memory is not zeroized beyond normal drop.
+  surface hashes, element hash, timestamps, flags) lives only in process
+  memory; it is consumed/revoked on the next same-surface check, manual
+  verified edit, failed readback, field/window change, disable, reset, or
+  exit. It is never written to the store or logs, but process memory is not
+  zeroized beyond normal drop.
 - Paste/injection detection is hook-based (`Ctrl+V`, `Shift+Insert`, non-LNG
-  injected keydowns via a lock-free barrier). Menu-initiated paste with no
-  keyboard event and other apps typing/injecting without key events cannot be
-  distinguished from ordinary user typing; matching remains conservative
-  (changed prefix, extra tokens, ambiguity, over-long text, and >120 s age are
-  ignored).
+  injected keydowns via a lock-free barrier) and the barrier epoch is captured
+  before write/readback. Menu-initiated paste with no keyboard event and other
+  apps typing/injecting without key events cannot be distinguished from
+  ordinary user typing; matching remains conservative (changed prefix, extra
+  tokens, ambiguity, over-long text, and >120 s age are ignored).
+- Corruption quarantine limitation: core `LoadStatus::Recovered` does not
+  report whether `.corrupt[.N]` quarantine succeeded. The host conservatively
+  checks that the original `personal.dat` path is absent after `Recovered`
+  and disables learning if it still exists, without changing core. This path
+  check cannot eliminate a hypothetical race where another process recreates
+  the file between load and check; no core API change is made without review.
 - Recovery from `WrongKey` requires restoring the original key and restarting,
   or the explicit tray reset (which overwrites the unreadable store). A corrupt
   key file is intentionally not overwritten: remove/repair it manually.

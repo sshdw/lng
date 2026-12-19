@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW,
     LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-    HCURSOR, HICON, HMENU, ICONINFO, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR,
+    HCURSOR, HICON, HMENU, ICONINFO, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WNDCLASSW, WNDCLASS_STYLES,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
@@ -350,8 +350,10 @@ unsafe fn open_menu(session: *mut Session, x: i32, y: i32) {
                 }
             }
             CMD_PERSONAL => {
-                let enabled = crate::personal_host::learning_enabled_preference();
-                let _ = crate::personal_host::set_learning_enabled(!enabled);
+                if crate::glass::preference(crate::glass::AUTO) == 1 {
+                    let enabled = crate::personal_host::learning_enabled_preference();
+                    let _ = crate::personal_host::set_learning_enabled(!enabled);
+                }
             }
             CMD_RESET_PERSONAL => crate::personal_host::reset_learning(),
             CMD_GLASS => {
@@ -371,13 +373,18 @@ unsafe fn fill_menu(menu: HMENU) -> bool {
     unsafe {
         let selected=crate::glass::preference(crate::glass::PALETTE);
         let flags=|checked| if checked {MF_STRING | MF_CHECKED} else {MF_STRING};
+        let personal_flags = if crate::glass::preference(crate::glass::AUTO) != 1 {
+            MF_STRING | MF_GRAYED
+        } else {
+            flags(crate::personal_host::learning_effective())
+        };
         for (index,name) in [w!("Glacier"),w!("Jade"),w!("Iris"),w!("Windows accent")].into_iter().enumerate(){
             if AppendMenuW(menu,flags(selected==index as u32),CMD_COLOR+index,name).is_err(){return false}
         }
         if AppendMenuW(menu,flags(crate::glass::preference(crate::glass::FLAT)!=1),CMD_GLASS,w!("Glass refraction")).is_err()
             || AppendMenuW(menu,MF_SEPARATOR,0,PCWSTR::null()).is_err()
             || AppendMenuW(menu,flags(crate::glass::preference(crate::glass::AUTO)==1),CMD_AUTO,w!("Auto-correct EN ↔ RU across apps")).is_err()
-            || AppendMenuW(menu,flags(crate::personal_host::learning_enabled_preference()),CMD_PERSONAL,w!("Learn my corrections locally")).is_err()
+            || AppendMenuW(menu,personal_flags,CMD_PERSONAL,w!("Learn my corrections locally")).is_err()
             || AppendMenuW(menu,MF_STRING,CMD_RESET_PERSONAL,w!("Reset learned corrections")).is_err()
             || AppendMenuW(menu,MF_STRING,CMD_PRACTICE,w!("Typing test…")).is_err()
             || AppendMenuW(menu,MF_SEPARATOR,0,PCWSTR::null()).is_err(){return false}

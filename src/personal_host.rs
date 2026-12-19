@@ -96,8 +96,7 @@ pub(crate) fn bucket_for_context(context: &str) -> ContextBucket {
     }
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
         hash ^= byte as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -105,24 +104,57 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Transient surface/field identity. Raw class/process strings are hashed
-/// and never retained in the feedback snapshot.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_update(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+const MAX_ELEMENT_ID_PARTS: usize = 64;
+
+/// Hash a bounded non-text UIA element identity (for example the integer
+/// runtime-id array) to an opaque fingerprint. Empty, oversized, or malformed
+/// arrays return `None` so the host fails closed instead of learning without
+/// a field identity.
+pub(crate) fn element_hash_from_values(values: &[i64]) -> Option<u64> {
+    if values.is_empty() || values.len() > MAX_ELEMENT_ID_PARTS {
+        return None;
+    }
+    let mut hash = fnv1a64_update(0xcbf2_9ce4_8422_2325, b"LNGv10.uia.element-id.v1");
+    hash = fnv1a64_update(hash, &(values.len() as u32).to_le_bytes());
+    for value in values {
+        hash = fnv1a64_update(hash, &value.to_le_bytes());
+    }
+    Some(hash)
+}
+
+/// True only when both AutoCorrect and the local-learning preference allow
+/// personalization (D7: missing/0 DisablePersonalization means allowed).
+pub(crate) fn effective_learning(auto_correct: bool, disable_personalization: bool) -> bool {
+    auto_correct && !disable_personalization
+}
+
+/// Transient surface/field identity. Raw class/process strings and raw UIA
+/// element properties are hashed and never retained in the feedback snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SurfaceId {
     pub root: usize,
     pub input: usize,
     pub class_hash: u64,
     pub process_hash: u64,
+    /// Focused UIA element fingerprint (hashed runtime id). `None` means the
+    /// field identity was unavailable and no learning is allowed.
+    pub element_hash: Option<u64>,
 }
 
-/// Build a bounded component identity from HWNDs and bounded class/process
-/// strings already normalized by `edit_guard::SurfaceKey`.
+/// Build a bounded component identity from HWNDs, bounded class/process
+/// strings already normalized by `edit_guard::SurfaceKey`, and an optional
+/// opaque UIA element fingerprint.
 pub(crate) fn surface_id(
     root: usize,
     input: usize,
     root_class: &str,
     input_class: &str,
     process: &str,
+    element_hash: Option<u64>,
 ) -> SurfaceId {
     let mut class_bytes = Vec::with_capacity(root_class.len() + input_class.len() + 1);
     class_bytes.extend_from_slice(root_class.as_bytes());
@@ -133,6 +165,7 @@ pub(crate) fn surface_id(
         input,
         class_hash: fnv1a64(&class_bytes),
         process_hash: fnv1a64(process.as_bytes()),
+        element_hash,
     }
 }
 
@@ -233,6 +266,12 @@ pub(crate) fn capture_snapshot(request: &CaptureRequest<'_>) -> Option<FeedbackS
         || request.command_or_code
         || request.lng_injected
     {
+        return None;
+    }
+    // Field identity is mandatory: without a stable focused-element hash a
+    // different field sharing the same HWND could be mistaken for the
+    // previous field. Fail closed and do not capture.
+    if request.surface.element_hash.is_none() {
         return None;
     }
     if !valid_snapshot_token(request.typed) || !valid_snapshot_token(request.output) {
@@ -429,12 +468,24 @@ fn anchor_remainders<'a>(snapshot: &FeedbackSnapshot, context: &'a str) -> Vec<&
 }
 
 fn match_feedback(snapshot: &FeedbackSnapshot, obs: &FeedbackObservation<'_>) -> FeedbackVerdict {
+    // Defensive fail-closed check (evaluate_feedback already revokes on these).
+    if snapshot.surface.element_hash.is_none()
+        || obs.surface.element_hash.is_none()
+        || snapshot.surface.element_hash != obs.surface.element_hash
+        || snapshot.surface != obs.surface
+    {
+        return FeedbackVerdict::Ignore;
+    }
     if obs.context.chars().count() > FEEDBACK_MAX_OBSERVATION_CONTEXT_CHARS {
         return FeedbackVerdict::Ignore;
     }
     if obs.word.chars().count() > FEEDBACK_MAX_SNAPSHOT_TOKEN_CHARS {
         return FeedbackVerdict::Ignore;
     }
+    // An empty stored context is only ever captured at document start. It is
+    // safe to anchor at the start of the later bounded read because the check
+    // must also satisfy element/surface identity, a newer serial, an unchanged
+    // paste barrier, staleness, and explicit-user-edit rules.
     if snapshot.context_tail.is_empty() && !obs.at_doc_start {
         return FeedbackVerdict::Ignore;
     }
@@ -482,10 +533,14 @@ pub(crate) fn evaluate_feedback(
         snapshot.state = FeedbackState::Revoked;
         return FeedbackVerdict::Ignore;
     }
-    // A check on another surface/field is not evidence either way; the host
-    // keeps the snapshot (unless stale) so returning to the field can still
-    // be evaluated.
+    // Missing element identity or a different surface/field (including a
+    // different element sharing an HWND) revokes the snapshot conservatively.
+    if snapshot.surface.element_hash.is_none() || obs.surface.element_hash.is_none() {
+        snapshot.state = FeedbackState::Revoked;
+        return FeedbackVerdict::Ignore;
+    }
     if obs.surface != snapshot.surface {
+        snapshot.state = FeedbackState::Revoked;
         return FeedbackVerdict::Ignore;
     }
     if obs.check_serial <= snapshot.serial_after_edit {
@@ -588,6 +643,15 @@ mod host {
         BCryptGenRandom, CryptProtectData, CryptUnprotectData, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
+    use windows::Win32::System::Com::SAFEARRAY;
+    use windows::Win32::System::Ole::{
+        SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
+        SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype,
+    };
+    use windows::Win32::System::Variant::{
+        VariantClear, VARIANT, VT_ARRAY, VT_I4, VT_I8, VT_INT, VT_UI4, VT_UI8, VT_UINT, VT_VARIANT,
+    };
+    use windows::Win32::UI::Accessibility::{IUIAutomationElement, UIA_RuntimeIdPropertyId};
 
     use crate::glass;
 
@@ -650,8 +714,142 @@ mod host {
     fn preference_enabled() -> bool {
         // D7: enabled only while AutoCorrect is enabled and the host did not
         // explicitly disable local learning. Missing DWORD = 0 = enabled.
-        glass::preference(glass::AUTO) == 1
-            && glass::preference(DISABLE_PERSONALIZATION) != 1
+        effective_learning(
+            glass::preference(glass::AUTO) == 1,
+            glass::preference(DISABLE_PERSONALIZATION) != 1,
+        )
+    }
+
+    /// Effective learning state for the tray checkbox: checked only when
+    /// AutoCorrect is on and `DisablePersonalization` is not 1.
+    pub(crate) fn learning_effective() -> bool {
+        preference_enabled()
+    }
+
+    fn elem_variant_i64(var: &VARIANT) -> Option<i64> {
+        let inner = unsafe { &*var.Anonymous.Anonymous };
+        let vt = inner.vt.0;
+        if vt == VT_I4.0 || vt == VT_INT.0 {
+            Some(unsafe { inner.Anonymous.lVal } as i64)
+        } else if vt == VT_UI4.0 || vt == VT_UINT.0 {
+            Some(unsafe { inner.Anonymous.ulVal } as i64)
+        } else if vt == VT_I8.0 || vt == VT_UI8.0 {
+            Some(unsafe { inner.Anonymous.llVal })
+        } else {
+            None
+        }
+    }
+
+    unsafe fn runtime_values_from_safearray(psa: *const SAFEARRAY) -> Option<Vec<i64>> {
+        if psa.is_null() || unsafe { SafeArrayGetDim(psa) } != 1 {
+            return None;
+        }
+        let lb = unsafe { SafeArrayGetLBound(psa, 1) }.ok()?;
+        let ub = unsafe { SafeArrayGetUBound(psa, 1) }.ok()?;
+        if ub < lb {
+            return None;
+        }
+        let count = (ub as i64)
+            .checked_sub(lb as i64)?
+            .checked_add(1)
+            .and_then(|n| usize::try_from(n).ok())?;
+        if count == 0 || count > MAX_ELEMENT_ID_PARTS {
+            return None;
+        }
+        let elem_size = unsafe { SafeArrayGetElemsize(psa) } as usize;
+        let base_vt = unsafe { SafeArrayGetVartype(psa) }
+            .ok()
+            .map(|vt| vt.0 & !VT_ARRAY.0);
+        // If the SAFEARRAY lacks a vartype flag, fall back to element size:
+        // 4/8-byte integers or a VARIANT array only; anything else fails shut.
+        let as_i4 = matches!(base_vt, Some(v) if v == VT_I4.0 || v == VT_INT.0)
+            || (base_vt.is_none() && elem_size == 4);
+        let as_ui4 = matches!(base_vt, Some(v) if v == VT_UI4.0 || v == VT_UINT.0);
+        let as_i8 = matches!(base_vt, Some(v) if v == VT_I8.0 || v == VT_UI8.0)
+            || (base_vt.is_none() && elem_size == 8);
+        let as_variant = matches!(base_vt, Some(v) if v == VT_VARIANT.0)
+            || (base_vt.is_none() && elem_size == std::mem::size_of::<VARIANT>());
+        if !(as_i4 || as_ui4 || as_i8 || as_variant) {
+            return None;
+        }
+        let mut values = Vec::with_capacity(count);
+        for offset in 0..count {
+            let index = lb.checked_add(i32::try_from(offset).ok()?)?;
+            if as_i4 {
+                let mut raw = [0u8; 4];
+                unsafe {
+                    SafeArrayGetElement(psa, &index, raw.as_mut_ptr() as *mut std::ffi::c_void)
+                        .ok()?;
+                }
+                values.push(i32::from_le_bytes(raw) as i64);
+            } else if as_ui4 {
+                let mut raw = [0u8; 4];
+                unsafe {
+                    SafeArrayGetElement(psa, &index, raw.as_mut_ptr() as *mut std::ffi::c_void)
+                        .ok()?;
+                }
+                values.push(u32::from_le_bytes(raw) as i64);
+            } else if as_i8 {
+                let mut raw = [0u8; 8];
+                unsafe {
+                    SafeArrayGetElement(psa, &index, raw.as_mut_ptr() as *mut std::ffi::c_void)
+                        .ok()?;
+                }
+                values.push(i64::from_le_bytes(raw));
+            } else {
+                let mut var = VARIANT::default();
+                let got = unsafe {
+                    SafeArrayGetElement(
+                        psa,
+                        &index,
+                        &mut var as *mut VARIANT as *mut std::ffi::c_void,
+                    )
+                };
+                if got.is_err() {
+                    let _ = unsafe { VariantClear(&mut var) };
+                    return None;
+                }
+                let value = elem_variant_i64(&var);
+                let _ = unsafe { VariantClear(&mut var) };
+                values.push(value?);
+            }
+        }
+        Some(values)
+    }
+
+    fn runtime_hash_from_property(element: &IUIAutomationElement) -> Option<u64> {
+        let mut var = unsafe { element.GetCurrentPropertyValue(UIA_RuntimeIdPropertyId) }.ok()?;
+        let (vt, psa) = unsafe {
+            let inner = &*var.Anonymous.Anonymous;
+            (inner.vt.0 & VT_ARRAY.0, inner.Anonymous.parray)
+        };
+        let hash = if vt != 0 && !psa.is_null() {
+            unsafe { runtime_values_from_safearray(psa) }
+                .and_then(|values| element_hash_from_values(&values))
+        } else {
+            None
+        };
+        let _ = unsafe { VariantClear(&mut var) };
+        hash
+    }
+
+    /// Stable opaque fingerprint of the focused UIA element (field identity).
+    /// Uses the integer UIA runtime id (hashed, never retained raw) with a
+    /// property fallback. Returns `None` on unsupported/malformed identities
+    /// so callers fail closed and do not learn.
+    pub(crate) fn uia_element_hash(element: &IUIAutomationElement) -> Option<u64> {
+        let direct = unsafe {
+            match element.GetRuntimeId() {
+                Ok(psa) if !psa.is_null() => {
+                    let parsed = runtime_values_from_safearray(psa)
+                        .and_then(|values| element_hash_from_values(&values));
+                    let _ = SafeArrayDestroy(psa);
+                    parsed
+                }
+                _ => None,
+            }
+        };
+        direct.or_else(|| runtime_hash_from_property(element))
     }
 
     fn current_unix_days() -> u32 {
@@ -894,8 +1092,18 @@ mod host {
         let (store, status) = PersonalStore::load_or_recover(key, &data_path);
         match status {
             LoadStatus::Fresh | LoadStatus::Loaded(_) => set_loaded_store(host, store),
-            // Core already quarantined the bad file and returned an empty store.
-            LoadStatus::Recovered(_) => set_loaded_store(host, store),
+            // Core preserved a corrupt file under `.corrupt[.N]` and returned
+            // an empty store. `Recovered` cannot report quarantine failure, so
+            // verify the original path is gone: if it still exists, fail
+            // closed rather than overwrite it on a later save.
+            LoadStatus::Recovered(_) => {
+                if data_path.exists() {
+                    clear_memory(host);
+                    host.blocked = Some(BlockKind::IoError);
+                } else {
+                    set_loaded_store(host, store);
+                }
+            }
             LoadStatus::UnsupportedVersion { quarantine, .. } => {
                 if quarantine.is_some() {
                     set_loaded_store(host, store);
@@ -1044,10 +1252,17 @@ mod host {
         automatic: bool,
         serial_after_edit: usize,
         at_ms: u64,
+        paste_epoch: u64,
     ) {
         let active = automatic && host_is_active();
-        let epoch = current_paste_epoch();
         if !active {
+            revoke_feedback();
+            return;
+        }
+        // The caller captured `paste_epoch` before the write/readback. If the
+        // lock-free barrier changed since then (paste/injection/disable/reset
+        // during readback), do not install a snapshot.
+        if current_paste_epoch() != paste_epoch {
             revoke_feedback();
             return;
         }
@@ -1060,15 +1275,14 @@ mod host {
             automatic,
             at_ms,
             serial_after_edit,
-            paste_epoch: epoch,
+            paste_epoch,
             surface_admitted: true,
             sensitive_surface: false,
             command_or_code: false,
             lng_injected: false,
         });
-        match FEEDBACK.lock() {
-            Ok(mut slot) => *slot = snapshot,
-            Err(_) => {}
+        if let Ok(mut slot) = FEEDBACK.lock() {
+            *slot = snapshot;
         }
     }
 
@@ -1106,10 +1320,13 @@ mod host {
             let Some(current) = slot.as_ref() else {
                 return;
             };
-            if current.surface != *surface {
-                if snapshot_stale(current, at_ms) {
-                    *slot = None;
-                }
+            // Field/element changes sharing an HWND, or missing element
+            // identity, revoke the snapshot instead of carrying it across.
+            if current.surface.element_hash.is_none()
+                || surface.element_hash.is_none()
+                || current.surface != *surface
+            {
+                *slot = None;
                 return;
             }
             slot.take()
@@ -1216,8 +1433,8 @@ mod host {
 
 #[cfg(windows)]
 pub(crate) use host::{
-    capture_verified_edit, learning_enabled_preference, observe_check, refresh, reset_learning,
-    set_learning_enabled, startup, CheckFlags,
+    capture_verified_edit, learning_effective, learning_enabled_preference, observe_check, refresh,
+    reset_learning, set_learning_enabled, startup, uia_element_hash, CheckFlags,
 };
 // Host lookup is implemented and unit-tested; engine wiring to call `bias_for`
 // is the only deferred piece, so silence only its unused re-export here.
@@ -1233,8 +1450,19 @@ mod tests {
         RecordOutcome,
     };
 
+    fn test_surface_with(input: usize, element_hash: Option<u64>) -> SurfaceId {
+        surface_id(
+            0x100,
+            input,
+            "chromewidgetwin",
+            "chrome_renderwidgethost",
+            "chrome.exe",
+            element_hash,
+        )
+    }
+
     fn test_surface(input: usize) -> SurfaceId {
-        surface_id(0x100, input, "chromewidgetwin", "chrome_renderwidgethost", "chrome.exe")
+        test_surface_with(input, Some(0xE1))
     }
 
     fn request<'a>(
@@ -1325,15 +1553,49 @@ mod tests {
     }
 
     #[test]
-    fn surface_identity_uses_hwnds_and_class_process_hashes() {
+    fn surface_identity_uses_hwnds_hashes_and_element_identity() {
         let base = test_surface(7);
         assert_eq!(base, test_surface(7));
         assert_ne!(base, test_surface(8));
-        let other_class = surface_id(0x100, 7, "other", "chrome_renderwidgethost", "chrome.exe");
+        let other_class = surface_id(
+            0x100,
+            7,
+            "other",
+            "chrome_renderwidgethost",
+            "chrome.exe",
+            Some(0xE1),
+        );
         assert_ne!(base.class_hash, other_class.class_hash);
-        let other_process = surface_id(0x100, 7, "chromewidgetwin", "chrome_renderwidgethost", "msedge.exe");
+        let other_process = surface_id(
+            0x100,
+            7,
+            "chromewidgetwin",
+            "chrome_renderwidgethost",
+            "msedge.exe",
+            Some(0xE1),
+        );
         assert_ne!(base.process_hash, other_process.process_hash);
         assert_ne!(base, other_process);
+        let other_field = test_surface_with(7, Some(0xE2));
+        assert_ne!(base, other_field);
+        assert_eq!(base.root, other_field.root);
+        assert_eq!(base.input, other_field.input);
+        assert_ne!(base.element_hash, other_field.element_hash);
+        let from_values = element_hash_from_values(&[42, 100, 7]).unwrap();
+        assert_eq!(from_values, element_hash_from_values(&[42, 100, 7]).unwrap());
+        assert_ne!(from_values, element_hash_from_values(&[42, 100, 8]).unwrap());
+        let hashed_surface = test_surface_with(7, Some(from_values));
+        assert_eq!(hashed_surface.element_hash, Some(from_values));
+        assert_eq!(element_hash_from_values(&[]), None);
+        assert_eq!(element_hash_from_values(&vec![1; 65]), None);
+    }
+
+    #[test]
+    fn effective_learning_requires_autocorrect_and_not_disabled() {
+        assert!(effective_learning(true, false));
+        assert!(!effective_learning(true, true));
+        assert!(!effective_learning(false, false));
+        assert!(!effective_learning(false, true));
     }
 
     #[test]
@@ -1349,6 +1611,7 @@ mod tests {
             |r: &mut CaptureRequest<'_>| r.lng_injected = true,
             |r: &mut CaptureRequest<'_>| r.typed = "",
             |r: &mut CaptureRequest<'_>| r.output = "two words",
+            |r: &mut CaptureRequest<'_>| r.surface.element_hash = None,
         ] {
             let mut req = request(surface, "I know ", "ghbdtn", "привет");
             mutate(&mut req);
@@ -1577,11 +1840,78 @@ mod tests {
     }
 
     #[test]
-    fn surface_change_keeps_snapshot_pending_for_return() {
+    fn surface_or_field_change_ignored_and_snapshot_revoked() {
+        // Regression: two empty fields sharing one HWND (Chrome/Electron).
+        // Field A doc-start edit ghbdtn -> привет; user clicks field B in the
+        // same HWND and types hello. The different UIA element identity must
+        // not be classified as a correction/reversion.
+        let field_a = test_surface_with(7, Some(0xA1));
+        let field_b = test_surface_with(7, Some(0xB2));
+        let mut snap =
+            capture_snapshot(&request(field_a, "", "ghbdtn", "привет")).unwrap();
+        let mut obs = observation(field_b, "", "hello");
+        obs.at_doc_start = true;
+        assert_eq!(evaluate_feedback(&mut snap, &obs), FeedbackVerdict::Ignore);
+        assert_eq!(snap.state, FeedbackState::Revoked);
+        let obs_again = observation(field_a, "", "hello");
+        assert_eq!(
+            evaluate_feedback(&mut snap, &obs_again),
+            FeedbackVerdict::Ignore
+        );
+
+        // Same HWND/other non-empty context field also fails closed.
+        let mut snap = snapshot();
+        let obs = observation(test_surface_with(7, Some(0xB2)), "I know ", "пока");
+        assert_eq!(evaluate_feedback(&mut snap, &obs), FeedbackVerdict::Ignore);
+        assert_eq!(snap.state, FeedbackState::Revoked);
+
+        // Different window/input is also revoked rather than carried over.
         let mut snap = snapshot();
         let obs = observation(test_surface(8), "I know ", "ghbdtn");
         assert_eq!(evaluate_feedback(&mut snap, &obs), FeedbackVerdict::Ignore);
-        assert_eq!(snap.state, FeedbackState::Pending);
+        assert_eq!(snap.state, FeedbackState::Revoked);
+
+        // Same element identity still works.
+        let mut snap = snapshot();
+        let obs = observation(test_surface(7), "I know ", "ghbdtn");
+        assert_eq!(evaluate_feedback(&mut snap, &obs), FeedbackVerdict::Reversion);
+        assert_eq!(snap.state, FeedbackState::Consumed);
+    }
+
+    #[test]
+    fn missing_element_identity_fails_closed() {
+        let no_identity = test_surface_with(7, None);
+        assert!(capture_snapshot(&request(no_identity, "", "ghbdtn", "привет")).is_none());
+
+        // A snapshot whose element identity is missing is inert.
+        let mut snap = snapshot();
+        snap.surface.element_hash = None;
+        let obs = observation(test_surface(7), "I know ", "ghbdtn");
+        assert_eq!(evaluate_feedback(&mut snap, &obs), FeedbackVerdict::Ignore);
+        assert_eq!(snap.state, FeedbackState::Revoked);
+
+        // An observation whose element identity is missing fails closed even
+        // if the snapshot identity exists.
+        let mut snap = snapshot();
+        let mut obs = observation(test_surface(7), "I know ", "ghbdtn");
+        obs.surface.element_hash = None;
+        assert_eq!(evaluate_feedback(&mut snap, &obs), FeedbackVerdict::Ignore);
+        assert_eq!(snap.state, FeedbackState::Revoked);
+    }
+
+    #[test]
+    fn barrier_epoch_captured_before_write_mismatch_is_ignored() {
+        // A paste/injection barrier bump between the pre-write capture epoch
+        // and the later check makes the snapshot epoch differ from the
+        // observation epoch, so no evidence is produced.
+        let mut snap = snapshot();
+        assert_eq!(snap.paste_epoch, 0);
+        let mut obs = observation(test_surface(7), "I know ", "ghbdtn");
+        obs.paste_epoch = 1;
+        assert_eq!(evaluate_feedback(&mut snap, &obs), FeedbackVerdict::Ignore);
+        assert_eq!(snap.state, FeedbackState::Revoked);
+
+        let mut snap = snapshot();
         let obs = observation(test_surface(7), "I know ", "ghbdtn");
         assert_eq!(evaluate_feedback(&mut snap, &obs), FeedbackVerdict::Reversion);
     }

@@ -8,6 +8,7 @@ pub mod context;
 pub mod engine;
 pub mod kazakh;
 pub mod layout;
+pub mod personal;
 pub mod score;
 pub mod tables;
 pub mod translit;

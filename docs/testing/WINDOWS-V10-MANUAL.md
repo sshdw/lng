@@ -238,7 +238,7 @@ Host files and preferences:
 
 | Check | Status | Notes |
 | --- | --- | --- |
-| Pure feedback/custody helpers (stamp/day monotonicity, two-stamp atomicity/exhaustion, reversion, correction Keep+Prefer dual-record and skip-Prefer collision flow, unchanged/next-word, changed prefix, sliding bounded context, injected/pasted/stale/disabled, same-HWND different element identity, missing element identity, barrier epoch mismatch, sensitive/forbidden flags, duplicate stamp, injective canonical typed keys for layout punctuation tokens (``to` ``, `ghbdtn;`, `k.,k.`, `cgfcb,j`), script-validated candidate keys, 32-char bounds, real capture->observe->record->bias->engine flow, rejected internal/code/identifier/mixed-script tokens, full 512-entry mutex-wrapped lookup performance, redacted debug/no raw tokens in encoded store, real bias mapping, effective preference gate) | simulated | 35 tests in `src/personal_host.rs`; run on Linux with `rustc --test src/personal_host.rs --extern lng_core=<liblng_core.rlib>`. This standalone build includes only the pure section; the `#[cfg(windows)]` host section (DPAPI, UIA runtime-id extraction, tray/registry) is excluded and covered by Windows-target compile only. |
+| Pure feedback/custody helpers (stamp/day monotonicity, two-stamp atomicity/exhaustion, reversion, correction Keep+Prefer dual-record and skip-Prefer collision flow, unchanged/next-word, changed prefix, sliding bounded context, injected/pasted/stale/disabled, same-HWND different element identity, missing element identity, barrier epoch mismatch, sensitive/forbidden flags, duplicate stamp, injective canonical typed keys for layout punctuation tokens (``to` ``, `ghbdtn;`, `k.,k.`, `cgfcb,j`) and non-layout sentence suffixes (`ghbdtn!`/`?`/`…`/`—`), dotted-hostname rejection, script-validated candidate keys, 32-char bounds, real capture->observe->record->bias->engine flow, rejected internal/code/identifier/mixed-script tokens, full 512-entry mutex-wrapped lookup performance, redacted debug/no raw tokens in encoded store, real bias mapping, effective preference gate) | simulated | 36 tests in `src/personal_host.rs`; run on Linux with `rustc --test src/personal_host.rs --extern lng_core=<liblng_core.rlib>`. This standalone build includes only the pure section; the `#[cfg(windows)]` host section (DPAPI, UIA runtime-id extraction, tray/registry) is excluded and covered by Windows-target compile only. |
 | Windows-target typecheck including tests and non-test | simulated (compile only) | `cargo check --locked --target x86_64-pc-windows-msvc [--tests]`; compiles the `cfg(windows)` host/key/UIA code but does not link or run it; no runtime proof of DPAPI/UIA behavior |
 | Live DPAPI/key custody, tray toggles, store persistence, feedback capture in real apps | blocked | Requires interactive Windows 10 1809+/11 x64 desktop |
 
@@ -288,9 +288,15 @@ data behind on a shared machine: use **Reset learned corrections** and remove
 - **Canonical host keys and Prefer reverse-key semantics**: host learning
   stores only canonical Cyrillic letters-only keys (a `я`-tagged typed key or
   a target-language candidate key; no raw tokens persisted/logged). ToRu typed
-  keys map every physical layout key, including punctuation keys (`;`, `'`,
-  `,`, `.`, `` ` ``, `[`, `]`), so they are injective and support
-  punctuation-key words (``to` ``, `k.,k.`, `cgfcb,j`). Prefer evidence derives
+  keys first trim only outer non-layout sentence punctuation/quote/whitespace
+  wrappers (`! ? … — –`, curly quotes, etc. — never layout keys such as
+  `. , ; '` backtick `[ ] : < >`, which map to letters), then map every physical
+  layout key, so `ghbdtn!`/`ghbdtn?`/`ghbdtn…`/`ghbdtn—` share `ghbdtn`'s key
+  while punctuation-key words (``to` ``, `k.,k.`, `cgfcb,j`, `ghbdtn;`,
+  `ghbdtn.`) remain injective and learnable. Dotted ASCII hostname shapes
+  such as `ghbdtn.com` are rejected as host defense-in-depth; other
+  identifier/code shapes rely on the canonical key rules and engine guards.
+  Prefer evidence derives
   its typed key by reverse physical layout mapping the corrected target
   candidate; if reverse mapping fails, the candidate script does not match the
   direction, the result exceeds the 32-char core limit (including the tag), or

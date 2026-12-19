@@ -222,6 +222,37 @@ fn trim_sentence_ws_wrappers(raw: &str) -> &str {
     raw.trim_matches(|c: char| c.is_whitespace() || TOKEN_TRIM_PUNCT.contains(&c))
 }
 
+/// Trim only outer real sentence punctuation/quote/whitespace wrappers that
+/// are NOT ToRu layout keys. Layout punctuation keys (`. , ; ' ` [ ] : < > "`)
+/// map to letters and are preserved so typed keys stay injective.
+fn trim_non_layout_ru_wrappers(raw: &str) -> &str {
+    raw.trim_matches(|c: char| {
+        (c.is_whitespace() || TOKEN_TRIM_PUNCT.contains(&c))
+            && lng_core::layout::map_char(c, Direction::ToRu).is_none()
+    })
+}
+
+/// Defense-in-depth host rejection for obvious dotted ASCII hostname shapes
+/// (e.g. `ghbdtn.com`). Such a token is technically a layout-key sequence,
+/// so without this check it could be captured as a typed key. Other
+/// code/identifier forms are still rejected by the canonical key rules and
+/// engine guards remain the primary protection.
+fn looks_like_dotted_hostname(raw: &str) -> bool {
+    if !raw.contains('.') {
+        return false;
+    }
+    let mut labels = 0usize;
+    let mut any_alpha = false;
+    for label in raw.split('.') {
+        if label.is_empty() || !label.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
+        any_alpha |= label.chars().any(|c| c.is_ascii_alphabetic());
+        labels += 1;
+    }
+    labels >= 2 && any_alpha
+}
+
 fn tagged_typed_key(mapped: &str) -> Option<String> {
     let lowered = mapped.to_lowercase();
     let count = lowered.chars().count();
@@ -258,12 +289,14 @@ pub(crate) fn candidate_key(direction: Direction, raw: &str) -> Option<String> {
 
 /// Canonical, injective typed-group key for learning and lookup.
 ///
-/// * ToRu: lowercase the full raw source token and map every layout key
-///   (including punctuation keys such as `.`, `,`, `;`, `'`, `` ` ``, `[`, `]`)
-///   through `layout::map_string` to Cyrillic target letters, then prefix the
-///   domain tag. Thus `to``, `to`, `ghbdtn;`, `ghbdtn`, `k.,k.` and
-///   `cgfcb,j` all produce distinct keys and punctuation-key words remain
-///   learnable.
+/// * ToRu: lowercase the full raw source token, trim only outer non-layout
+///   sentence punctuation/quote wrappers (e.g. `! ? … — –`, never layout keys
+///   such as `. , ; ' ` [ ] : < >`), then map every layout key through
+///   `layout::map_string` to Cyrillic target letters and prefix the domain
+///   tag. Thus `to``, `to`, `ghbdtn;`, `ghbdtn`, `ghbdtn.`, `k.,k.` and
+///   `cgfcb,j` all produce distinct keys while `ghbdtn!`/`ghbdtn?`/`ghbdtn…`/
+///   `ghbdtn—` share `ghbdtn`'s canonical key. Dotted ASCII hostname shapes
+///   (`ghbdtn.com`) are rejected as defense-in-depth.
 /// * ToEn: raw source is Cyrillic; strip only real leading/trailing sentence
 ///   punctuation/quotes/brackets/whitespace wrappers (never Cyrillic letters),
 ///   normalize to letters-only, prefix the same domain tag.
@@ -273,10 +306,11 @@ pub(crate) fn typed_key(direction: Direction, raw: &str) -> Option<String> {
     match direction {
         Direction::ToRu => {
             let lowered = raw.to_lowercase();
-            if lowered.is_empty() {
+            let trimmed = trim_non_layout_ru_wrappers(&lowered);
+            if trimmed.is_empty() || looks_like_dotted_hostname(trimmed) {
                 return None;
             }
-            let mapped = lng_core::layout::map_string(&lowered, Direction::ToRu)?;
+            let mapped = lng_core::layout::map_string(trimmed, Direction::ToRu)?;
             tagged_typed_key(&mapped)
         }
         Direction::ToEn => {
@@ -2749,9 +2783,22 @@ mod tests {
         assert_ne!(typed_key(Direction::ToRu, "ghbdtn."), typed_key(Direction::ToRu, "ghbdtn"));
         assert_eq!(typed_key(Direction::ToRu, "k.,k.").as_deref(), Some("ялюблю"));
         assert_eq!(typed_key(Direction::ToRu, "cgfcb,j").as_deref(), Some("яспасибо"));
-        assert_eq!(typed_key(Direction::ToEn, "Привет!").as_deref(), Some("япривет"));
+        for suffix in ["!", "?", "…", "—", "–"] {
+            assert_eq!(
+                typed_key(Direction::ToRu, &format!("ghbdtn{suffix}")).as_deref(),
+                Some("япривет"),
+                "{suffix}"
+            );
+        }
+        assert_eq!(typed_key(Direction::ToRu, "«ghbdtn!»").as_deref(), Some("япривет"));
+        assert_eq!(typed_key(Direction::ToRu, "ghbdtn.com"), None);
+        assert_eq!(typed_key(Direction::ToRu, "www.ghbdtn"), None);
+        assert_eq!(typed_key(Direction::ToRu, "user.name"), None);
+        assert!(typed_key(Direction::ToRu, "ghbdtn;").is_some());
+        assert!(typed_key(Direction::ToRu, "ghbdtn.").is_some());
+        assert!(typed_key(Direction::ToEn, "Привет!").is_some());
         assert_eq!(typed_key(Direction::ToEn, "ghbdtn"), None);
-        for bad in ["", "!!!", "ghbdtn_var", "ghbdtn!", "αβγ"] {
+        for bad in ["", "!!!", "ghbdtn_var", "ghbdtn!/", "αβγ"] {
             assert_eq!(typed_key(Direction::ToRu, bad), None, "typed ToRu {bad:?}");
         }
         for key in [
@@ -3131,6 +3178,8 @@ mod tests {
         let surface = test_surface(7);
         for (typed, output) in [
             ("ghbdtn_var", "привет"),
+            ("ghbdtn.com", "привет"),
+            ("ghbdtn.com!", "привет"),
             ("ghbdtn42", "привет"),
             ("ghbdtnпривет", "привет"),
             ("ghbdtn", "привет_var"),
@@ -3148,6 +3197,7 @@ mod tests {
         let base = snapshot();
         for bad in [
             "ghbdtn_var",
+            "ghbdtn.com",
             "foo/bar",
             "ghbdtn42",
             "ghbdtnпривет",
@@ -3664,6 +3714,136 @@ mod tests {
         assert_eq!(outcome, FeedbackRecordOutcome::NoEvidence);
         assert_eq!(next, Some(9));
         assert_eq!(store.len(), before);
+    }
+
+
+    #[test]
+    fn sentence_suffix_tokens_capture_learn_and_drive_engine() {
+        use lng_core::personal::RecordOutcome;
+        use std::cell::Cell;
+        let dir = Direction::ToRu;
+        let day = 34;
+        let ru = "Я хочу сказать ";
+        let bucket = bucket_for_context(ru);
+        let surface = test_surface(7);
+
+        for suffix in ["!", "?", "…", "—"] {
+            let raw = format!("ghbdtn{suffix}");
+            let legacy = lng_core::decide_context(&raw, dir, ru, 0.0);
+            assert_eq!(legacy.action, lng_core::Action::Replace, "{raw}");
+            assert!(legacy.output.starts_with("привет"), "{raw}: {}", legacy.output);
+
+            let snap = capture_snapshot(&request(surface, ru, &raw, &legacy.output)).unwrap();
+            assert_eq!(snap.typed, tk(dir, "ghbdtn"));
+            assert_eq!(snap.output, "привет");
+
+            let mut s = snap.clone();
+            let after_output = format!("{ru}{} ", legacy.output);
+            let obs = observation(surface, &after_output, "world");
+            assert_eq!(evaluate_feedback(&mut s, &obs), FeedbackVerdict::NoChange);
+
+            // Reversion to the sentence-suffixed typed token learns Keep.
+            let mut store = PersonalStore::new(PersonalKey::new([0x24; 16]));
+            let mut next = Some(1u32);
+            for round in 0..2usize {
+                let mut obs_snap = snap.clone();
+                let verdict = evaluate_feedback(&mut obs_snap, &observation(surface, ru, &raw));
+                assert_eq!(verdict, FeedbackVerdict::Reversion, "{raw}");
+                let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+                assert_eq!(
+                    outcome,
+                    FeedbackRecordOutcome::Recorded {
+                        keep: RecordOutcome::Recorded {
+                            weight: round as u16 + 1
+                        },
+                        prefer: None,
+                    }
+                );
+            }
+            assert_eq!(next, Some(3));
+            assert_eq!(store.len(), 1);
+            let keep = bias_from_store(&store, dir, &raw, &legacy.output, bucket, day)
+                .expect("active Keep for suffixed token");
+            assert!((-1.2..=-0.8).contains(&keep));
+
+            // Correction to a different output records Keep + Prefer.
+            let mut store = PersonalStore::new(PersonalKey::new([0x25; 16]));
+            let mut next = Some(1u32);
+            for round in 0..2usize {
+                let mut obs_snap = snap.clone();
+                let verdict = evaluate_feedback(&mut obs_snap, &observation(surface, ru, "пока!"));
+                assert_eq!(
+                    verdict,
+                    FeedbackVerdict::Correction {
+                        token: "пока".to_string()
+                    }
+                );
+                let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+                assert_eq!(
+                    outcome,
+                    FeedbackRecordOutcome::Recorded {
+                        keep: RecordOutcome::Recorded {
+                            weight: round as u16 + 1
+                        },
+                        prefer: Some(RecordOutcome::Recorded {
+                            weight: round as u16 + 1
+                        }),
+                    }
+                );
+            }
+            assert_eq!(next, Some(5));
+            assert_eq!(store.len(), 2);
+            assert!(bias_from_store(&store, dir, &raw, &legacy.output, bucket, day).is_some());
+            assert!(bias_from_store(&store, dir, "gjrf", "пока", bucket, day).is_some());
+
+            let calls = Cell::new(0usize);
+            let personalized =
+                lng_core::decide_context_personal(&raw, dir, ru, 0.0, |candidate| {
+                    calls.set(calls.get() + 1);
+                    bias_from_store(&store, dir, &raw, candidate, bucket, day)
+                });
+            assert!(calls.get() > 0, "{raw}");
+            // High-margin ghbdtn conversion stays legacy even with active Keep.
+            assert_same_decision(&personalized, &legacy);
+        }
+
+        // Marginal engine token with non-layout suffix: active Keep suppresses
+        // the replacement through the real callback path.
+        for suffix in ["!", "?", "…", "—"] {
+            let raw = format!("ye{suffix}");
+            let legacy = lng_core::decide_context(&raw, dir, ru, 0.0);
+            assert_eq!(legacy.action, lng_core::Action::Replace, "{raw}");
+            let snap = capture_snapshot(&request(surface, ru, &raw, &legacy.output)).unwrap();
+            assert_eq!(snap.typed, tk(dir, "ye"));
+            assert_eq!(snap.output, "ну");
+            let mut store = PersonalStore::new(PersonalKey::new([0x26; 16]));
+            let mut next = Some(1u32);
+            for _ in 0..2 {
+                let mut obs_snap = snap.clone();
+                let verdict = evaluate_feedback(&mut obs_snap, &observation(surface, ru, &raw));
+                assert_eq!(verdict, FeedbackVerdict::Reversion);
+                let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+                assert!(outcome.recorded());
+            }
+            let suppressed =
+                lng_core::decide_context_personal(&raw, dir, ru, 0.0, |candidate| {
+                    bias_from_store(&store, dir, &raw, candidate, bucket, day)
+                });
+            assert_eq!(suppressed.action, lng_core::Action::Keep, "{raw}");
+            assert_eq!(suppressed.reason, "personal_keep_preference");
+            assert_eq!(suppressed.output, raw);
+        }
+
+        // Layout punctuation keys remain distinct and learnable.
+        assert_ne!(tk(Direction::ToRu, "to`"), tk(Direction::ToRu, "to"));
+        assert_ne!(tk(Direction::ToRu, "ghbdtn;"), tk(Direction::ToRu, "ghbdtn"));
+        assert_ne!(tk(Direction::ToRu, "ghbdtn."), tk(Direction::ToRu, "ghbdtn"));
+        let semi = capture_snapshot(&request(surface, "I know ", "ghbdtn;", "приветж")).unwrap();
+        assert_eq!(semi.typed, tk(Direction::ToRu, "ghbdtn;"));
+        assert_eq!(semi.output, "приветж");
+        let mut s = semi.clone();
+        let obs = observation(surface, "I know ", "ghbdtn;");
+        assert_eq!(evaluate_feedback(&mut s, &obs), FeedbackVerdict::Reversion);
     }
 
 }

@@ -2,11 +2,15 @@
 //! models, physical layout mapping, context and transliteration protection.
 
 use crate::context::{self, ContextInfo};
+use crate::decision::{self, Action, Decision, DecisionFeatures, Trigger};
+use crate::guard;
 use crate::kazakh;
 use crate::layout::{self, Mapping};
+use crate::personal::{KEEP_LOG10_CAP, PREFER_LOG10_CAP};
 use crate::score::{self, Analysis};
 use crate::tables;
 use crate::translit;
+use crate::typo;
 use crate::{Direction, Lang};
 
 // --- Tunable decision thresholds (log10 units unless noted) ---
@@ -57,22 +61,114 @@ const UNKNOWN_NEED_AVG_3: f64 = 0.30;
 const UNKNOWN_NEED_AVG_4: f64 = 0.32;
 const UNKNOWN_NEED_AVG_5: f64 = 0.22;
 const UNKNOWN_NEED_AVG_6: f64 = 0.16;
+/// Strong current target-language evidence required before typo search.
+const TYPO_MIN_CURRENT_CONF: f32 = 0.5;
+const TYPO_MIN_CURRENT_SUPPORT: f64 = 0.55;
+const TYPO_MIN_GAIN_OVER_LITERAL: f64 = 0.60;
+const TYPO_MAX_SRC_AVG: f64 = -2.2;
+const TYPO_IMPOSSIBLE_LOCAL_STEP: f64 = -4.0;
+const PLAUSIBLE_TYPO_MIN_TARGET_SCORE: f64 = -4.4;
+/// Plausible transposition/substitution repairs are considered only when the
+/// literal mapped form is less word-like than this trigram average.
+const PLAUSIBLE_TYPO_LITERAL_AVG_FLOOR: f64 = -1.5;
+/// Punctuation-key insertion repairs without an impossible local trigram or
+/// stretched form need a very strong gain over the literal rare word.
+const PUNCT_TYPO_INSERTION_MIN_GAIN: f64 = 6.0;
+/// Short two-letter mappings require an exact lexicon target above a
+/// calibrated commonness floor and a Russian-valid word initial.
+const SHORT_TARGET_MIN_SCORE: f64 = -6.3;
+/// Low-frequency short slang targets from unknown Latin sources require an
+/// explicit casual/social address cue and no technical cue in the sentence.
+const SHORT_SLANG_TARGET_FLOOR: f64 = -4.0;
+/// Short tokens whose target trigram average is below this look like
+/// abbreviation/slang collisions rather than ordinary prose words.
+const SHORT_SLANG_TRIGRAM_FLOOR: f64 = -1.6;
+/// Common known source words need stronger target support before flipping.
+const COMMON_KNOWN_SOURCE_FLOOR: f64 = -5.8;
+/// Common known source words should not flip to low-frequency targets without
+/// an explicit casual/social address cue.
+const COMMON_SOURCE_TARGET_FLOOR: f64 = -5.2;
+/// Short punctuation-key exact targets are no longer gated by a blind -5.0
+/// floor: strong current target-language context lowers the calibrated floor
+/// slightly while still protecting very rare/backtick forms and wrappers.
+const PUNCT_SHORT_STRONG_FLOOR: f64 = -5.8;
+/// Layout-only certainty for an unknown target when there is no strong
+/// context: source is implausible, target is plausible, and improvement is
+/// clear enough to emit the literal physical conversion.
+const LAYOUT_ALONE_ALT_AVG: f64 = -2.3;
+const LAYOUT_ALONE_SRC_AVG: f64 = -3.0;
+const LAYOUT_ALONE_DIFF: f64 = 1.4;
+/// Personalization is layered after every hard guard. A negative (Keep) delta
+/// may suppress a marginal conversion only when the adjusted whole-word
+/// margin falls below this defensible floor; clear high-margin conversions
+/// remain untouched.
+const PERSONAL_KEEP_MIN_MARGIN: f64 = 1.5;
 
-/// Simple structural identifier check: URLs/emails/paths/handles are skipped.
-/// Internal dots with alphabetic tails are checked against exact lexicon
-/// targets in `evaluate` instead of relying on a TLD whitelist.
-fn looks_like_identifier(token: &str) -> bool {
-    let lower = token.to_lowercase();
-    lower.contains("://")
-        || lower.contains('@')
-        || lower.contains('/')
-        || lower.contains('\\')
-        || lower.contains('_')
-        || lower.starts_with("www.")
+/// Mode used by the engine to consult optional active personalization bias.
+/// Legacy entry points use `Disabled` so they never invoke a callback and keep
+/// their original arithmetic byte-for-byte.
+#[derive(Clone, Copy)]
+enum PersonalMode<'a> {
+    Disabled,
+    Bias(&'a dyn Fn(&str) -> Option<f64>),
 }
 
-/// Structural URL/domain/path pattern: any non-trailing `.` or path/URL
-/// punctuation requires the mapped form to be an exact lexicon word.
+impl PersonalMode<'_> {
+    fn is_disabled(self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    fn clamp_delta(raw: Option<f64>) -> f64 {
+        match raw {
+            Some(delta) if delta.is_finite() => {
+                delta.clamp(KEEP_LOG10_CAP, PREFER_LOG10_CAP)
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn delta(self, candidate: &str) -> f64 {
+        match self {
+            Self::Disabled => 0.0,
+            Self::Bias(bias) => Self::clamp_delta(bias(candidate)),
+        }
+    }
+}
+
+/// Ask personalization about a mapping's proposed output. The common
+/// suffix-free case borrows the already-built cased target, so a callback
+/// returning `None` performs no extra output allocation.
+fn personal_candidate_delta(personal: PersonalMode<'_>, m: &Mapping) -> f64 {
+    match personal {
+        PersonalMode::Disabled => 0.0,
+        PersonalMode::Bias(bias) => {
+            if m.suffix.is_empty() {
+                PersonalMode::clamp_delta(bias(&m.cased_alt))
+            } else {
+                let candidate = m.cased_alt.clone() + &m.suffix;
+                PersonalMode::clamp_delta(bias(&candidate))
+            }
+        }
+    }
+}
+
+/// Records whether a negative personal bias suppressed an otherwise accepted
+/// marginal candidate so the final Keep decision can explain the influence.
+#[derive(Default)]
+struct PersonalTrace {
+    suppressed: Option<f64>,
+}
+
+impl PersonalTrace {
+    fn suppress(&mut self, delta: f64) {
+        if delta < 0.0 {
+            self.suppressed = Some(match self.suppressed {
+                Some(current) => current.min(delta),
+                None => delta,
+            });
+        }
+    }
+}
 fn has_structural_punct(raw: &str) -> bool {
     let chars: Vec<char> = raw.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
@@ -135,7 +231,7 @@ fn wrapper_strips_to_known_word(raw: &str, dir: Direction) -> bool {
     }
     for k in 1..=lo {
         let rest: String = rc[k..].iter().collect();
-        if rest.chars().any(|c| c.is_alphabetic()) {
+        if rest.chars().filter(|c| c.is_alphabetic()).count() >= 2 {
             if let Some(m) = layout::map_core(&rest, dir) {
                 if score::analyze(dir.target(), &m.alt).exact {
                     return true;
@@ -150,7 +246,7 @@ fn wrapper_strips_to_known_word(raw: &str, dir: Direction) -> bool {
     let trailing = rc.len().saturating_sub(hi);
     for k in 1..=trailing {
         let rest: String = rc[..rc.len() - k].iter().collect();
-        if rest.chars().any(|c| c.is_alphabetic()) {
+        if rest.chars().filter(|c| c.is_alphabetic()).count() >= 2 {
             if let Some(m) = layout::map_core(&rest, dir) {
                 if score::analyze(dir.target(), &m.alt).exact {
                     return true;
@@ -270,7 +366,7 @@ fn punct_key_unknown_allowed(
         .is_some_and(|v| v >= -3.8)
 }
 
-fn current_evidence_support(info: &ContextInfo, dir: Direction) -> f64 {
+pub(crate) fn current_evidence_support(info: &ContextInfo, dir: Direction) -> f64 {
     if info.current_words && info.current_confidence > 0.0001 {
         f64::from(info.current_bias) * 0.82 * dir.sign()
     } else {
@@ -284,148 +380,6 @@ fn is_valid_russian_single_letter(word: &str) -> bool {
 
 fn is_valid_russian_single_letter_source(raw: &str) -> bool {
     matches!(raw, "d" | "r" | "c" | "e" | "f" | "b" | "j" | "z")
-}
-
-/// Code/command keywords that signal the current token is an identifier or
-/// command argument rather than prose in the wrong layout.
-const CODE_KEYWORDS: &[&str] = &[
-    "const",
-    "let",
-    "var",
-    "function",
-    "fn",
-    "def",
-    "class",
-    "struct",
-    "enum",
-    "impl",
-    "import",
-    "export",
-    "return",
-    "echo",
-    "type",
-    "interface",
-    "namespace",
-    "using",
-    "include",
-    "git",
-    "cargo",
-    "npm",
-    "pnpm",
-    "yarn",
-    "node",
-    "python",
-    "pip",
-    "docker",
-    "kubectl",
-    "sudo",
-];
-
-/// True when the current line begins with a shell/REPL prompt rather than
-/// prose: `$ `/`> `/`% `/`# `, PowerShell `PS...>`, cmd `C:\...>`, or
-/// `user@host:~$` / `[user@host dir]$` style prompts.
-fn line_starts_shell_prompt(line: &str) -> bool {
-    let mut t = line.trim_start();
-    // Strip short parenthesized environment prefixes such as "(venv) " or
-    // "(base) " used by virtualenv/conda prompts.
-    loop {
-        if !t.starts_with('(') {
-            break;
-        }
-        let Some(close) = t.find(')') else {
-            break;
-        };
-        let prefix = &t[1..close];
-        if prefix.is_empty()
-            || prefix.chars().any(char::is_whitespace)
-            || prefix.chars().count() > 32
-        {
-            break;
-        }
-        let rest = t[close + 1..].trim_start();
-        if rest.is_empty() {
-            break;
-        }
-        t = rest;
-    }
-    if matches!(t.trim(), "$" | ">" | "%" | "#" | ">>>" | "λ") {
-        return true;
-    }
-    if ["$ ", "> ", "% ", "# ", ">>> ", "λ "]
-        .iter()
-        .any(|m| t.starts_with(m))
-    {
-        return true;
-    }
-    if t.starts_with("PS") && t.contains('>') {
-        return true;
-    }
-    let bytes = t.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && t.contains('>') {
-        return true;
-    }
-    if t.starts_with('[') {
-        if let Some(close) = t.find(']') {
-            if t[1..close].contains('@') {
-                let after = t[close + 1..].trim_start();
-                if after.starts_with('$') || after.starts_with('#') {
-                    return true;
-                }
-            }
-        }
-    }
-    if let Some(first) = t.split_whitespace().next() {
-        if let Some(pos) = first.find('@') {
-            let tail = &first[pos + 1..];
-            if tail.contains('$') || tail.contains('#') {
-                return true;
-            }
-        }
-    }
-    let trimmed = t.trim_end();
-    if (trimmed.starts_with("~/") || trimmed.starts_with('/'))
-        && (trimmed.ends_with('$') || trimmed.ends_with('#') || trimmed.ends_with('%'))
-    {
-        return true;
-    }
-    false
-}
-
-/// Conservative shell/code context guard. It recognizes shell/REPL prompt
-/// lines in either direction, and Latin-token (ToRu) code contexts after
-/// common declaration/command keywords. Restricting the keyword check to ToRu
-/// avoids English-prose false positives such as "Let me" / "in class " /
-/// "return to" in ToEn evaluation rows.
-fn in_code_or_shell_context(context_before: &str, dir: Direction) -> bool {
-    let line_start = context_before
-        .char_indices()
-        .rev()
-        .find(|&(_, c)| matches!(c, '\n' | '\r'))
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
-    let line = &context_before[line_start..];
-    if line_starts_shell_prompt(line) {
-        return true;
-    }
-    if dir != Direction::ToRu {
-        return false;
-    }
-    if !line.chars().last().is_some_and(|c| c.is_whitespace()) {
-        return false;
-    }
-    let before = line.trim_end();
-    let word_start = before
-        .char_indices()
-        .rev()
-        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_' || c == '-'))
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(0);
-    let last = &before[word_start..];
-    if last.is_empty() {
-        return false;
-    }
-    let lower = last.to_ascii_lowercase();
-    CODE_KEYWORDS.contains(&lower.as_str())
 }
 
 impl Direction {
@@ -492,13 +446,270 @@ pub fn effective_support(info: &ContextInfo, session_prior: f32, dir: Direction)
     blended * dir.sign()
 }
 
+#[derive(Clone)]
 struct Accepted {
     output: String,
     rank: (u8, u8, i64, i64, i64),
+    reason: &'static str,
+    confidence: f32,
+    features: DecisionFeatures,
 }
 
 fn margin_bucket(margin: f64) -> i64 {
     (margin * 100.0) as i64
+}
+
+fn has_long_run(word: &str) -> bool {
+    let chars: Vec<char> = word.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut j = i + 1;
+        while j < chars.len() && chars[j] == chars[i] {
+            j += 1;
+        }
+        if j - i >= 3 {
+            return true;
+        }
+        i = j;
+    }
+    false
+}
+
+fn valid_word_initial(lang: Lang, word: &str) -> bool {
+    let Some(first) = word.chars().next() else {
+        return false;
+    };
+    match lang {
+        Lang::Ru => !matches!(first, 'ь' | 'ы' | 'ъ'),
+        Lang::En => first.is_ascii_alphabetic(),
+    }
+}
+
+/// A punctuation-key typo candidate can be considered only for a compact
+/// word-like key shape: no path/URL/identifier punctuation, no wrappers, no
+/// adjacent non-letter keys, no sentence-trailing dot/comma.
+fn punct_key_typo_shape_ok(m: &Mapping, dir: Direction) -> bool {
+    if !m.punct_keys {
+        return true;
+    }
+    let rc: Vec<char> = m.raw.chars().collect();
+    if rc.len() < 4 {
+        return false;
+    }
+    if matches!(rc[0], '\'' | '`' | '"' | '.') || matches!(rc.last(), Some('.') | Some(',')) {
+        return false;
+    }
+    if rc
+        .windows(2)
+        .any(|w| !w[0].is_alphabetic() && !w[1].is_alphabetic())
+    {
+        return false;
+    }
+    if m
+        .raw
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '@' | '_' | ':' | '\'' | '`' | '"'))
+    {
+        return false;
+    }
+    !punct_key_wrapper_corrupted(&m.raw, dir)
+}
+
+fn apply_candidate_case(candidate: &str, m: &Mapping) -> String {
+    match m.case {
+        layout::CaseMode::CapsPrefix => {
+            let upper_prefix = m
+                .cased_alt
+                .chars()
+                .take_while(|c| c.is_uppercase())
+                .count();
+            candidate
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i < upper_prefix {
+                        c.to_uppercase().collect::<String>()
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect()
+        }
+        case => layout::apply_case(candidate, case),
+    }
+}
+
+fn decision_features(
+    dir: Direction,
+    n: usize,
+    info: &ContextInfo,
+    support: f64,
+    current_support: f64,
+    margin: f64,
+    typo_corrected: bool,
+    personal_bias: f64,
+) -> DecisionFeatures {
+    DecisionFeatures {
+        support: support as f32,
+        current_support: current_support as f32,
+        previous_sentence_fallback: info.sentence_reset && !info.current_words,
+        margin: margin as f32,
+        typo_corrected,
+        length: n,
+        source: dir.source(),
+        target: dir.target(),
+        personal_bias_applied: personal_bias as f32,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accepted(
+    output: String,
+    rank: (u8, u8, i64, i64, i64),
+    reason: &'static str,
+    dir: Direction,
+    n: usize,
+    info: &ContextInfo,
+    support: f64,
+    current_support: f64,
+    margin: f64,
+    typo_corrected: bool,
+    personal_bias: f64,
+) -> Accepted {
+    Accepted {
+        output,
+        rank,
+        reason,
+        confidence: decision::replace_confidence_biased(
+            support,
+            current_support,
+            margin,
+            typo_corrected,
+            personal_bias,
+        ),
+        features: decision_features(
+            dir,
+            n,
+            info,
+            support,
+            current_support,
+            margin,
+            typo_corrected,
+            personal_bias,
+        ),
+    }
+}
+
+/// Bounded DL1 typo correction layered after physical layout mapping. Only
+/// strong current target-language evidence plus a clear gain over the literal
+/// mapped reading can replace an unknown (or merely stretched) literal form.
+fn maybe_typo(
+    m: &Mapping,
+    dir: Direction,
+    raw: &Analysis,
+    alt: &Analysis,
+    info: &ContextInfo,
+    support: f64,
+    current_support: f64,
+) -> Option<Accepted> {
+    if raw.known || (alt.known && alt.exact) {
+        return None;
+    }
+    if m.punct_keys && !m.suffix.is_empty() {
+        return None;
+    }
+    if m.punct_keys && !punct_key_typo_shape_ok(m, dir) {
+        return None;
+    }
+    if !info.current_words
+        || info.current_confidence < TYPO_MIN_CURRENT_CONF
+        || current_support < TYPO_MIN_CURRENT_SUPPORT
+    {
+        return None;
+    }
+    if has_long_run(&m.raw) || has_long_run(&m.alt) {
+        return None;
+    }
+    if alt.unscorable {
+        return None;
+    }
+    if !alt.known && typo::is_truncated_prefix(dir.target(), &m.alt) {
+        return None;
+    }
+    // Typo correction requires positive evidence of a typo: a normalized
+    // stretched literal, an impossible local trigram, an omitted-letter
+    // (insertion) candidate, or a plausible transposition/substitution to a
+    // common lowercase target that uniquely dominates the literal reading.
+    // This avoids "fixing" valid rare words, names or slang.
+    let candidate = typo::find_typo_candidate(dir.target(), &m.alt)?;
+    let src_len = if m.punct_keys {
+        m.raw.chars().filter(|c| c.is_alphabetic()).count()
+    } else {
+        m.raw.chars().count()
+    };
+    let raw_avg = raw
+        .model
+        .map(|model| model / (src_len as f64 + 1.0))
+        .unwrap_or_else(|| if m.punct_keys { -5.0 } else { 0.0 });
+    if raw_avg > TYPO_MAX_SRC_AVG {
+        return None;
+    }
+    let gain = candidate.lex_score - alt.score;
+    let local_floor = tables::trigram(dir.target())
+        .min_step_logp(&m.alt)
+        .unwrap_or(0.0);
+    let literal_avg = alt
+        .model
+        .map(|model| model / (m.alt.chars().count() as f64 + 1.0))
+        .unwrap_or(0.0);
+    if !alt.normalized && candidate.op == typo::TypoOp::Insertion && m.punct_keys {
+        // Punctuation-key insertion can accidentally turn a valid rare
+        // inflection ("межу") into a common word ("между"). Require either
+        // impossible local trigram evidence or a very large frequency gain.
+        let nonword_evidence = local_floor <= TYPO_IMPOSSIBLE_LOCAL_STEP;
+        let strong_gain = gain >= PUNCT_TYPO_INSERTION_MIN_GAIN;
+        if !(nonword_evidence || strong_gain) {
+            return None;
+        }
+    }
+    if !alt.normalized && candidate.op != typo::TypoOp::Insertion {
+        let plausible_op = matches!(
+            candidate.op,
+            typo::TypoOp::Transposition | typo::TypoOp::Substitution
+        ) && m.case == layout::CaseMode::Lower
+            && candidate.lex_score >= PLAUSIBLE_TYPO_MIN_TARGET_SCORE
+            && literal_avg < PLAUSIBLE_TYPO_LITERAL_AVG_FLOOR;
+        if local_floor > TYPO_IMPOSSIBLE_LOCAL_STEP && !plausible_op {
+            return None;
+        }
+    }
+    if gain < TYPO_MIN_GAIN_OVER_LITERAL {
+        return None;
+    }
+    let output = apply_candidate_case(&candidate.word, m) + &m.suffix;
+    let suffix_chars = m.suffix.chars().count();
+    let suffix_class =
+        u8::from(!(suffix_chars >= 2 && m.suffix.chars().any(|c| matches!(c, '.' | ','))));
+    let rank = (
+        4,
+        suffix_class,
+        (candidate.lex_score * 100.0) as i64,
+        -(suffix_chars as i64),
+        margin_bucket(gain),
+    );
+    Some(accepted(
+        output,
+        rank,
+        candidate.op.reason(),
+        dir,
+        m.len,
+        info,
+        support,
+        current_support,
+        gain,
+        true,
+        0.0,
+    ))
 }
 
 /// Analyze the source reading of a mapping. For punctuation-key forms the
@@ -577,11 +788,51 @@ fn translit_blocked(m: &Mapping, dir: Direction) -> bool {
     false
 }
 
+/// Apply bounded personalization to a typo candidate that already passed
+/// every hard typo/safety guard. Negative (Keep) bias can suppress only a
+/// marginal typo gain; positive (Prefer) bias adjusts bounded confidence and
+/// the final rank margin component.
+fn personalize_typo(
+    mut typo: Accepted,
+    personal: PersonalMode<'_>,
+    trace: &mut PersonalTrace,
+) -> Option<Accepted> {
+    if personal.is_disabled() {
+        return Some(typo);
+    }
+    let delta = personal.delta(&typo.output);
+    if delta == 0.0 {
+        return Some(typo);
+    }
+    let margin = f64::from(typo.features.margin);
+    if delta < 0.0 {
+        if margin + delta < PERSONAL_KEEP_MIN_MARGIN {
+            trace.suppress(delta);
+            return None;
+        }
+        // Clear typo gain: negative Keep has no effect on an unmarginal edit.
+        return Some(typo);
+    }
+    typo.features.personal_bias_applied = delta as f32;
+    typo.confidence = decision::replace_confidence_biased(
+        f64::from(typo.features.support),
+        f64::from(typo.features.current_support),
+        margin,
+        true,
+        delta,
+    );
+    typo.rank.4 = margin_bucket(margin + delta);
+    Some(typo)
+}
+
 fn evaluate(
     m: &Mapping,
     dir: Direction,
     info: &ContextInfo,
     session_prior: f32,
+    tech_cue: bool,
+    personal: PersonalMode<'_>,
+    trace: &mut PersonalTrace,
 ) -> Option<Accepted> {
     let (raw, raw_steps): (Analysis, usize) = source_analysis(&m.raw, dir.source(), m.punct_keys);
     let alt: Analysis = analyze_target(dir.target(), &m.alt);
@@ -590,6 +841,62 @@ fn evaluate(
     let current_support = current_evidence_support(info, dir);
     let margin = alt.score - raw.score;
     let strong_target = current_support >= 0.55;
+    let strong_current_target = info.current_words
+        && info.current_confidence >= 0.30
+        && current_support >= 0.55;
+    if tech_cue && n <= 3 && !m.punct_keys && alt.known && alt.exact && alt.score < -4.0 {
+        return None;
+    }
+    // Two-letter cards are high-risk ambiguity. Require an exact, reasonably
+    // common target with a valid word initial; reject unknown/nonword targets
+    // and short sentence-dot wrappers.
+    if n == 2 {
+        if !alt.known || !alt.exact || !valid_word_initial(dir.target(), &m.alt) {
+            return None;
+        }
+        // Lower-frequency exact targets are allowed under strong current
+        // target-language evidence when the source is implausible and the
+        // target has a clear margin over the literal reading.
+        let low_exact_ok = strong_current_target
+            && !raw.known
+            && alt.score >= UNKNOWN_ALT_FLOOR
+            && margin >= 0.5;
+        if alt.score < SHORT_TARGET_MIN_SCORE && !low_exact_ok {
+            return None;
+        }
+        if m.punct_keys
+            && m.raw.starts_with('.')
+            && alt.score < COMMON_SOURCE_TARGET_FLOOR
+        {
+            return None;
+        }
+    }
+    // Low-frequency short slang from an unknown Latin source is allowed only
+    // in a casual/social address context free of technical/code cues (e.g.
+    // greeting + slang target), not in ordinary imperative/technical prose.
+    // Compact technical abbreviations (e.g. an abbreviation drawn from a
+    // config/code keyword) that collide with a short slang target are allowed
+    // only as lowercase casual-address slang with no technical cue in the
+    // current sentence; otherwise keep the technical reading.
+    let alt_avg_for_gate = alt
+        .model
+        .map(|model| model / (n as f64 + 1.0))
+        .unwrap_or(0.0);
+    if dir == Direction::ToRu
+        && !m.punct_keys
+        && (2..=3).contains(&n)
+        && !raw.known
+        && alt.known
+        && alt.exact
+        && alt.score < SHORT_SLANG_TARGET_FLOOR
+        && alt_avg_for_gate < SHORT_SLANG_TRIGRAM_FLOOR
+        && guard::looks_like_technical_abbreviation(&m.raw)
+        && !(m.case == layout::CaseMode::Lower
+            && info.casual_address_cue
+            && !info.sentence_technical_cue)
+    {
+        return None;
+    }
 
     if score::protected_identifier(&m.raw)
         || score::protected_russian_abbreviation(&m.raw)
@@ -609,14 +916,28 @@ fn evaluate(
     if !m.raw.chars().any(|c| c.is_alphabetic()) {
         return None;
     }
-    // A punctuation-key token cannot map to a hard-sign ending, and very short
-    // two-letter punctuation-key targets must be reasonably common words
-    // (blocks c]/d]/c` -> съ/въ/сё while preserving t` -> её).
+    // A punctuation-key token cannot map to a hard-sign ending. Short
+    // two-letter punctuation-key exact targets use a calibrated floor that
+    // strong current target-language context lowers slightly, while very rare
+    // or backtick-wrapped forms (e.g. c`) stay protected.
     if m.punct_keys && m.alt.ends_with('ъ') {
         return None;
     }
-    if m.punct_keys && m.len <= 2 && alt.score < -5.0 {
-        return None;
+    // Bounded DL1 typo search is computed before punctuation-key literal
+    // validation and single-letter/all-caps rules so typo targets with
+    // punctuation-key letters and uppercase typos can preserve case while
+    // all-caps acronym protections still apply otherwise.
+    let typo_candidate = maybe_typo(m, dir, &raw, &alt, info, support, current_support);
+
+    if m.punct_keys && m.len <= 2 && alt.known {
+        let min_score = if strong_current_target && alt.exact {
+            PUNCT_SHORT_STRONG_FLOOR
+        } else {
+            -5.0
+        };
+        if alt.score < min_score {
+            return None;
+        }
     }
     // A leading semicolon key on a short target must still be a common exact
     // word (blocks e.g. ";yj" -> "жно" while keeping "t`", "to`" and common
@@ -624,7 +945,7 @@ fn evaluate(
     if m.punct_keys && m.len == 3 && m.raw.starts_with(';') && alt.score < -5.0 {
         return None;
     }
-    if m.punct_keys && !alt.exact {
+    if typo_candidate.is_none() && m.punct_keys && !alt.exact {
         if has_structural_punct(&m.raw) {
             return None;
         }
@@ -695,12 +1016,17 @@ fn evaluate(
         }
         let min_target_score = if dir == Direction::ToEn && n <= 2 {
             ALLCAPS_SHORT_TOEN_TARGET_SCORE
+        } else if dir == Direction::ToRu && n <= 3 {
+            ALLCAPS_SHORT_TOEN_TARGET_SCORE
         } else if n <= 4 {
             ALLCAPS_COMMON_TARGET_SCORE
         } else {
             ALLCAPS_LONG_COMMON_TARGET_SCORE
         };
-        if !alt.known || !alt.exact || alt.score < min_target_score {
+        let has_typo_target = typo_candidate.is_some();
+        if !has_typo_target
+            && (!alt.known || !alt.exact || alt.score < min_target_score)
+        {
             return None;
         }
     }
@@ -723,63 +1049,116 @@ fn evaluate(
                 return None;
             }
         }
+        let mut personal_delta = 0.0;
+        let mut personal_queried = false;
+        let mut personal_rescued = false;
         if raw.known {
-            // Ambiguous collision: both forms are valid words. Require
-            // evidence from the CURRENT sentence (no previous-sentence or
-            // session-only support). Strong current target-language context
-            // overrides asymmetric source protection; weak/empty context does
-            // not. Explicit single-letter exceptions above already passed
-            // their stricter raw/target checks.
+            // Ambiguous collision: both forms are valid words. Strong current
+            // target-language context overrides asymmetric source protection;
+            // otherwise require directional language support (current sentence
+            // or reduced previous-sentence/session evidence supporting the
+            // target language, never English/Russian contradiction).
             if !single_toen_word_letter && !single_toru_word_letter {
+                // A valid known common source word is not flipped to a rarer
+                // target without an explicit casual/social address cue.
+                if n == 2
+                    && raw.score >= COMMON_KNOWN_SOURCE_FLOOR
+                    && alt.score < COMMON_SOURCE_TARGET_FLOOR
+                    && alt.score < raw.score
+                    && !info.casual_address_cue
+                {
+                    return None;
+                }
                 let strong_current_ctx = info.current_words
                     && info.current_confidence >= COLLISION_STRONG_MIN_CONFIDENCE
                     && current_support >= COLLISION_STRONG_TARGET_CTX;
-                let enough_ctx = strong_current_ctx || current_support >= COLLISION_TARGET_CTX;
-                let freq_ok = alt.score >= raw.score - COLLISION_FREQ_DEFICIT || strong_current_ctx;
+                let enough_ctx = strong_current_ctx || support >= COLLISION_TARGET_CTX;
                 let raw_common = raw.score >= COLLISION_COMMON_SOURCE_SCORE;
                 let source_protected =
                     raw.score >= alt.score || (dir == Direction::ToEn && raw_common && n <= 3);
                 if !strong_current_ctx && source_protected {
                     return None;
                 }
-                if !(enough_ctx && freq_ok) {
+                if dir == Direction::ToEn && n <= 2 && alt.score < -4.5 && !strong_current_ctx {
                     return None;
                 }
-                if dir == Direction::ToEn && n <= 2 && alt.score < -4.5 {
+                // Personal bias applies only after the hard collision guards
+                // above, and only to the frequency margin of an accepted
+                // precursor (never to source protection or context absence).
+                // Positive Prefer may rescue a marginal collision; negative
+                // Keep never weakens legacy acceptance here (the bounded
+                // margin floor below decides whether a legacy conversion is
+                // marginal enough to veto).
+                let legacy_freq_ok = alt.score >= raw.score - COLLISION_FREQ_DEFICIT
+                    || strong_current_ctx;
+                let mut eff_freq_ok = legacy_freq_ok;
+                if !personal.is_disabled() {
+                    personal_delta = personal_candidate_delta(personal, m);
+                    personal_queried = true;
+                    if personal_delta > 0.0 {
+                        eff_freq_ok = (alt.score + personal_delta)
+                            >= raw.score - COLLISION_FREQ_DEFICIT
+                            || strong_current_ctx;
+                    }
+                }
+                if !(enough_ctx && eff_freq_ok) {
                     return None;
+                }
+                if personal_delta > 0.0 && eff_freq_ok && !legacy_freq_ok {
+                    personal_rescued = true;
                 }
             }
         } else {
             if translit_blocked(m, dir) {
                 return None;
             }
-            // Unknown source -> known target: strong source-language current
-            // context protects valid Russian inflections/names (e.g. Иуде).
-            // Very implausible Latin gibberish mapping to a frequent exact
-            // Russian word (e.g. "ghbdtn" -> "привет") remains recoverable.
+            let raw_avg = raw
+                .model
+                .map(|model| model / raw_steps.max(1) as f64);
+            // Unknown source -> known target: directional language evidence
+            // must not contradict the target (current English/Russian prose or
+            // previous-sentence fallback). Very implausible Latin gibberish
+            // mapping to a frequent exact Russian word remains recoverable in
+            // ordinary current English prose (legacy mixed-language behavior),
+            // but never from previous-sentence or meta/technical context.
             let common_toru_rescue = dir == Direction::ToRu
                 && !m.punct_keys
                 && alt.exact
                 && n >= 4
                 && alt.score >= -4.2
-                && raw
-                    .model
-                    .map(|model| model / raw_steps.max(1) as f64)
-                    .is_some_and(|avg| avg <= -3.0);
+                && info.current_words
+                && !info.sentence_technical_cue
+                && raw_avg.is_some_and(|avg| avg <= -3.0);
             if info.current_words && current_support < -0.2 && !common_toru_rescue {
+                return None;
+            }
+            if !info.current_words
+                && info.confidence >= 0.25
+                && (f64::from(info.bias) * dir.sign()) * 0.82 < -0.2
+            {
+                return None;
+            }
+            if dir == Direction::ToEn
+                && !m.punct_keys
+                && matches!(m.case, layout::CaseMode::Lower | layout::CaseMode::Title)
+                && n >= 4
+                && alt.exact
+                && alt.score <= -4.1
+                && info.current_words
+                && raw_avg.is_some_and(|avg| avg > UNKNOWN_SRC_AVG_CEIL)
+                && typo::has_close_append_completion(dir.target(), &m.alt, alt.score)
+            {
                 return None;
             }
             // In empty/non-target ToEn context a capitalized Russian-like
             // source is more likely a valid inflected name than a wrong-layout
             // English word unless the target is very frequent. Ultra-rare
-            // lowercase targets are likewise protected.
+            // lowercase targets are likewise protected, and isolated
+            // lowercase Cyrillic tokens avoid low-frequency flips.
             if dir == Direction::ToEn
                 && !m.punct_keys
                 && current_support <= 0.0
-                && raw
-                    .model
-                    .map(|model| model / raw_steps.max(1) as f64)
-                    .is_some_and(|avg| avg > UNKNOWN_SRC_AVG_CEIL)
+                && raw_avg.is_some_and(|avg| avg > UNKNOWN_SRC_AVG_CEIL)
             {
                 let very_frequent = alt.score >= -4.5;
                 let capitalized =
@@ -793,22 +1172,53 @@ fn evaluate(
             if !punct_exact {
                 if n == 1 {
                     return None;
-                } else if n == 2 {
-                    let ctx_ok = support >= LEN2_TARGET_CTX && margin >= 0.5;
-                    let no_ctx = info.confidence < 0.4 && margin >= LEN2_NO_CTX_MARGIN;
-                    let implausible = margin >= 3.5 && support >= -0.35;
-                    let ctx_override = strong_target && margin >= -2.5;
-                    if !(ctx_ok || no_ctx || implausible || ctx_override) {
+                }
+                // Target known words below the floor are usually rare corpus
+                // entries or slang; keep them if strong context/margin supports it.
+                if alt.score < UNKNOWN_ALT_FLOOR && support < 0.45 {
+                    return None;
+                }
+                if !personal.is_disabled() {
+                    personal_delta = personal_candidate_delta(personal, m);
+                    personal_queried = true;
+                }
+                // Only positive Prefer may relax a legacy-rejected marginal
+                // threshold. Negative Keep never rejects at these gates; a
+                // legacy conversion is suppressed below only when its adjusted
+                // margin falls under PERSONAL_KEEP_MIN_MARGIN.
+                let eff_margin = if personal_delta > 0.0 {
+                    margin + personal_delta
+                } else {
+                    margin
+                };
+                if n == 2 {
+                    let passes = |candidate_margin: f64| {
+                        let ctx_ok = support >= LEN2_TARGET_CTX && candidate_margin >= 0.5;
+                        let no_ctx =
+                            info.confidence < 0.4 && candidate_margin >= LEN2_NO_CTX_MARGIN;
+                        let implausible = candidate_margin >= 3.5 && support >= -0.35;
+                        let ctx_override = strong_target && candidate_margin >= -2.5;
+                        ctx_ok || no_ctx || implausible || ctx_override
+                    };
+                    if !passes(eff_margin) {
                         return None;
                     }
+                    if personal_delta > 0.0 && !passes(margin) {
+                        personal_rescued = true;
+                    }
                 } else if n == 3 {
-                    let ok = (margin >= LEN3_MARGIN && support >= -0.15)
-                        || (margin >= LEN3_STRONG_MARGIN && support >= -0.6)
-                        || (margin >= 8.0 && support >= -0.9)
-                        || (support >= LEN3_CTX_SUPPORT && margin >= LEN3_CTX_MARGIN)
-                        || (strong_target && margin >= -2.5);
-                    if !ok {
+                    let passes = |candidate_margin: f64| {
+                        (candidate_margin >= LEN3_MARGIN && support >= -0.15)
+                            || (candidate_margin >= LEN3_STRONG_MARGIN && support >= -0.6)
+                            || (candidate_margin >= 8.0 && support >= -0.9)
+                            || (support >= LEN3_CTX_SUPPORT && candidate_margin >= LEN3_CTX_MARGIN)
+                            || (strong_target && candidate_margin >= -2.5)
+                    };
+                    if !passes(eff_margin) {
                         return None;
+                    }
+                    if personal_delta > 0.0 && !passes(margin) {
+                        personal_rescued = true;
                     }
                 } else {
                     let need = match n {
@@ -816,19 +1226,34 @@ fn evaluate(
                         5 => KNOWN_MARGIN_5,
                         _ => KNOWN_MARGIN_6,
                     };
-                    if margin < need && !(strong_target && margin >= -2.5) {
+                    let passes = |candidate_margin: f64| {
+                        (candidate_margin >= need || (strong_target && candidate_margin >= -2.5))
+                            && !(support < -0.55 && candidate_margin < need + 2.0)
+                    };
+                    if !passes(eff_margin) {
                         return None;
                     }
-                    if support < -0.55 && margin < need + 2.0 {
-                        return None;
+                    if personal_delta > 0.0 && !passes(margin) {
+                        personal_rescued = true;
                     }
                 }
-                // Target known words below the floor are usually rare corpus
-                // entries or slang; keep them if strong context/margin supports it.
-                if alt.score < UNKNOWN_ALT_FLOOR && support < 0.45 {
-                    return None;
-                }
+            } else if !personal.is_disabled() {
+                personal_delta = personal_candidate_delta(personal, m);
+                personal_queried = true;
             }
+        }
+        if !personal_queried && !personal.is_disabled() {
+            personal_delta = personal_candidate_delta(personal, m);
+        }
+        // Negative (Keep) bias can veto only a marginal accepted conversion
+        // whose adjusted margin falls below the bounded floor. High-margin
+        // conversions are unchanged legacy decisions (bias ignored entirely).
+        if personal_delta < 0.0 {
+            if margin + personal_delta < PERSONAL_KEEP_MIN_MARGIN {
+                trace.suppress(personal_delta);
+                return None;
+            }
+            personal_delta = 0.0;
         }
         let tier = if alt.exact { 4 } else { 3 };
         let mut quality = if alt.known {
@@ -849,20 +1274,51 @@ fn evaluate(
         let suffix_chars = m.suffix.chars().count();
         let suffix_class =
             u8::from(!(suffix_chars >= 2 && m.suffix.chars().any(|c| matches!(c, '.' | ','))));
+        let rank_margin = if personal_delta == 0.0 {
+            margin
+        } else {
+            margin + personal_delta
+        };
         let rank = (
             tier,
             suffix_class,
             quality,
             -(suffix_chars as i64),
-            margin_bucket(margin),
+            margin_bucket(rank_margin),
         );
-        return Some(Accepted {
-            output: m.cased_alt.clone() + &m.suffix,
+        let mut literal = accepted(
+            m.cased_alt.clone() + &m.suffix,
             rank,
-        });
+            if m.punct_keys {
+                "layout_punctuation_key_target"
+            } else if alt.exact {
+                "layout_exact_target"
+            } else {
+                "layout_stretched_target"
+            },
+            dir,
+            n,
+            info,
+            support,
+            current_support,
+            margin,
+            false,
+            personal_delta,
+        );
+        if personal_rescued {
+            literal.reason = "personal_prefer_rescued";
+        }
+        if let Some(typo) = typo_candidate {
+            if typo.rank > literal.rank {
+                return personalize_typo(typo, personal, trace);
+            }
+        }
+        return Some(literal);
     }
 
-    // Alternative form is not in the lexicon.
+    // Alternative form is not in the lexicon. Unknown targets are never
+    // emitted for short tokens; two-letter mappings already required an exact
+    // lexicon target above.
     if raw.known || n < 3 {
         return None;
     }
@@ -870,6 +1326,24 @@ fn evaluate(
     // split (avoid e.g. "репозитори.." from a rejected punctuation-key form).
     if m.suffix.chars().filter(|c| matches!(c, '.' | ',')).count() > 1 {
         return None;
+    }
+    if support < -0.1 || current_support < -0.1 {
+        return None;
+    }
+    if n == 3 && current_support < 0.30 {
+        return None;
+    }
+    if translit_blocked(m, dir) {
+        return None;
+    }
+    if !alt.known && typo::is_truncated_prefix(dir.target(), &m.alt) {
+        return None;
+    }
+    // Bounded DL1 typo recovery runs before literal unknown-target floors so
+    // a clear known-target correction wins, but only under strong current
+    // target-language evidence verified inside `maybe_typo`.
+    if let Some(typo) = typo_candidate {
+        return personalize_typo(typo, personal, trace);
     }
     // Short Cyrillic unknowns that still look moderately plausible under the
     // Russian trigram model look like abbreviations (e.g. Огрн/Инн/огрн) and
@@ -883,15 +1357,6 @@ fn evaluate(
     {
         return None;
     }
-    if current_support < -0.1 {
-        return None;
-    }
-    if n == 3 && current_support < 0.30 {
-        return None;
-    }
-    if translit_blocked(m, dir) {
-        return None;
-    }
     let (Some(raw_model), Some(alt_model)) = (raw.model, alt.model) else {
         return None;
     };
@@ -900,6 +1365,19 @@ fn evaluate(
     let alt_avg = alt_model / alt_steps;
     let raw_avg = raw_model / raw_steps;
     let diff_avg = alt_avg - raw_avg;
+    if raw_avg > UNKNOWN_SRC_AVG_CEIL {
+        return None;
+    }
+    // Unknown-target trigram/floor acceptance is intentionally closed to
+    // personalization: a positive delta must never rescue a nonword that
+    // failed legacy structural/layout/trigram/unknown-target floors, and a
+    // negative delta must not suppress an accepted layout-alone conversion.
+    // Callback is not consulted on this branch.
+    let certain_layout_alone = !m.punct_keys
+        && raw_avg <= LAYOUT_ALONE_SRC_AVG
+        && alt_avg >= LAYOUT_ALONE_ALT_AVG
+        && diff_avg >= LAYOUT_ALONE_DIFF
+        && support >= -0.2;
     let mut floor = match m.case {
         layout::CaseMode::Title if strong_target => UNKNOWN_TITLE_AVG_FLOOR,
         layout::CaseMode::CapsPrefix if strong_target => UNKNOWN_TITLE_AVG_FLOOR,
@@ -912,11 +1390,16 @@ fn evaluate(
         if alt_avg < UNKNOWN_LOWER_STRONG_AVG_FLOOR && diff_avg >= UNKNOWN_DEEP_MIN_DIFF {
             floor = floor.min(UNKNOWN_LOWER_DEEP_AVG_FLOOR);
         }
+        // Deeply implausible source gibberish with a much better target and
+        // strong current target-language context may be a rare/unknown word.
+        if alt_avg < UNKNOWN_LOWER_DEEP_AVG_FLOOR && diff_avg >= 1.0 && raw_avg <= -3.0 {
+            floor = floor.min(-3.4);
+        }
+    }
+    if certain_layout_alone {
+        floor = floor.min(LAYOUT_ALONE_ALT_AVG);
     }
     if alt_avg < floor {
-        return None;
-    }
-    if raw_avg > UNKNOWN_SRC_AVG_CEIL {
         return None;
     }
     let need_avg = match n {
@@ -954,10 +1437,23 @@ fn evaluate(
         -(suffix_chars as i64),
         (diff_avg * 100.0) as i64,
     );
-    Some(Accepted {
-        output: m.cased_alt.clone() + &m.suffix,
+    Some(accepted(
+        m.cased_alt.clone() + &m.suffix,
         rank,
-    })
+        if certain_layout_alone {
+            "layout_alone_certain"
+        } else {
+            "layout_unknown_target"
+        },
+        dir,
+        n,
+        info,
+        support,
+        current_support,
+        margin,
+        false,
+        0.0,
+    ))
 }
 
 const PUNCT_SUFFIX: &[char] = &['.', ',', '!', '?', '…', '—'];
@@ -981,6 +1477,20 @@ fn token_candidates(token: &str, dir: Direction) -> Vec<Mapping> {
         }
         let suffix = &token[idx..];
         if let Some(mut m) = layout::map_core(&token[..idx], dir) {
+            // Do not peel letter-key punctuation (`.`/`,`) off a 2-character
+            // punctuation-key core: that turns key runs like `v,,,` into
+            // partial garbage such as `мб,,` instead of the full target or
+            // abstain. Single real sentence punctuation after a short key core
+            // (e.g. `t`.` -> `её.`) still splits.
+            if m.punct_keys
+                && m.len <= 2
+                && suffix.chars().all(|c| matches!(c, '.' | ','))
+                && (suffix.chars().count() >= 2
+                    || m.raw.ends_with('.')
+                    || m.raw.ends_with(','))
+            {
+                continue;
+            }
             m.suffix = suffix.to_string();
             out.push(m);
         }
@@ -988,41 +1498,74 @@ fn token_candidates(token: &str, dir: Direction) -> Vec<Mapping> {
     out
 }
 
-fn correct_mapped(
+fn best_mapped(
     token: &str,
     dir: Direction,
     info: &ContextInfo,
     session_prior: f32,
-) -> Option<String> {
-    if looks_like_identifier(token) {
-        return None;
-    }
+    tech_cue: bool,
+    personal: PersonalMode<'_>,
+    trace: &mut PersonalTrace,
+) -> Option<Accepted> {
     let mut best: Option<Accepted> = None;
     for m in token_candidates(token, dir) {
-        if let Some(a) = evaluate(&m, dir, info, session_prior) {
+        if let Some(a) = evaluate(
+            &m,
+            dir,
+            info,
+            session_prior,
+            tech_cue,
+            personal,
+            trace,
+        ) {
             if best.as_ref().is_none_or(|b| a.rank > b.rank) {
                 best = Some(a);
             }
         }
     }
-    best.map(|a| a.output)
+    best
 }
 
-/// Decide whether `token` (the typed word, optionally carrying trailing
-/// punctuation) should be replaced when `dir` is the active layout flip.
-pub fn correction_context(
+fn decide_parts(
     token: &str,
     dir: Direction,
-    context_before: &str,
+    context_before: Option<&str>,
+    info: &ContextInfo,
     session_prior: f32,
-) -> Option<String> {
+    trigger: Trigger,
+    personal: PersonalMode<'_>,
+) -> Decision {
+    let support = effective_support(info, session_prior, dir);
+    let current_support = current_evidence_support(info, dir);
+    let base_features = DecisionFeatures {
+        support: support as f32,
+        current_support: current_support as f32,
+        previous_sentence_fallback: info.sentence_reset && !info.current_words,
+        margin: 0.0,
+        typo_corrected: false,
+        length: token.chars().count(),
+        source: dir.source(),
+        target: dir.target(),
+        personal_bias_applied: 0.0,
+    };
+    let keep = |reason: &'static str, guarded: bool, features: DecisionFeatures| Decision {
+        action: Action::Keep,
+        output: token.to_string(),
+        confidence: decision::keep_confidence(guarded, support),
+        trigger,
+        reason,
+        features,
+    };
+
     // Up to 32 letters plus an optional trailing punctuation character (the
     // outer eligibility limit is 33 characters including that punctuation).
     if token.is_empty() || token.chars().count() > 33 {
-        return None;
+        return keep("length_limit", false, base_features);
     }
-    if kazakh::context_is_kazakh(context_before) || kazakh::contains_specific(token) {
-        return None;
+    if kazakh::contains_specific(token)
+        || context_before.is_some_and(kazakh::context_is_kazakh)
+    {
+        return keep("kazakh_guard", true, base_features);
     }
     let token_lower = token.to_lowercase();
     let token_core =
@@ -1035,13 +1578,154 @@ pub fn correction_context(
             || score::protected_russian_abbreviation(token_core)
             || kazakh::is_protected_word(token_core))
     {
-        return None;
+        return keep("protected_identifier", true, base_features);
     }
-    if in_code_or_shell_context(context_before, dir) {
-        return None;
+    if guard::looks_like_identifier(token) {
+        return keep("identifier_structure", true, base_features);
     }
+    if context_before.is_none() && info.command_argument {
+        return keep("guard_command_argument", true, base_features);
+    }
+    if context_before.is_none() && info.code_or_shell_context {
+        return keep("guard_context_structure", true, base_features);
+    }
+    if let Some(context) = context_before {
+        if let Some(reason) = guard::context_guard_reason(token, dir, context) {
+            return keep(reason, true, base_features);
+        }
+    }
+    if context_before.is_none() && info.open_quote_boundary {
+        let bare_len = token
+            .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '…' | '—'))
+            .chars()
+            .count();
+        if bare_len <= 2 && token.chars().next().is_some_and(|c| !c.is_alphabetic()) {
+            return keep("guard_quoted_literal", true, base_features);
+        }
+    }
+    let tech_cue =
+        context_before.is_some_and(guard::technical_domain_cue) || info.technical_domain_cue;
+    let mut trace = PersonalTrace::default();
+    match best_mapped(
+        token,
+        dir,
+        info,
+        session_prior,
+        tech_cue,
+        personal,
+        &mut trace,
+    ) {
+        Some(a) => Decision {
+            action: Action::Replace,
+            output: a.output,
+            confidence: a.confidence,
+            trigger,
+            reason: a.reason,
+            features: a.features,
+        },
+        None => {
+            if let Some(delta) = trace.suppressed {
+                let mut features = base_features;
+                features.personal_bias_applied = delta as f32;
+                Decision {
+                    action: Action::Keep,
+                    output: token.to_string(),
+                    confidence: decision::keep_confidence_biased(false, support, delta),
+                    trigger,
+                    reason: "personal_keep_preference",
+                    features,
+                }
+            } else {
+                keep("no_confident_correction", false, base_features)
+            }
+        }
+    }
+}
+
+pub(crate) fn decide_context_impl(
+    token: &str,
+    dir: Direction,
+    context_before: &str,
+    session_prior: f32,
+) -> Decision {
     let info = context::analyze_context(context_before);
-    correct_mapped(token, dir, &info, session_prior)
+    decide_parts(
+        token,
+        dir,
+        Some(context_before),
+        &info,
+        session_prior,
+        Trigger::Boundary,
+        PersonalMode::Disabled,
+    )
+}
+
+pub(crate) fn decide_context_personal_impl(
+    token: &str,
+    dir: Direction,
+    context_before: &str,
+    session_prior: f32,
+    bias: &dyn Fn(&str) -> Option<f64>,
+) -> Decision {
+    let info = context::analyze_context(context_before);
+    decide_parts(
+        token,
+        dir,
+        Some(context_before),
+        &info,
+        session_prior,
+        Trigger::Boundary,
+        PersonalMode::Bias(bias),
+    )
+}
+
+pub(crate) fn decide_with_info_impl(
+    token: &str,
+    dir: Direction,
+    info: &ContextInfo,
+    session_prior: f32,
+) -> Decision {
+    decide_parts(
+        token,
+        dir,
+        None,
+        info,
+        session_prior,
+        Trigger::Boundary,
+        PersonalMode::Disabled,
+    )
+}
+
+/// Decide whether `token` (the typed word, optionally carrying trailing
+/// punctuation) should be replaced when `dir` is the active layout flip.
+pub fn correction_context(
+    token: &str,
+    dir: Direction,
+    context_before: &str,
+    session_prior: f32,
+) -> Option<String> {
+    decide_context_impl(token, dir, context_before, session_prior)
+        .replacement()
+        .map(str::to_string)
+}
+
+/// Convenience adapter around [`crate::decide_context_personal`] returning only
+/// the replacement output. The callback is consulted only for candidates that
+/// passed every hard guard; `None` from the callback leaves decisions
+/// byte-identical to [`correction_context`].
+pub fn correction_context_personal<F>(
+    token: &str,
+    dir: Direction,
+    context_before: &str,
+    session_prior: f32,
+    bias: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<f64>,
+{
+    decide_context_personal_impl(token, dir, context_before, session_prior, &bias)
+        .replacement()
+        .map(str::to_string)
 }
 
 /// Context-free entry point kept for callers that have no document context.
@@ -1050,13 +1734,17 @@ pub fn correction(token: &str, dir: Direction) -> Option<String> {
 }
 
 /// Decision with explicit precomputed context information (used by tests).
+/// Routes through the authoritative pipeline with all token-level guards and
+/// shared evaluation; raw-context guards need [`crate::decide_context`].
 pub fn decide_with_context(
     token: &str,
     dir: Direction,
     info: &ContextInfo,
     session_prior: f32,
 ) -> Option<String> {
-    correct_mapped(token, dir, info, session_prior)
+    decide_with_info_impl(token, dir, info, session_prior)
+        .replacement()
+        .map(str::to_string)
 }
 
 // Track contiguous insertion positions only. Never store the typed token.
@@ -1514,8 +2202,15 @@ mod tests {
             correction_context("ctqxfc", Direction::ToRu, "Я знаю. ", 0.0).as_deref(),
             Some("сейчас")
         );
+        // v10: previous-sentence Russian fallback now supports short
+        // in-context collisions (e.g. "Привет! Ye" -> "Ну"), while English
+        // previous/current evidence still blocks.
         assert_eq!(
-            correction_context("yt", Direction::ToRu, "Я знаю. ", 0.0),
+            correction_context("yt", Direction::ToRu, "Я знаю. ", 0.0).as_deref(),
+            Some("не")
+        );
+        assert_eq!(
+            correction_context("yt", Direction::ToRu, "I know. ", 0.0),
             None
         );
         // Single-letter ToRu uses previous Russian-sentence fallback when it is
@@ -2490,6 +3185,10 @@ mod tests {
                 "{ctx}"
             );
         }
+        // Ordinary English prose without meta/technical cues still recovers
+        // an implausible wrong-layout Latin string to a frequent Russian word;
+        // meta/technical English context (wrong-layout string / typed / shell)
+        // is guarded separately.
         assert_eq!(
             correction_context("ghbdtn", Direction::ToRu, "The price is $5 and ", 0.0).as_deref(),
             Some("привет")

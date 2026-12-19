@@ -1,2 +1,2 @@
-en: {'sentences': 1634714, 'tokens': 12624344, 'types': 74890, 'lex': 46041, 'corpus_lex': 45000, 'slang_added': 1041, 'tri_bytes': 19683, 'sha': '39080818f25ad6d79294348dc7e62ab37d385daab3d953579d7fd417f3dad7a9'}
-ru: {'sentences': 996485, 'tokens': 5697190, 'types': 147505, 'lex': 78541, 'corpus_lex': 75000, 'slang_added': 3541, 'tri_bytes': 39304, 'sha': '5a6412f0993c005b97022012a58f2bd5a9f70799c992c31f578630e5642af1cd'}
+en: {'sentences': 1634714, 'tokens': 12624344, 'types': 74890, 'lex': 46076, 'corpus_lex': 45000, 'slang_added': 1076, 'tri_bytes': 19683, 'sha': '39080818f25ad6d79294348dc7e62ab37d385daab3d953579d7fd417f3dad7a9'}
+ru: {'sentences': 996485, 'tokens': 5697190, 'types': 147505, 'lex': 78658, 'corpus_lex': 75000, 'slang_added': 3658, 'tri_bytes': 39304, 'sha': '5a6412f0993c005b97022012a58f2bd5a9f70799c992c31f578630e5642af1cd'}

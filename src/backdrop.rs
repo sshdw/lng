@@ -42,17 +42,19 @@ pub struct Grid {
     pub cell: i32,
 }
 
-/// Luminance and local activity of a captured frame, in `[0, 1]`.
+/// Luminance, local activity and mean chroma of a captured frame, in `[0, 1]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameStats {
     pub mean_luma: f32,
     pub busy: f32,
+    pub chroma: f32,
 }
 
 impl FrameStats {
     pub const NEUTRAL: Self = Self {
         mean_luma: 0.5,
         busy: 0.0,
+        chroma: 0.0,
     };
 }
 
@@ -121,33 +123,49 @@ pub fn grid(w: i32, h: i32) -> Grid {
     }
 }
 
-/// Rec.709 mean luma and mean adjacent-cell luma difference.
+#[inline]
+fn cell_luma(c: &[u8; 4]) -> f32 {
+    (0.2126 * c[2] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[0] as f32) / 255.0
+}
+
+#[inline]
+fn cell_chroma(c: &[u8; 4]) -> f32 {
+    let max = c[0].max(c[1]).max(c[2]) as f32;
+    let min = c[0].min(c[1]).min(c[2]) as f32;
+    if max <= 1.0 {
+        0.0
+    } else {
+        ((max - min) / max).clamp(0.0, 1.0)
+    }
+}
+
+/// Rec.709 mean luma, mean adjacent-cell luma difference and mean chroma.
 pub fn frame_stats(colors: &[[u8; 4]], cols: usize, rows: usize) -> FrameStats {
     let n = cols.saturating_mul(rows);
     if cols == 0 || rows == 0 || colors.len() < n {
         return FrameStats::NEUTRAL;
     }
-    let luma = |c: &[u8; 4]| {
-        (0.2126 * c[2] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[0] as f32) / 255.0
-    };
     let cells = &colors[..n];
     let mut sum = 0.0f32;
+    let mut chroma_sum = 0.0f32;
     for c in cells {
-        sum += luma(c);
+        sum += cell_luma(c);
+        chroma_sum += cell_chroma(c);
     }
     let mean_luma = (sum / n as f32).clamp(0., 1.);
+    let chroma = (chroma_sum / n as f32).clamp(0., 1.);
     let mut diff = 0.0f32;
     let mut pairs = 0usize;
     for y in 0..rows {
         for x in 0..cols {
             let i = y * cols + x;
-            let l = luma(&cells[i]);
+            let l = cell_luma(&cells[i]);
             if x + 1 < cols {
-                diff += (l - luma(&cells[i + 1])).abs();
+                diff += (l - cell_luma(&cells[i + 1])).abs();
                 pairs += 1;
             }
             if y + 1 < rows {
-                diff += (l - luma(&cells[i + cols])).abs();
+                diff += (l - cell_luma(&cells[i + cols])).abs();
                 pairs += 1;
             }
         }
@@ -157,7 +175,87 @@ pub fn frame_stats(colors: &[[u8; 4]], cols: usize, rows: usize) -> FrameStats {
     } else {
         (diff / pairs as f32).clamp(0., 1.)
     };
-    FrameStats { mean_luma, busy }
+    FrameStats { mean_luma, busy, chroma }
+}
+
+/// Retention-weighted statistics over only the still-live columns of a frame.
+/// Expired columns contribute zero weight to luma/chroma and adjacent-cell
+/// activity, so the adaptive optics never inherit stale colours or contrast.
+/// `scale` is the frame's manual retention multiplier.
+pub fn frame_stats_live(
+    colors: &[[u8; 4]],
+    cols: usize,
+    rows: usize,
+    col_times: &[u64],
+    now: u64,
+    scale: f32,
+) -> FrameStats {
+    let n = cols.saturating_mul(rows);
+    if cols == 0
+        || rows == 0
+        || colors.len() < n
+        || col_times.len() < cols
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return FrameStats::NEUTRAL;
+    }
+    let scale = scale.clamp(0.0, 1.0);
+    let mut weights = vec![0.0f32; cols];
+    for (col, w) in weights.iter_mut().enumerate() {
+        *w = (scale * frame_retention(now.saturating_sub(col_times[col]))).clamp(0.0, 1.0);
+    }
+    let cells = &colors[..n];
+    let mut total = 0.0f32;
+    let mut luma_sum = 0.0f32;
+    let mut chroma_sum = 0.0f32;
+    for row in 0..rows {
+        for col in 0..cols {
+            let w = weights[col];
+            if w <= 0.0 {
+                continue;
+            }
+            let c = &cells[row * cols + col];
+            total += w;
+            luma_sum += cell_luma(c) * w;
+            chroma_sum += cell_chroma(c) * w;
+        }
+    }
+    if total <= 0.0 {
+        return FrameStats::NEUTRAL;
+    }
+    let mut diff = 0.0f32;
+    let mut pair_weight = 0.0f32;
+    for row in 0..rows {
+        for col in 0..cols {
+            let i = row * cols + col;
+            let l = cell_luma(&cells[i]);
+            let w = weights[col];
+            if col + 1 < cols {
+                let w_pair = w.min(weights[col + 1]);
+                if w_pair > 0.0 {
+                    diff += (l - cell_luma(&cells[i + 1])).abs() * w_pair;
+                    pair_weight += w_pair;
+                }
+            }
+            if row + 1 < rows {
+                // Vertical neighbours share the same column timestamp/weight.
+                if w > 0.0 {
+                    diff += (l - cell_luma(&cells[i + cols])).abs() * w;
+                    pair_weight += w;
+                }
+            }
+        }
+    }
+    FrameStats {
+        mean_luma: (luma_sum / total).clamp(0., 1.),
+        busy: if pair_weight <= 0.0 {
+            0.0
+        } else {
+            (diff / pair_weight).clamp(0., 1.)
+        },
+        chroma: (chroma_sum / total).clamp(0., 1.),
+    }
 }
 
 /// Baked transmission strength at `age_ms`: 1 while fresh, linear fade over
@@ -473,8 +571,32 @@ impl Frame {
         (max * self.retention).clamp(0., 1.)
     }
 
+    /// Adaptive optics statistics at the frame's current sampling clock,
+    /// weighted by each column's remaining retention. Expired columns are
+    /// excluded; when every column has expired this is [`FrameStats::NEUTRAL`].
+    pub fn stats_at(&self, now: u64) -> FrameStats {
+        if self.col_times.len() != self.cols || self.cols == 0 || self.rows == 0 {
+            return FrameStats::NEUTRAL;
+        }
+        let age = now.saturating_sub(self.captured_at);
+        let all_fresh = self.retention >= 1.0
+            && age + FRAME_FADE_MS <= FRAME_TTL_MS
+            && self.col_times.iter().all(|&t| t == self.captured_at);
+        if all_fresh {
+            return self.stats;
+        }
+        frame_stats_live(
+            &self.colors,
+            self.cols,
+            self.rows,
+            &self.col_times,
+            now,
+            self.retention,
+        )
+    }
+
     pub fn stats(&self) -> FrameStats {
-        self.stats
+        self.stats_at(self.sample_now)
     }
 
     #[allow(dead_code)]
@@ -699,23 +821,36 @@ impl Frame {
     }
 
     /// Sample at an explicit time with per-column TTL/retention:
-    /// `(color, spatial_coverage, retention)`. Any sample touching a column
-    /// whose age is >= `FRAME_TTL_MS` is rejected so stale pixels fall back
-    /// to live translucent material; columns in their final fade window
-    /// return a retention in `(0, 1)`.
+    /// `(color, spatial_coverage, retention)`. Columns whose age is at least
+    /// `FRAME_TTL_MS` contribute zero weight instead of rejecting their live
+    /// neighbour: the live column is renormalised by the remaining
+    /// spatial-retention weight and its retention fades continuously to zero
+    /// at the expired column boundary. Only when both columns are expired (or
+    /// the interpolated retention vanishes) does this fall back to `None`.
     #[inline]
     pub fn sample_at(&self, u: f32, v: f32, now: u64) -> Option<([f32; 3], f32, f32)> {
         let (col, row, dx, dy, coverage) = self.sample_coords(u, v)?;
         let r0 = self.column_retention_at(self.col_times[col], now);
         let r1 = self.column_retention_at(self.col_times[col + 1], now);
-        if r0 <= 0. || r1 <= 0. {
+        let w0 = (1. - dx) * r0;
+        let w1 = dx * r1;
+        let retention = w0 + w1;
+        if retention <= 1e-6 {
             return None;
         }
-        let retention = r0 + dx * (r1 - r0);
-        if retention <= 0. {
-            return None;
-        }
-        Some((self.sample_color(col, row, dx, dy), coverage, retention))
+        let i = row * self.cols + col;
+        let [a, b, c, d] = [
+            self.colors[i],
+            self.colors[i + 1],
+            self.colors[i + self.cols],
+            self.colors[i + self.cols + 1],
+        ];
+        let color = [2, 1, 0].map(|k| {
+            let left = a[k] as f32 + dy * (c[k] as f32 - a[k] as f32);
+            let right = b[k] as f32 + dy * (d[k] as f32 - b[k] as f32);
+            (w0 * left + w1 * right) / retention
+        });
+        Some((color, coverage, retention.clamp(0., 1.)))
     }
 
     /// Time-aware sampling at the frame's current `sample_now` clock.
@@ -842,10 +977,10 @@ pub(crate) fn synthetic_rgb(u: f32, v: f32, dark: bool) -> [u8; 3] {
 }
 
 #[cfg(test)]
-pub(crate) fn synthetic_frame_at(
+pub(crate) fn synthetic_frame_rgb(
     w: i32,
     h: i32,
-    dark: bool,
+    rgb_at: impl Fn(f32, f32) -> [u8; 3],
     captured_at: u64,
     px_per_unit: f32,
 ) -> Frame {
@@ -856,7 +991,7 @@ pub(crate) fn synthetic_frame_at(
         for col in 0..spec.cols {
             let u = (col as f32 + 0.5) / spec.cols as f32;
             let v = (row as f32 + 0.5) / spec.rows as f32;
-            let [r, g, b] = synthetic_rgb(u, v, dark);
+            let [r, g, b] = rgb_at(u, v);
             colors[row * spec.cols + col] = [b, g, r, 0];
         }
     }
@@ -875,6 +1010,23 @@ pub(crate) fn synthetic_frame_at(
         retention: 1.0,
         stats,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_frame_at(
+    w: i32,
+    h: i32,
+    dark: bool,
+    captured_at: u64,
+    px_per_unit: f32,
+) -> Frame {
+    synthetic_frame_rgb(
+        w,
+        h,
+        |u, v| synthetic_rgb(u, v, dark),
+        captured_at,
+        px_per_unit,
+    )
 }
 
 #[cfg(test)]
@@ -1491,5 +1643,109 @@ mod tests {
             "midpoint was ({r}, {g}, {b})"
         );
         assert_eq!(a, 1.);
+    }
+
+    #[test]
+    fn live_stats_are_retention_weighted_and_exclude_expired_columns() {
+        let mut f = plain_frame(4, 4, 1, 1.0);
+        for row in 0..4 {
+            for col in 0..4 {
+                f.colors[row * 4 + col] = if col < 2 {
+                    [255, 255, 255, 0]
+                } else {
+                    [10, 20, 30, 0]
+                };
+            }
+        }
+        f.col_times = vec![0, 0, 300, 300];
+        f.captured_at = 300;
+        f.sample_now = 300;
+        let bright = cell_luma(&[255u8, 255, 255, 0]);
+        let dark = cell_luma(&[10u8, 20, 30, 0]);
+        let dark_chroma = cell_chroma(&[10u8, 20, 30, 0]);
+        let s = f.stats_at(300);
+        assert!((s.mean_luma - (bright + dark) * 0.5).abs() < 1e-4);
+        assert!((s.chroma - dark_chroma * 0.5).abs() < 1e-4);
+        let r = frame_retention(450);
+        assert!((r - 30.0 / 96.0).abs() < 1e-6);
+        let s = f.stats_at(450);
+        let expected = (2.0 * r * bright + 2.0 * dark) / (2.0 * r + 2.0);
+        assert!((s.mean_luma - expected).abs() < 1e-4);
+        let expected_chroma = (2.0 * dark_chroma) / (2.0 * r + 2.0);
+        assert!((s.chroma - expected_chroma).abs() < 1e-4);
+        // Left columns expired: only the dark live half is visible to optics.
+        let s = f.stats_at(500);
+        assert!((s.mean_luma - dark).abs() < 1e-4);
+        assert_eq!(s.busy, 0.0);
+        assert!((s.chroma - cell_chroma(&[10u8, 20, 30, 0])).abs() < 1e-5);
+        // Whole frame expired -> neutral, never stale statistics.
+        assert_eq!(f.stats_at(1000), FrameStats::NEUTRAL);
+        // A fresh frame uses the cached all-live statistics fast path.
+        let mut g = plain_frame(4, 4, 1, 1.0);
+        for row in 0..4 {
+            for col in 0..4 {
+                g.colors[row * 4 + col] = [10, 20, 30, 0];
+            }
+        }
+        g.captured_at = 100;
+        g.sample_now = 100;
+        g.col_times = vec![100; 4];
+        g.stats = frame_stats(&g.colors, 4, 4);
+        assert_eq!(g.stats_at(120), g.stats);
+    }
+
+    #[test]
+    fn sample_at_uses_live_neighbour_and_fades_smoothly_across_expired_columns() {
+        let mut f = plain_frame(4, 4, 1, 1.0);
+        for row in 0..4 {
+            for col in 0..4 {
+                f.colors[row * 4 + col] = if col < 2 {
+                    [200, 100, 50, 0]
+                } else {
+                    [10, 20, 30, 0]
+                };
+            }
+        }
+        f.col_times = vec![0, 0, 300, 300];
+        f.captured_at = 300;
+        f.sample_now = 300;
+        // x=1.5 lies between expired column 1 and live column 2.
+        let (color, cov, ret) = f.sample_at(0.5, 0.5, 500).unwrap();
+        assert_eq!(color, [30., 20., 10.]);
+        assert!((ret - 0.5).abs() < 1e-5);
+        assert!((cov - 0.5).abs() < 1e-5);
+        // Both touched columns expired -> None (clean live fallback).
+        assert!(f.sample_at(0.25, 0.5, 500).is_none());
+        // Fade window: a single live/fading column keeps its retention.
+        let r = frame_retention(440);
+        let (_, _, ret) = f.sample_at(0.375, 0.5, 440).unwrap();
+        assert!((ret - r).abs() < 1e-5);
+        // Smooth hand-off: retention rises from 0 at the expired column centre
+        // to 1 at the live column centre without a whole-pair rejection step.
+        let mut previous = 0.0;
+        for i in 1..=9 {
+            let u = (1.0 + i as f32 * 0.1 + 0.5) / 4.0;
+            let r = f.sample_at(u, 0.5, 500).unwrap().2;
+            assert!(r >= previous - 1e-5 && r <= 1.0);
+            previous = r;
+        }
+        assert!((previous - 1.0).abs() < 0.15);
+        // Retention-weighted bilinear colour: with both pairs fresh and the
+        // same retention, the midpoint is the ordinary bilinear average.
+        let mut g = plain_frame(4, 4, 1, 1.0);
+        for row in 0..4 {
+            for col in 0..4 {
+                g.colors[row * 4 + col] = [0, 0, 0, 0];
+            }
+        }
+        for row in 0..4 {
+            g.colors[row * 4] = [0, 0, 0, 0];
+            g.colors[row * 4 + 1] = [100, 100, 100, 0];
+        }
+        g.col_times = vec![100; 4];
+        g.captured_at = 100;
+        let (color, _, ret) = g.sample_at(0.25, 0.5, 110).unwrap();
+        assert!((color[0] - 50.0).abs() < 1e-4);
+        assert!((ret - 1.0).abs() < 1e-5);
     }
 }

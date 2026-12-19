@@ -279,8 +279,13 @@ data behind on a shared machine: use **Reset learned corrections** and remove
 - Field identity uses the focused UIA element's hashed integer runtime id.
   If a provider fails/returns a malformed runtime id (direct or via the
   RuntimeId property), capture is skipped and observations revoke/ignore
-  feedback: fail closed, so such surfaces do not learn. Field/window changes
-  revoke the snapshot rather than carrying it across focus changes.
+  feedback: fail closed, so such surfaces do not learn. Parsing is strict:
+  if the SAFEARRAY vartype is unavailable, only 4/8-byte integer element
+  sizes are accepted (untyped 24-byte VARIANT-shaped payloads are rejected);
+  explicit `VT_VARIANT` arrays require the matching element size; the
+  property fallback requires a by-value `VT_ARRAY` (`VT_BYREF` rejected).
+  Field/window changes revoke the snapshot rather than carrying it across
+  focus changes.
 - Feedback snapshot (`context_tail` up to 160 chars, typed/output tokens,
   surface hashes, element hash, timestamps, flags) lives only in process
   memory; it is consumed/revoked on the next same-surface check, manual

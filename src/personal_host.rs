@@ -649,7 +649,8 @@ mod host {
         SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype,
     };
     use windows::Win32::System::Variant::{
-        VariantClear, VARIANT, VT_ARRAY, VT_I4, VT_I8, VT_INT, VT_UI4, VT_UI8, VT_UINT, VT_VARIANT,
+        VariantClear, VARIANT, VT_ARRAY, VT_BYREF, VT_I4, VT_I8, VT_INT, VT_UI4, VT_UI8, VT_UINT,
+        VT_VARIANT,
     };
     use windows::Win32::UI::Accessibility::{IUIAutomationElement, UIA_RuntimeIdPropertyId};
 
@@ -760,15 +761,23 @@ mod host {
         let base_vt = unsafe { SafeArrayGetVartype(psa) }
             .ok()
             .map(|vt| vt.0 & !VT_ARRAY.0);
-        // If the SAFEARRAY lacks a vartype flag, fall back to element size:
-        // 4/8-byte integers or a VARIANT array only; anything else fails shut.
-        let as_i4 = matches!(base_vt, Some(v) if v == VT_I4.0 || v == VT_INT.0)
-            || (base_vt.is_none() && elem_size == 4);
-        let as_ui4 = matches!(base_vt, Some(v) if v == VT_UI4.0 || v == VT_UINT.0);
-        let as_i8 = matches!(base_vt, Some(v) if v == VT_I8.0 || v == VT_UI8.0)
-            || (base_vt.is_none() && elem_size == 8);
-        let as_variant = matches!(base_vt, Some(v) if v == VT_VARIANT.0)
-            || (base_vt.is_none() && elem_size == std::mem::size_of::<VARIANT>());
+        // If the SAFEARRAY lacks a vartype flag, only trust fixed 4/8-byte
+        // integer element sizes. Never treat an untyped 24-byte element as a
+        // VARIANT: a malformed non-VARIANT payload could carry an
+        // attacker-controlled vt/layout and VariantClear would act on it.
+        // VT_VARIANT is accepted only when SafeArrayGetVartype explicitly
+        // reports VT_VARIANT. Element size must also match the chosen layout
+        // so fixed-size SafeArrayGetElement copies stay in bounds.
+        let as_i4 = (matches!(base_vt, Some(v) if v == VT_I4.0 || v == VT_INT.0)
+            || base_vt.is_none())
+            && elem_size == 4;
+        let as_ui4 =
+            matches!(base_vt, Some(v) if v == VT_UI4.0 || v == VT_UINT.0) && elem_size == 4;
+        let as_i8 = (matches!(base_vt, Some(v) if v == VT_I8.0 || v == VT_UI8.0)
+            || base_vt.is_none())
+            && elem_size == 8;
+        let as_variant =
+            matches!(base_vt, Some(v) if v == VT_VARIANT.0) && elem_size == std::mem::size_of::<VARIANT>();
         if !(as_i4 || as_ui4 || as_i8 || as_variant) {
             return None;
         }
@@ -819,11 +828,14 @@ mod host {
 
     fn runtime_hash_from_property(element: &IUIAutomationElement) -> Option<u64> {
         let mut var = unsafe { element.GetCurrentPropertyValue(UIA_RuntimeIdPropertyId) }.ok()?;
-        let (vt, psa) = unsafe {
+        let (vt_flags, psa) = unsafe {
             let inner = &*var.Anonymous.Anonymous;
-            (inner.vt.0 & VT_ARRAY.0, inner.Anonymous.parray)
+            (inner.vt.0, inner.Anonymous.parray)
         };
-        let hash = if vt != 0 && !psa.is_null() {
+        // Require a by-value safe array: VT_ARRAY set and VT_BYREF clear.
+        // A by-ref variant's union pointer is not a SAFEARRAY we may parse.
+        let by_value_array = vt_flags & VT_ARRAY.0 != 0 && vt_flags & VT_BYREF.0 == 0;
+        let hash = if by_value_array && !psa.is_null() {
             unsafe { runtime_values_from_safearray(psa) }
                 .and_then(|values| element_hash_from_values(&values))
         } else {

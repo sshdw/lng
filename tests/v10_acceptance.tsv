@@ -51,6 +51,7 @@ example_bracket_p_hz-005	example_bracket_p_hz	ToRu	[p	$ echo 		@unchanged	requir
 example_bracket_p_hz-006	example_bracket_p_hz	ToRu	[p	Use 		@unchanged	required,negative,english_context,code	fresh
 example_bracket_p_hz-007	example_bracket_p_hz	ToRu	[p	const a = 	;	@unchanged	required,negative,code	fresh
 example_bracket_p_hz-008	example_bracket_p_hz	ToRu	[p	Открой https://example.com/		@unchanged	negative,url,identifier	fresh
+example_bracket_p_hz-009	example_bracket_p_hz	ToRu	[p			@unchanged	negative,isolated,ambiguous	fresh
 example_jr_ok-001	example_jr_ok	ToRu	jr	Ладно, 		ок	required,positive,russian_context,slang	fresh
 example_jr_ok-002	example_jr_ok	ToRu	jr	Он ответил: 		ок	positive,russian_context,slang	fresh
 example_jr_ok-003	example_jr_ok	ToRu	jr	Ну 		ок	positive,russian_context,slang	fresh
@@ -61,6 +62,7 @@ example_jr_ok-007	example_jr_ok	ToRu	jr	I run 		@unchanged	required,negative,eng
 example_jr_ok-008	example_jr_ok	ToRu	jr	const 	 = 0;	@unchanged	negative,code	fresh
 example_jr_ok-009	example_jr_ok	ToRu	jr_dev	Ладно, 		@unchanged	negative,identifier	fresh
 example_jr_ok-010	example_jr_ok	ToRu	john_jr	I met 		@unchanged	negative,identifier,name	fresh
+example_jr_ok-011	example_jr_ok	ToRu	jr			@unchanged	negative,isolated,ambiguous	fresh
 example_ghbdtn_privet-001	example_ghbdtn_privet	ToRu	ghbdtn	Я хотел сказать 		привет	required,positive,russian_context	fresh
 example_ghbdtn_privet-002	example_ghbdtn_privet	ToRu	ghbdtn	Он написал 		привет	positive,russian_context	fresh
 example_ghbdtn_privet-003	example_ghbdtn_privet	ToRu	Ghbdtn	Он написал 		Привет	positive,case_preserve,russian_context	fresh
@@ -77,6 +79,7 @@ example_ghbdtn_privet-013	example_ghbdtn_privet	ToRu	ghbdtn.ru	Сайт 		@uncha
 example_ghbdtn_privet-014	example_ghbdtn_privet	ToRu	ghbdtn_var	Я хотел сказать 		@unchanged	negative,identifier	fresh
 example_ghbdtn_privet-015	example_ghbdtn_privet	ToRu	ghbdtn	The wrong-layout string 		@unchanged	negative,english_context,baseline_v9_known_miss	fresh
 example_ghbdtn_privet-016	example_ghbdtn_privet	ToRu	ghbdtn	I typed 	 in the terminal	@unchanged	negative,english_context,baseline_v9_known_miss	fresh
+example_ghbdtn_privet-017	example_ghbdtn_privet	ToRu	ghbdtn			привет	required,positive,isolated	fresh
 example_ruddsh_hello-001	example_ruddsh_hello	ToEn	руддщ	She wanted to say 		hello	required,positive,english_context	fresh
 example_ruddsh_hello-002	example_ruddsh_hello	ToEn	руддщ	I wanted to type 		hello	positive,english_context	fresh
 example_ruddsh_hello-003	example_ruddsh_hello	ToEn	Руддщ	She said 		Hello	positive,case_preserve,english_context	fresh
@@ -85,7 +88,7 @@ example_ruddsh_hello-005	example_ruddsh_hello	ToEn	руддщ!	She said 		hello!
 example_ruddsh_hello-006	example_ruddsh_hello	ToEn	руддщ	В тексте слово 		@unchanged	required,negative,russian_context	fresh
 example_ruddsh_hello-007	example_ruddsh_hello	ToEn	руддщ	Он написал 		@unchanged	negative,russian_context	fresh
 example_ruddsh_hello-008	example_ruddsh_hello	ToEn	руддщ	$ 	 --help	@unchanged	required,negative,shell,code	fresh
-example_ruddsh_hello-009	example_ruddsh_hello	ToEn	руддщ			@unchanged	negative,isolated,baseline_v9_known_miss	fresh
+example_ruddsh_hello-009	example_ruddsh_hello	ToEn	руддщ			hello	required,positive,isolated	fresh
 example_ruddsh_hello-010	example_ruddsh_hello	ToEn	руддщ	const 	 = 1;	@unchanged	negative,code,baseline_v9_known_miss	fresh
 example_ruddsh_hello-011	example_ruddsh_hello	ToEn	руддщ	Он написал слово «	»	@unchanged	negative,quoted,russian_context	fresh
 example_ruddsh_hello-012	example_ruddsh_hello	ToEn	руддщ	Открой https://example.com/	 в браузере	@unchanged	negative,url,identifier	fresh

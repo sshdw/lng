@@ -66,7 +66,24 @@ const TYPO_MIN_CURRENT_SUPPORT: f64 = 0.55;
 const TYPO_MIN_GAIN_OVER_LITERAL: f64 = 0.60;
 const TYPO_MAX_SRC_AVG: f64 = -2.2;
 const TYPO_IMPOSSIBLE_LOCAL_STEP: f64 = -4.0;
-const ISOLATED_PLAUSIBLE_SRC_AVG: f64 = -2.5;
+const PLAUSIBLE_TYPO_MIN_TARGET_SCORE: f64 = -4.4;
+/// Plausible transposition/substitution repairs are considered only when the
+/// literal mapped form is less word-like than this trigram average.
+const PLAUSIBLE_TYPO_LITERAL_AVG_FLOOR: f64 = -1.5;
+/// Short two-letter mappings require an exact lexicon target above a
+/// calibrated commonness floor and a Russian-valid word initial.
+const SHORT_TARGET_MIN_SCORE: f64 = -6.3;
+/// Low-frequency short slang targets from unknown Latin sources require an
+/// explicit casual/social address cue and no technical cue in the sentence.
+const SHORT_SLANG_TARGET_FLOOR: f64 = -4.0;
+/// Short tokens whose target trigram average is below this look like
+/// abbreviation/slang collisions rather than ordinary prose words.
+const SHORT_SLANG_TRIGRAM_FLOOR: f64 = -1.6;
+/// Common known source words need stronger target support before flipping.
+const COMMON_KNOWN_SOURCE_FLOOR: f64 = -5.8;
+/// Common known source words should not flip to low-frequency targets without
+/// an explicit casual/social address cue.
+const COMMON_SOURCE_TARGET_FLOOR: f64 = -5.2;
 /// Short punctuation-key exact targets are no longer gated by a blind -5.0
 /// floor: strong current target-language context lowers the calibrated floor
 /// slightly while still protecting very rare/backtick forms and wrappers.
@@ -383,6 +400,46 @@ fn has_long_run(word: &str) -> bool {
     false
 }
 
+fn valid_word_initial(lang: Lang, word: &str) -> bool {
+    let Some(first) = word.chars().next() else {
+        return false;
+    };
+    match lang {
+        Lang::Ru => !matches!(first, 'ь' | 'ы' | 'ъ'),
+        Lang::En => first.is_ascii_alphabetic(),
+    }
+}
+
+/// A punctuation-key typo candidate can be considered only for a compact
+/// word-like key shape: no path/URL/identifier punctuation, no wrappers, no
+/// adjacent non-letter keys, no sentence-trailing dot/comma.
+fn punct_key_typo_shape_ok(m: &Mapping, dir: Direction) -> bool {
+    if !m.punct_keys {
+        return true;
+    }
+    let rc: Vec<char> = m.raw.chars().collect();
+    if rc.len() < 4 {
+        return false;
+    }
+    if matches!(rc[0], '\'' | '`' | '"' | '.') || matches!(rc.last(), Some('.') | Some(',')) {
+        return false;
+    }
+    if rc
+        .windows(2)
+        .any(|w| !w[0].is_alphabetic() && !w[1].is_alphabetic())
+    {
+        return false;
+    }
+    if m
+        .raw
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '@' | '_' | ':' | '\'' | '`' | '"'))
+    {
+        return false;
+    }
+    !punct_key_wrapper_corrupted(&m.raw, dir)
+}
+
 fn apply_candidate_case(candidate: &str, m: &Mapping) -> String {
     match m.case {
         layout::CaseMode::CapsPrefix => {
@@ -469,7 +526,13 @@ fn maybe_typo(
     support: f64,
     current_support: f64,
 ) -> Option<Accepted> {
-    if m.punct_keys || raw.known || (alt.known && alt.exact) {
+    if raw.known || (alt.known && alt.exact) {
+        return None;
+    }
+    if m.punct_keys && !m.suffix.is_empty() {
+        return None;
+    }
+    if m.punct_keys && !punct_key_typo_shape_ok(m, dir) {
         return None;
     }
     if !info.current_words
@@ -488,14 +551,20 @@ fn maybe_typo(
         return None;
     }
     // Typo correction requires positive evidence of a typo: a normalized
-    // stretched literal, an impossible local trigram, or an omitted-letter
-    // (insertion) candidate. This avoids "fixing" valid rare words, names or
-    // slang that happen to be one substitution/transposition away.
+    // stretched literal, an impossible local trigram, an omitted-letter
+    // (insertion) candidate, or a plausible transposition/substitution to a
+    // common lowercase target that uniquely dominates the literal reading.
+    // This avoids "fixing" valid rare words, names or slang.
     let candidate = typo::find_typo_candidate(dir.target(), &m.alt)?;
+    let src_len = if m.punct_keys {
+        m.raw.chars().filter(|c| c.is_alphabetic()).count()
+    } else {
+        m.raw.chars().count()
+    };
     let raw_avg = raw
         .model
-        .map(|model| model / (m.raw.chars().count() as f64 + 1.0))
-        .unwrap_or(0.0);
+        .map(|model| model / (src_len as f64 + 1.0))
+        .unwrap_or_else(|| if m.punct_keys { -5.0 } else { 0.0 });
     if raw_avg > TYPO_MAX_SRC_AVG {
         return None;
     }
@@ -503,7 +572,17 @@ fn maybe_typo(
         let local_floor = tables::trigram(dir.target())
             .min_step_logp(&m.alt)
             .unwrap_or(0.0);
-        if local_floor > TYPO_IMPOSSIBLE_LOCAL_STEP {
+        let literal_avg = alt
+            .model
+            .map(|model| model / (m.alt.chars().count() as f64 + 1.0))
+            .unwrap_or(0.0);
+        let plausible_op = matches!(
+            candidate.op,
+            typo::TypoOp::Transposition | typo::TypoOp::Substitution
+        ) && m.case == layout::CaseMode::Lower
+            && candidate.lex_score >= PLAUSIBLE_TYPO_MIN_TARGET_SCORE
+            && literal_avg < PLAUSIBLE_TYPO_LITERAL_AVG_FLOOR;
+        if local_floor > TYPO_IMPOSSIBLE_LOCAL_STEP && !plausible_op {
             return None;
         }
     }
@@ -632,7 +711,49 @@ fn evaluate(
     if tech_cue && n <= 3 && !m.punct_keys && alt.known && alt.exact && alt.score < -4.0 {
         return None;
     }
-
+    // Two-letter cards are high-risk ambiguity. Require an exact, reasonably
+    // common target with a valid word initial; reject unknown/nonword targets
+    // and short sentence-dot wrappers.
+    if n == 2 {
+        if !alt.known || !alt.exact || alt.score < SHORT_TARGET_MIN_SCORE {
+            return None;
+        }
+        if !valid_word_initial(dir.target(), &m.alt) {
+            return None;
+        }
+        if m.punct_keys
+            && m.raw.starts_with('.')
+            && alt.score < COMMON_SOURCE_TARGET_FLOOR
+        {
+            return None;
+        }
+    }
+    // Low-frequency short slang from an unknown Latin source is allowed only
+    // in a casual/social address context free of technical/code cues (e.g.
+    // greeting + slang target), not in ordinary imperative/technical prose.
+    // Compact technical abbreviations (e.g. an abbreviation drawn from a
+    // config/code keyword) that collide with a short slang target are allowed
+    // only as lowercase casual-address slang with no technical cue in the
+    // current sentence; otherwise keep the technical reading.
+    let alt_avg_for_gate = alt
+        .model
+        .map(|model| model / (n as f64 + 1.0))
+        .unwrap_or(0.0);
+    if dir == Direction::ToRu
+        && !m.punct_keys
+        && (2..=3).contains(&n)
+        && !raw.known
+        && alt.known
+        && alt.exact
+        && alt.score < SHORT_SLANG_TARGET_FLOOR
+        && alt_avg_for_gate < SHORT_SLANG_TRIGRAM_FLOOR
+        && guard::looks_like_technical_abbreviation(&m.raw)
+        && !(m.case == layout::CaseMode::Lower
+            && info.casual_address_cue
+            && !info.sentence_technical_cue)
+    {
+        return None;
+    }
 
     if score::protected_identifier(&m.raw)
         || score::protected_russian_abbreviation(&m.raw)
@@ -659,6 +780,12 @@ fn evaluate(
     if m.punct_keys && m.alt.ends_with('ъ') {
         return None;
     }
+    // Bounded DL1 typo search is computed before punctuation-key literal
+    // validation and single-letter/all-caps rules so typo targets with
+    // punctuation-key letters and uppercase typos can preserve case while
+    // all-caps acronym protections still apply otherwise.
+    let typo_candidate = maybe_typo(m, dir, &raw, &alt, info, support, current_support);
+
     if m.punct_keys && m.len <= 2 && alt.known {
         let min_score = if strong_current_target && alt.exact {
             PUNCT_SHORT_STRONG_FLOOR
@@ -675,7 +802,7 @@ fn evaluate(
     if m.punct_keys && m.len == 3 && m.raw.starts_with(';') && alt.score < -5.0 {
         return None;
     }
-    if m.punct_keys && !alt.exact {
+    if typo_candidate.is_none() && m.punct_keys && !alt.exact {
         if has_structural_punct(&m.raw) {
             return None;
         }
@@ -685,23 +812,10 @@ fn evaluate(
             if punct_key_wrapper_corrupted(&m.raw, dir) {
                 return None;
             }
-        } else {
-            let short_punct_unknown = m.len == 2
-                && strong_current_target
-                && !alt.known
-                && !has_structural_punct(&m.raw)
-                && !punct_key_wrapper_corrupted(&m.raw, dir)
-                && alt.model.is_some();
-            if !short_punct_unknown && !punct_key_unknown_allowed(m, dir, &raw, raw_steps, &alt) {
-                return None;
-            }
+        } else if !punct_key_unknown_allowed(m, dir, &raw, raw_steps, &alt) {
+            return None;
         }
     }
-
-    // Bounded DL1 typo search is computed before single-letter/all-caps rules
-    // so uppercase typo corrections can preserve case while all-caps acronym
-    // protections still apply to tokens without a typo candidate.
-    let typo_candidate = maybe_typo(m, dir, &raw, &alt, info, support, current_support);
 
     // Single-character ToEn is ambiguous for valid Russian words (я, в, к, с,
     // у, и, а, о); only the non-word Russian letters ф/Ф and ш/Ш may map to
@@ -799,6 +913,15 @@ fn evaluate(
             // or reduced previous-sentence/session evidence supporting the
             // target language, never English/Russian contradiction).
             if !single_toen_word_letter && !single_toru_word_letter {
+                // A valid known common source word is not flipped to a rarer
+                // target without an explicit casual/social address cue.
+                if raw.score >= COMMON_KNOWN_SOURCE_FLOOR
+                    && alt.score < COMMON_SOURCE_TARGET_FLOOR
+                    && alt.score < raw.score
+                    && !info.casual_address_cue
+                {
+                    return None;
+                }
                 let strong_current_ctx = info.current_words
                     && info.current_confidence >= COLLISION_STRONG_MIN_CONFIDENCE
                     && current_support >= COLLISION_STRONG_TARGET_CTX;
@@ -836,6 +959,7 @@ fn evaluate(
                 && n >= 4
                 && alt.score >= -4.2
                 && info.current_words
+                && !info.sentence_technical_cue
                 && raw_avg.is_some_and(|avg| avg <= -3.0);
             if info.current_words && current_support < -0.2 && !common_toru_rescue {
                 return None;
@@ -875,18 +999,6 @@ fn evaluate(
                 if !very_frequent && (capitalized || ultra_rare) {
                     return None;
                 }
-            }
-            let isolated_neutral = !info.current_words
-                && info.confidence <= 0.0001
-                && support.abs() < 0.2
-                && m.case == layout::CaseMode::Lower;
-            if dir == Direction::ToEn
-                && isolated_neutral
-                && alt.exact
-                && alt.score < -4.32
-                && raw_avg.is_some_and(|avg| avg > ISOLATED_PLAUSIBLE_SRC_AVG)
-            {
-                return None;
             }
             let punct_exact = m.punct_keys && alt.exact;
             if !punct_exact {
@@ -981,23 +1093,10 @@ fn evaluate(
         return Some(literal);
     }
 
-    // Alternative form is not in the lexicon. Short two-letter slang /
-    // punctuation-key mappings are allowed only with strong current
-    // target-language evidence and strict structural checks.
-    let short_slang_mapping = n == 2
-        && strong_current_target
-        && matches!(m.case, layout::CaseMode::Lower | layout::CaseMode::Title)
-        && alt.model.is_some()
-        && !has_structural_punct(&m.raw)
-        && if m.punct_keys {
-            !punct_key_wrapper_corrupted(&m.raw, dir)
-                && !m.alt.ends_with('ъ')
-                && !m.raw.ends_with('.')
-                && !m.raw.ends_with(',')
-        } else {
-            dir == Direction::ToRu && (!raw.known || raw.score <= -5.5)
-        };
-    if (raw.known || n < 3) && !short_slang_mapping {
+    // Alternative form is not in the lexicon. Unknown targets are never
+    // emitted for short tokens; two-letter mappings already required an exact
+    // lexicon target above.
+    if raw.known || n < 3 {
         return None;
     }
     // A multi-dot/comma trailing suffix with an unknown core is not a safe
@@ -1035,32 +1134,6 @@ fn evaluate(
     {
         return None;
     }
-    if short_slang_mapping {
-        let short_margin = alt.score - raw.score;
-        let quality = (alt.model.unwrap_or(-5.0) / (n as f64 + 1.0) * 100.0) as i64;
-        let suffix_chars = m.suffix.chars().count();
-        let suffix_class =
-            u8::from(!(suffix_chars >= 2 && m.suffix.chars().any(|c| matches!(c, '.' | ','))));
-        let rank = (
-            2,
-            suffix_class,
-            quality,
-            -(suffix_chars as i64),
-            margin_bucket(short_margin),
-        );
-        return Some(accepted(
-            m.cased_alt.clone() + &m.suffix,
-            rank,
-            "short_context_slang_mapping",
-            dir,
-            n,
-            info,
-            support,
-            current_support,
-            short_margin,
-            false,
-        ));
-    }
     let (Some(raw_model), Some(alt_model)) = (raw.model, alt.model) else {
         return None;
     };
@@ -1085,6 +1158,14 @@ fn evaluate(
         floor = floor.min(UNKNOWN_LOWER_STRONG_AVG_FLOOR);
         if alt_avg < UNKNOWN_LOWER_STRONG_AVG_FLOOR && diff_avg >= UNKNOWN_DEEP_MIN_DIFF {
             floor = floor.min(UNKNOWN_LOWER_DEEP_AVG_FLOOR);
+        }
+        // Deeply implausible source gibberish with a much better target and
+        // strong current target-language context may be a rare/unknown word.
+        if alt_avg < UNKNOWN_LOWER_DEEP_AVG_FLOOR
+            && diff_avg >= 1.0
+            && raw_avg <= -3.0
+        {
+            floor = floor.min(-3.4);
         }
     }
     if certain_layout_alone {
@@ -1170,6 +1251,20 @@ fn token_candidates(token: &str, dir: Direction) -> Vec<Mapping> {
         }
         let suffix = &token[idx..];
         if let Some(mut m) = layout::map_core(&token[..idx], dir) {
+            // Do not peel letter-key punctuation (`.`/`,`) off a 2-character
+            // punctuation-key core: that turns key runs like `v,,,` into
+            // partial garbage such as `мб,,` instead of the full target or
+            // abstain. Single real sentence punctuation after a short key core
+            // (e.g. `t`.` -> `её.`) still splits.
+            if m.punct_keys
+                && m.len <= 2
+                && suffix.chars().all(|c| matches!(c, '.' | ','))
+                && (suffix.chars().count() >= 2
+                    || m.raw.ends_with('.')
+                    || m.raw.ends_with(','))
+            {
+                continue;
+            }
             m.suffix = suffix.to_string();
             out.push(m);
         }
@@ -1250,12 +1345,24 @@ fn decide_parts(
     if guard::looks_like_identifier(token) {
         return keep("identifier_structure", true, base_features);
     }
+    if context_before.is_none() && info.command_argument {
+        return keep("guard_command_argument", true, base_features);
+    }
     if context_before.is_none() && info.code_or_shell_context {
         return keep("guard_context_structure", true, base_features);
     }
     if let Some(context) = context_before {
         if let Some(reason) = guard::context_guard_reason(token, dir, context) {
             return keep(reason, true, base_features);
+        }
+    }
+    if context_before.is_none() && info.unclosed_quote {
+        let bare_len = token
+            .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '…' | '—'))
+            .chars()
+            .count();
+        if bare_len <= 2 && token.chars().next().is_some_and(|c| !c.is_alphabetic()) {
+            return keep("guard_quoted_literal", true, base_features);
         }
     }
     let tech_cue =
@@ -1393,10 +1500,8 @@ mod tests {
         let cases = [
             ("ghbdtn", Direction::ToRu, "", "привет"),
             ("Ghbdtn!", Direction::ToRu, "", "Привет!"),
-            // v10: isolated ambiguous Cyrillic tokens abstain; with English
-            // context the wrong-layout reading is authoritative.
-            ("руддщ", Direction::ToEn, "I want to say ", "hello"),
-            ("Руддщ,", Direction::ToEn, "I want to say ", "Hello,"),
+            ("руддщ", Direction::ToEn, "", "hello"),
+            ("Руддщ,", Direction::ToEn, "", "Hello,"),
             ("cgfcb,j", Direction::ToRu, "Я хочу сказать ", "спасибо"),
             ("[jhjij", Direction::ToRu, "Всё будет ", "хорошо"),
             ("k.,k.", Direction::ToRu, "", "люблю"),
@@ -1537,8 +1642,7 @@ mod tests {
     fn illustrative_short_words() {
         let cases = [
             ("ghbdtn", Direction::ToRu, "", "привет"),
-            // v10: isolated Cyrillic tokens abstain; context disambiguates.
-            ("руддщ", Direction::ToEn, "She said ", "hello"),
+            ("руддщ", Direction::ToEn, "", "hello"),
             ("рш", Direction::ToEn, "I want to say ", "hi"),
             ("щл", Direction::ToEn, "I want to say ", "ok"),
             ("lf", Direction::ToRu, "Я хочу ", "да"),
@@ -2494,29 +2598,14 @@ mod tests {
             ("k.,k...", Direction::ToRu, "люблю.."),
             ("k.,k..", Direction::ToRu, "люблю."),
             ("k.,k.", Direction::ToRu, "люблю"),
+            ("руддщ...", Direction::ToEn, "hello..."),
+            ("Руддщ...", Direction::ToEn, "Hello..."),
+            ("руддщ!!!", Direction::ToEn, "hello!!!"),
+            ("руддщ?", Direction::ToEn, "hello?"),
         ];
         for (token, dir, want) in cases {
             assert_eq!(correction(token, dir).as_deref(), Some(want), "{token}");
         }
-        // v10: isolated Cyrillic tokens with only trailing punctuation still
-        // abstain; the same token with English context preserves punctuation.
-        assert_eq!(correction("руддщ...", Direction::ToEn), None);
-        assert_eq!(
-            correction_context("руддщ!!!", Direction::ToEn, "She said ", 0.0).as_deref(),
-            Some("hello!!!")
-        );
-        assert_eq!(
-            correction_context("руддщ?", Direction::ToEn, "She said ", 0.0).as_deref(),
-            Some("hello?")
-        );
-        assert_eq!(
-            correction_context("руддщ...", Direction::ToEn, "She said ", 0.0).as_deref(),
-            Some("hello...")
-        );
-        assert_eq!(
-            correction_context("Руддщ...", Direction::ToEn, "She said ", 0.0).as_deref(),
-            Some("Hello...")
-        );
         // The original regression: multiple trailing dots must never be
         // mapped into invented ю letters.
         assert_ne!(

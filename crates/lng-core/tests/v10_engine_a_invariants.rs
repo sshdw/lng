@@ -27,7 +27,6 @@ fn assert_replace(token: &str, dir: Direction, ctx: &str, want: &str) {
     assert_eq!(d.output, want, "{token} {ctx:?} reason={}", d.reason);
     assert_eq!(d.trigger, Trigger::Boundary);
     assert!((0.0..=1.0).contains(&d.confidence));
-    assert!(d.confidence > 0.4, "confidence={}", d.confidence);
     assert_eq!(
         correction_context(token, dir, ctx, 0.0).as_deref(),
         Some(want),
@@ -110,18 +109,26 @@ fn cfg_casual_russian_vs_config_code_domain() {
         assert_replace("cfg", Direction::ToRu, ctx, want);
     }
     assert_replace("cfg!", Direction::ToRu, "Привет, ", "сап!");
-    assert_replace("Cfg", Direction::ToRu, "Привет, ", "Сап");
+    // Capitalized short forms are not casual lowercase slang.
+    assert_keep("Cfg", Direction::ToRu, "Привет, ", 0.0);
 
     for ctx in [
         "Use ",
+        "Поправь ",
+        "Открой ",
+        "We use ",
         "В файле укажи ",
         "Проверь параметр ",
+        "Привет, в файле ",
         "const ",
         "docker run -- ",
         "The parser reads the ",
+        "",
     ] {
         assert_keep("cfg", Direction::ToRu, ctx, 0.0);
     }
+    assert_keep("Cfg", Direction::ToRu, "", 0.0);
+    assert_keep("Cfg", Direction::ToRu, "Привет, ", 0.0);
     for token in [
         "CFG",
         "config.cfg",
@@ -180,21 +187,22 @@ fn short_context_words_recall_and_isolated_ambiguity() {
         ("[p", "Ну и ", "хз"),
         ("[p?", "Ну ", "хз?"),
         ("g;", "Ну ", "пж"),
-        (",k", "Ну ", "бл"),
-        (",k", "Да ", "бл"),
         ("v,", "Ну ", "мб"),
-        ("xl", "Ну ", "чд"),
     ] {
         assert_replace(token, Direction::ToRu, ctx, want);
     }
+    // Unknown two-letter targets are rejected by the exact-target rule even
+    // when an old slang-focused probe expected them.
+    assert_keep(",k", Direction::ToRu, "Ну ", 0.0);
+    assert_keep("xl", Direction::ToRu, "Ну ", 0.0);
     for (token, ctx) in [
         ("[p", "$ echo "),
         ("[p", "Use "),
         ("[p", "const a = "),
         ("[p", "Открой https://example.com/ "),
-        ("[p", "Он сказал: \""),
+        ("[p", "Он написал « "),
+        ("[p", ""),
         ("g;", "for ( "),
-        (",k", "Use "),
         ("v,", "foo("),
         ("xl", "Buy size "),
     ] {
@@ -260,6 +268,13 @@ fn bounded_typo_search_positives_negatives_and_guards() {
         ("ghbtn", Direction::ToRu, "Я хотел написать ", "привет"),
         ("ghbdn", Direction::ToRu, "Я хотел написать ", "привет"),
         ("ghbdtnn", Direction::ToRu, "Он написал ", "привет"),
+        // Punct-key target letters and plausible transposition/substitution.
+        ("cgfqb,j", Direction::ToRu, "Я хочу сказать ", "спасибо"),
+        ("[jhij", Direction::ToRu, "Я хочу сказать ", "хорошо"),
+        ("hf,jftn", Direction::ToRu, "Я хочу сказать ", "работает"),
+        ("rjvg.nth", Direction::ToRu, "Я хочу сказать ", "компьютер"),
+        ("ghbtdn", Direction::ToRu, "Я хочу сказать ", "привет"),
+        ("ghbtdn", Direction::ToRu, "Он сказал ", "привет"),
         ("рудщ", Direction::ToEn, "She said ", "hello"),
         ("Рудщ", Direction::ToEn, "She said ", "Hello"),
         ("рудщ!", Direction::ToEn, "She said ", "hello!"),
@@ -288,7 +303,13 @@ fn bounded_typo_search_positives_negatives_and_guards() {
             correction_context("ерфлы", Direction::ToEn, ctx, 0.0),
             None
         );
+        assert_eq!(
+            correction_context("ghbtdn", Direction::ToRu, ctx, 0.0),
+            None
+        );
     }
+    // Malformed punctuation keys are not typo-repaired.
+    assert_keep("ghb'dtn", Direction::ToRu, "Я хочу сказать ", 0.0);
 
     // Caret-truncated / partial prefixes abstain instead of emitting a stem
     // or completing the word at the boundary.
@@ -414,6 +435,16 @@ fn code_shell_config_meta_url_quotes_guards() {
     assert_replace("ghbdtn", Direction::ToRu, "Он ушёл. ", "привет");
     assert_replace("ghbdtn", Direction::ToRu, "Привет! ", "привет");
     assert_keep("ghbdtn", Direction::ToRu, "I went home. ", 0.0);
+    // Local command scope: a shell cue earlier in the sentence does not block
+    // prose after intervening reporting words.
+    assert_replace("ghbdtn", Direction::ToRu, "Я запустил скрипт и сказал ", "привет");
+    assert_keep("ghbdtn", Direction::ToRu, "Мы запустили ssh ", 0.0);
+    assert_keep("ghbdtn", Direction::ToRu, "Мы запустили cat ", 0.0);
+    // Russian dialogue inside quotes converts; literal short punctuation-key
+    // tokens immediately at an opening quote stay protected.
+    assert_replace("[p", Direction::ToRu, "Он сказал: « Ну ", "хз");
+    assert_keep("[p", Direction::ToRu, "Он написал « ", 0.0);
+    assert_keep("'n", Direction::ToRu, "Он написал « ", 0.0);
 }
 
 #[test]
@@ -486,10 +517,19 @@ fn case_punctuation_suffix_separators_and_key_guards() {
         assert_replace(token, dir, ctx, want);
     }
 
-    // Isolated Cyrillic ToEn tokens abstain (including with punctuation).
-    for token in ["руддщ", "руддщ...", "руддщ!", "руддщ?"] {
-        assert_keep(token, Direction::ToEn, "", 0.0);
-    }
+    // Isolated exact known targets are allowed when the Cyrillic source is
+    // implausible and the layout margin/evidence is strong; short ambiguous
+    // tokens still abstain.
+    assert_replace("руддщ", Direction::ToEn, "", "hello");
+    assert_replace("руддщ...", Direction::ToEn, "", "hello...");
+    assert_replace("руддщ!", Direction::ToEn, "", "hello!");
+    assert_replace("руддщ?", Direction::ToEn, "", "hello?");
+    assert_replace("фдерщ", Direction::ToEn, "", "altho");
+    assert_keep("рш", Direction::ToEn, "", 0.0);
+    assert_keep("ye", Direction::ToRu, "", 0.0);
+    assert_keep("'n", Direction::ToRu, "", 0.0);
+    assert_keep("[p", Direction::ToRu, "", 0.0);
+    assert_keep("jr", Direction::ToRu, "", 0.0);
 
     // Punctuation-key corruptions and identifiers remain untouched.
     for token in [
@@ -565,6 +605,114 @@ fn case_punctuation_suffix_separators_and_key_guards() {
     assert_replace("yf", Direction::ToRu, "Я хочу сказать ", "на");
     assert_keep("ghbdtn", Direction::ToRu, "Бұл сөз ", 0.0);
     assert_eq!(correction_context("Jq,", Direction::ToRu, "", 0.0).as_deref(), Some("Ой,"));
+}
+
+#[test]
+fn two_letter_mappings_are_exact_plausible_and_bounded() {
+    // Reviewer counterexamples: unknown/nonword two-letter targets rejected.
+    for token in [
+        "md", "js", "ts", "ml", "ip", "os", "ww", "yy", "gi", ";j", ",n", ";k", ".y",
+        ".n", ";n", "xl", ",k",
+    ] {
+        assert_keep(token, Direction::ToRu, "Ну ", 0.0);
+    }
+    // Leading sentence-dot key is allowed for a common target with sentence
+    // punctuation (`.u.` -> `юг.`), but not a rare/nonword target (`.y`).
+    assert_replace(".u.", Direction::ToRu, "Зимой птицы улетают на ", "юг.");
+    // Short suffix sentence punctuation after a key core still works.
+    assert_replace("t.", Direction::ToRu, "Он позвал ", "ею");
+    assert_replace("cnsl", Direction::ToRu, "Где страх, там и ", "стыд");
+    // Legitimate exact two-letter mappings stay.
+    for (token, ctx, want) in [
+        ("ye", "Ладно, ", "ну"),
+        ("yt", "Я хочу сказать ", "не"),
+        ("yf", "Я хочу сказать ", "на"),
+        ("jr", "Ладно, ", "ок"),
+        ("'n", "Ну ", "эт"),
+        ("[p", "Ну ", "хз"),
+    ] {
+        assert_replace(token, Direction::ToRu, ctx, want);
+    }
+    // Exhaustive lowercase two-letter probe: flips are bounded and every
+    // emitted target is an exact Russian lexicon word with a valid initial.
+    let mut flips = 0usize;
+    for a in b'a'..=b'z' {
+        for b in b'a'..=b'z' {
+            let tok = format!("{}{}", a as char, b as char);
+            if let Some(out) = correction_context(&tok, Direction::ToRu, "Ну ", 0.0) {
+                flips += 1;
+                let mapped = lng_core::layout::map_core(&tok, Direction::ToRu).unwrap().alt;
+                let analysis = lng_core::score::analyze(lng_core::Lang::Ru, &mapped);
+                assert!(analysis.known && analysis.exact, "{tok}->{out} nonlexical");
+                assert!(
+                    !matches!(mapped.chars().next(), Some('ь' | 'ы' | 'ъ')),
+                    "{tok}->{out} impossible initial"
+                );
+                assert!(analysis.score >= -6.3, "{tok}->{out} too rare");
+            }
+        }
+    }
+    assert!(flips <= 140, "too many two-letter flips: {flips}");
+
+    // `ок` is a valid Russian slang word; do not flip it to rare `jr` in
+    // English context. Valid short ToEn positives remain.
+    assert_keep("ок", Direction::ToEn, "She said ", 0.0);
+    assert_keep("ок", Direction::ToEn, "", 0.0);
+    assert_keep("ок", Direction::ToEn, "I know. ", 0.0);
+    assert_replace("ак", Direction::ToEn, "He nodded: ", "fr");
+    assert_replace("пп", Direction::ToEn, "She wrote ", "gg");
+    assert_replace("ем", Direction::ToEn, "I watch ", "tv");
+}
+
+#[test]
+fn short_punctuation_runs_never_emit_partial_suffix_garbage() {
+    for token in ["v,,,", "v,,", "v,", "'n!", "[p?", "t`", "to`"] {
+        let out = correction_context(token, Direction::ToRu, "Ну ", 0.0);
+        if let Some(ref value) = out {
+            assert!(!value.contains(",,,"), "{token} -> {value}");
+            assert!(!value.ends_with(",,"), "{token} -> {value}");
+        }
+    }
+    assert_eq!(
+        correction_context("v,", Direction::ToRu, "Ну ", 0.0).as_deref(),
+        Some("мб")
+    );
+    assert_eq!(
+        correction_context("'n!", Direction::ToRu, "Ну ", 0.0).as_deref(),
+        Some("эт!")
+    );
+    assert_eq!(
+        correction_context("[p?", Direction::ToRu, "Ну ", 0.0).as_deref(),
+        Some("хз?")
+    );
+    let v3 = correction_context("v,,,", Direction::ToRu, "Ну ", 0.0);
+    assert!(
+        v3.is_none() || v3.as_deref() == Some("мббб"),
+        "unexpected v,,, -> {v3:?}"
+    );
+}
+
+#[test]
+fn confidence_uses_signed_evidence() {
+    let positive = decide_context("ghbdtn", Direction::ToRu, "Я хочу сказать ", 0.0);
+    let contradicted = decide_context("ghbdtn", Direction::ToRu, "The price is $5 and ", 0.0);
+    assert_eq!(positive.action, Action::Replace);
+    assert_eq!(contradicted.action, Action::Replace);
+    assert!(positive.confidence > contradicted.confidence + 0.2);
+    assert!(contradicted.confidence < 0.55);
+
+    let ru_info = analyze_context("Привет, ");
+    assert_eq!(decide_with_context("cfg", Direction::ToRu, &ru_info, 0.0).as_deref(), Some("сап"));
+    let quote_info = analyze_context("Он написал « ");
+    assert_eq!(
+        decide_with_context("'n", Direction::ToRu, &quote_info, 0.0),
+        None
+    );
+    let cmd_info = analyze_context("Мы запустили ssh ");
+    assert_eq!(
+        decide_with_context("ghbdtn", Direction::ToRu, &cmd_info, 0.0),
+        None
+    );
 }
 
 #[test]

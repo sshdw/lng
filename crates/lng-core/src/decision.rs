@@ -36,10 +36,10 @@ pub(crate) fn replace_confidence(
     margin: f64,
     typo: bool,
 ) -> f32 {
-    let evidence = support.abs().min(1.0);
-    let current = current_support.max(0.0).min(1.0);
+    let evidence = support.clamp(-1.0, 1.0);
+    let current = current_support.clamp(-1.0, 1.0);
     let margin_term = (margin.max(0.0) / 6.0).min(1.5);
-    let logit = -0.25 + 1.15 * evidence + 0.85 * current + 0.42 * margin_term
+    let logit = -0.15 + 0.75 * evidence + 0.85 * current + 0.42 * margin_term
         - if typo { 0.35 } else { 0.0 };
     logistic(logit).clamp(0.05, 0.995)
 }
@@ -117,9 +117,12 @@ pub fn decide(token: &str, dir: Direction) -> Decision {
     decide_context(token, dir, "", 0.0)
 }
 
-/// Decision using precomputed context information. Raw-context-only guards
-/// (shell/URL/quote/domain structure) cannot be evaluated without the context
-/// text; token-level guards and the authoritative decision pipeline are shared.
+/// Decision using precomputed context information. Raw text is not retained by
+/// [`ContextInfo`]: token-level guards and structural summary flags (code/
+/// shell/prompt/URL/meta, technical domain, open quote, command argument,
+/// casual-address cue) are shared with the context-aware pipeline, but
+/// token-specific wrappers or exact quote/identifier characters that depend on
+/// raw context/spelling require [`decide_context`].
 pub fn decide_with_info(
     token: &str,
     dir: Direction,

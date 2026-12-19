@@ -122,7 +122,7 @@ cargo test --locked --manifest-path crates/lng-core/Cargo.toml --release
 cargo build --locked --manifest-path crates/lng-core/Cargo.toml --release --bin lng-eval
 ```
 
-The application is `target/release/lng.exe`; the plugin is `target/release/examples/lng_npp.dll`. `scripts/package.ps1` writes `target/dist/LNG-v9.0-Windows-x64.zip` (containing `lng.exe`, `plugins/LNG/LNG.dll`, `V9.md`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS`) plus its `.sha256`. Language tables and evaluation datasets are regenerated at build/research time with Python 3's standard library (plus Node only for the legacy 8.1 trigram script); the application does not need Python, Qt, Node or a web runtime. Tests in this repository total 60 core, 141 Windows bin and 4 plugin tests (CI runs all three groups); review/probe harnesses live outside the repository.
+The application is `target/release/lng.exe`; the plugin is `target/release/examples/lng_npp.dll`. `scripts/package.ps1` writes `target/dist/LNG-v9.0-Windows-x64.zip` (containing `lng.exe`, `plugins/LNG/LNG.dll`, `V9.md`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS`) plus its `.sha256`. Language tables and evaluation datasets are regenerated at build/research time with Python 3's standard library (plus Node only for the legacy 8.1 trigram script); the application does not need Python, Qt, Node or a web runtime. CI test groups: **60** core tests, **141** Windows bin tests, and **16** tests in the plugin example run (`cargo test --locked --release --example lng_npp`, covering 4 plugin-specific tests plus 12 shared correction-module tests); review/probe harnesses live outside the repository.
 
 ## Known limitations
 

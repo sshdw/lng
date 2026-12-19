@@ -24,7 +24,7 @@ Format: recall / precision / FP rate. **Fresh-session is primary** (resets the t
 - **Target miss:** sealed informal fresh recall **94.93%** is 0.07 points below the 95% target (sequential 95.46% passes). Recall dropped from earlier rounds because round-2/R3 fixes deliberately added conservative abstentions (single-letter/empty-context, punctuation wrappers, abbreviations) to prevent text corruption.
 - **Wrong changes** in the final suites are trailing punctuation-key/stretch ambiguity (`.`/`ю`, `,`/`б`, multi-dot): DEV main 33 / special 6 / informal 4; SEALED main 32 / special 6 / informal 4. No semantic/capitalization corruption in suite wrong changes.
 - **Probe verification:** **387/389 pass** (first-round 152/152, round-2 70/70, round-3 165/167). The 2 failures are documented safe guard gaps (inline Russian-prose shell arguments `"Мы запустили ssh "` and `"Выполни cat "` still correct `ghbdtn`→`привет`; missed protection, not corruption).
-- **Core tests:** **60/60 pass**. Full per-category/length/flag tables, independent metric recount and failure analysis are in `docs/benchmarks/evaluation.md`; methodology/dataset hashes in `methodology.md`; probe table in `review-fixes-verification.md`.
+- **Tests (final CI):** **60/60 core**, **141/141 Windows bin**, **16/16 plugin-example** (`cargo test --locked --release --example lng_npp`: 4 plugin-specific tests + 12 shared `correction` module tests). Full per-category/length/flag tables, independent metric recount and failure analysis are in `docs/benchmarks/evaluation.md`; methodology/dataset hashes in `methodology.md`; probe table in `review-fixes-verification.md`.
 
 ## Review rounds and resolutions
 
@@ -57,7 +57,7 @@ Format: recall / precision / FP rate. **Fresh-session is primary** (resets the t
 
 - Cursor fallback removed for unreliable caret geometry; anchor evidence validated for plausibility, host/monitor containment, freshness, element identity and non-password state. Sticky above/below hysteresis wired with clearance and flip motion suppression; i64/saturating geometry math; empty/oversized/negative work handling; 32-bit `GetCursorPos` hit-testing with signed fallback; display-change owner/liveness validation.
 - Virtual-child hide/destroy reclassifies instead of permanently hiding; wrapping WinEvent timestamp ordering uses `0` as startup sentinel; Scintilla read-only/unavailable/absent distinct; UIA enabled/focus/offscreen checks; menu/move-size GS flags block classification; tray menu hides pill before opening; bounded **1 s** UIA shutdown/join with detach on timeout; layout polling only while authorized.
-- Notepad++ plugin reads bounded 240-byte preceding context, preserves token width, and observes the session prior only after successful apply; its **4** unit tests now run in CI (`cargo test --locked --release --example lng_npp`). Practice uses 120 UTF-16 units of bounded context and discards text on close.
+- Notepad++ plugin reads bounded 240-byte preceding context, preserves token width, and observes the session prior only after successful apply; its tests now run in CI via `cargo test --locked --release --example lng_npp` (16 tests total: 4 plugin-specific + 12 shared correction-module tests). Practice uses 120 UTF-16 units of bounded context and discards text on close.
 
 ## Workstreams and responsibilities
 

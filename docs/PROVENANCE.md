@@ -6,21 +6,27 @@ not legal advice. LNG has no top-level `LICENSE` and no outbound license has
 been chosen; project-wide outbound licensing remains an owner decision before
 stable distribution (D5). Third-party notices in `THIRD-PARTY-NOTICES.txt` are
 attribution records, not an outbound license. Related documents:
-`docs/benchmarks/NOTICE.md`, `docs/research/REFERENCES.md`,
-`docs/research/CLEAN_ROOM.md`, `docs/benchmarks/evaluation.md`,
-`docs/benchmarks/methodology.md`.
+`docs/benchmarks/NOTICE.md`, `docs/benchmarks/v10-evaluation.md`,
+`docs/research/REFERENCES.md`, `docs/research/CLEAN_ROOM.md`,
+`docs/benchmarks/evaluation.md` (historical v9), `docs/benchmarks/methodology.md`.
 
 ## 1. Embedded language tables (v9/v10 engine)
 
-Committed artifacts in `crates/lng-core/src/data/`:
+Committed artifacts in `crates/lng-core/src/data/` (rebuilt for v10 on
+2026-12-19 by adding original curated v10 slang entries to the lexicons; raw
+Tatoeba source exports and trigram tables are unchanged from v9):
 
 | File | Bytes | SHA-256 |
 |---|---:|---|
-| `en.lex` | 414,377 | `9e8404468eaf7633171d9ed0a3300c323a30e531545c69972688410de563102f` |
-| `ru.lex` | 706,877 | `b19f76aa1d3ee278285b8ef8f3dd73f1467e4791849fc5d9fbaf9a832ca49a49` |
-| `en.tri` | 19,688 | `96d94632105d2cdc5f8e0c2aeb72fbc695c416a8dad2d4fe42d4c722468d7343` |
-| `ru.tri` | 39,309 | `0784a921de2fff172e03ccca99016d2c642322d233855df2b7a3813245218824` |
-| `build_stats.txt` | 427 | `25f943fb92417c505bc608d035775860187d5f257858a9f5bf4972100f8d59af` |
+| `en.lex` | 414,692 | `891cbb81378652338a41b01e6d174467828f94328e31adabb19eea93728b7a96` |
+| `ru.lex` | 707,930 | `985658a18df8d0b6537f6702e92632b5fb3c95b291a48df97f1b07b7444ac3c2` |
+| `en.tri` | 19,688 | `96d94632105d2cdc5f8e0c2aeb72fbc695c416a8dad2d4fe42d4c722468d7343` (unchanged) |
+| `ru.tri` | 39,309 | `0784a921de2fff172e03ccca99016d2c642322d233855df2b7a3813245218824` (unchanged) |
+| `build_stats.txt` | 427 | `28899515dd4d2f38b847e2621b85fa6d80eee75b25102dab09dc76207016c6d0` |
+
+The four embedded table files total 1,181,619 bytes (v9: 1,180,251 bytes; the
+increase is solely from the lexicon hash additions). `build_stats.txt` records
+the unchanged raw source TSV hashes and the new lexicon counts below.
 
 (Identical legacy copies of the v8.1 `eng.bin`/`rus.bin` remain in
 `src/correction/`; see Section 2.)
@@ -61,18 +67,23 @@ Committed artifacts in `crates/lng-core/src/data/`:
 3. Lexicon: top 45,000 English / 75,000 Russian train words plus LNG's original
    curated slang lists (Section 3), stored as sorted 64-bit FNV-1a hashes with
    quantized `log10` word probabilities (`LXL1`). Final embedded lexicon totals
-   include slang: 46,041 English entries (45,000 corpus + 1,041 slang
-   additions) and 78,541 Russian entries (75,000 corpus + 3,541 slang
-   additions).
+   include slang: 46,076 English entries (45,000 corpus + 1,076 slang
+   additions) and 78,658 Russian entries (75,000 corpus + 3,658 slang
+   additions). The v10 rebuild added 35 English / 117 Russian slang entries
+   absent from the corpus top lists; raw source exports and trigram tables did
+   not change.
 4. Trigram model: quantized smoothed character-trigram conditional `log10`
-   probabilities with shared start/end sentinels (`TRI1`).
+   probabilities with shared start/end sentinels (`TRI1`); `en.tri` and
+   `ru.tri` are byte-identical to v9.
 5. Build statistics from `build_stats.txt`:
    - English: 1,634,714 train sentences, 12,624,344 tokens, 74,890 types,
-     46,041 total lexicon entries including slang (45,000 corpus + 1,041 slang
+     46,076 total lexicon entries including slang (45,000 corpus + 1,076 slang
      additions), 19,683 trigram bytes.
    - Russian: 996,485 train sentences, 5,697,190 tokens, 147,505 types,
-     78,541 total lexicon entries including slang (75,000 corpus + 3,541 slang
+     78,658 total lexicon entries including slang (75,000 corpus + 3,658 slang
      additions), 39,304 trigram bytes.
+   - Raw source TSV SHA-256 values recorded by the builder are unchanged from
+     v9 (`39080818…` English, `5a6412f0…` Russian).
 6. No sentence text is stored in the embedded tables; they contain only hashes
    and quantized statistics. Attribution/change notice for the derived tables
    is in `THIRD-PARTY-NOTICES.txt`.
@@ -112,18 +123,40 @@ Committed artifacts in `crates/lng-core/src/data/`:
 
 ## 3. Original curated slang lists
 
-- `tools/slang_en.txt` (15,222 bytes, 2,160 lines including comments; SHA-256
-  `bdfae85056b91963de60804fce30e15aed5c9b97c8d1e391168c99c294c08642`) and
-  `tools/slang_ru.txt` (72,432 bytes, 4,845 lines including comments; SHA-256
-  `15d3959738cf78f2dc5ef15f48155cc574348e4fbd5c60d174f7b9f7254ba488`).
+- `tools/slang_en.txt` (15,750 bytes, 2,218 lines including comments and blank
+  lines; SHA-256
+  `b86b3c1a80e983a8b5668b8a5eac7cb855ba59c30e6e16c4086ff507952b575a`) and
+  `tools/slang_ru.txt` (74,241 bytes, 4,969 lines including comments and blank
+  lines; SHA-256
+  `b0c1c116fff4b52da48956867c37e577f7c54a34f9a7486e6269877ddf8e53b5`).
 - Both files state in their headers that they are original LNG work curated for
-  v9, created for LNG and not copied from third-party slang dictionaries. A
-  trailing `*` marks a common form with a higher prior (builder uses `-4.7`
-  for starred and `-5.6` for unstarred entries).
-- `tools/build_language_tables.py` lowercases entries, skips comments/blank
-  lines, filters tokens outside the EN/RU alphabet or longer than 32
-  characters, and appends entries absent from the corpus top lists (1,041 EN /
-  3,541 RU additions per `build_stats.txt`). Entries are compiled into
+  v9, created for LNG and not copied from third-party slang dictionaries; v10
+  appends new sections marked as original v10 curated additions. A trailing `*`
+  marks a common form with a higher prior (builder uses `-4.7` for starred and
+  `-5.6` for unstarred entries).
+- **v10 additions (176 original curated entries):** +55 English and +121
+  Russian token lines (plus 3 comment lines per file). Of these, 35 English and
+  117 Russian entries were absent from the corpus top lists and were added to
+  the embedded lexicons (`build_stats.txt`: 1,076 EN / 3,658 RU total slang
+  additions, up from 1,041 / 3,541 in v9); the remainder already appeared in
+  the corpus lexicons. Entries include the short forms `чд*`, `бл*`, `эт*` and
+  contemporary slang, internet, gaming and developer loanword forms (for
+  example `вайбкодинг`, `кринжа`, `тильт`, `клатчу`, `ростер`, `ишью`,
+  `мердж`, `фичефлаг`, `чекать`, `орнуть`; `vibecode`, `slop`, `frag`,
+  `smurfs`, `tilts`, `pwned`, `glitch`, `laggy`, `pinged` inflections).
+- **Clean-room basis:** the v10 additions are original LNG authorship derived
+  only from behavioral public usage observations recorded in R1 research
+  (`docs/research/REFERENCES.md`, accessed 2026-12-19). No definitions or
+  example text were copied from Wiktionary/Kaikki, Wikipedia, GitHub Docs,
+  CLDR, Gramota, ADS, Urban Dictionary or any other third-party dictionary or
+  word list; no CC BY-SA data was ingested. No sealed, evaluation or holdout
+  rows (`sealed_v10`, `final_v10` or legacy v9 suites) were used to choose or
+  add entries.
+- `tools/build_language_tables.py` (SHA-256
+  `2b9359a3ce995628f2bc8a4df55595692678262d025f3810d8ff5e3278d702be`,
+  unchanged from v9) lowercases entries, skips comments/blank lines, filters
+  tokens outside the EN/RU alphabet or longer than 32 characters, and appends
+  entries absent from the corpus top lists. Entries are compiled into
   `en.lex`/`ru.lex` as hashes; the plaintext lists are committed only in
   `tools/`. `tools/build_informal_benchmark.py` samples isolated-word
   benchmark rows from these lists with a fixed seed (dev/sealed disjoint).
@@ -187,6 +220,39 @@ Builders are Python 3 standard-library only. Frozen hashes below match
   work. No engine, threshold or dataset changes were made after the final
   sealed run per `docs/benchmarks/evaluation.md`.
 
+### v10 evaluation data (external; aggregate reporting only)
+
+- **Public acceptance suite (committed):** `tests/v10_acceptance.tsv` (293
+  original authored rows: 102 targets, 188 negatives, 3 ambiguity guards; 40
+  `required` rows) and `crates/lng-core/tests/v10_acceptance.rs`, authored
+  under independent EVAL-OWNER from the public `lng_core` API with no
+  allowlist. Documentation: `docs/benchmarks/v10-acceptance.md`.
+- **Validation `sealed_v10` (external, not committed):** 37,829 rows (10,346
+  targets / 27,483 valid), SHA-256
+  `c94fe19fc8b30a93c0708d9d65c1aa154745198dcff19b8030e25f40a18db1fc`,
+  manifest SHA-256
+  `710b514f50d5e91bd47a730d0c3461fe5b7f6557cd8c6dfc66962fffbc2f8e72`, seed
+  `20261219`. Built 2026-12-19 from fresh Tatoeba CC BY 2.0 FR exports
+  (downloaded 2026-12-19; only 507 unseen English / 1,370 unseen Russian
+  sentence IDs beyond the v9 exports, insufficient for 10,000 negatives per
+  direction), Project Gutenberg public-domain English texts (Project Gutenberg
+  headers stripped), 600 Russian Wikipedia articles (CC BY-SA 4.0; used only
+  for internal evaluation and not redistributed), held-out public slang
+  research terms absent from the v9 `tools/slang_*.txt` hashes, and authored
+  mixed-language/typo/high-risk fixtures. All v9 raw sentence IDs were
+  excluded; dedup and split transforms are recorded in its external manifest.
+  Because category/taxonomy aggregates were shared across multiple candidate
+  iterations, `sealed_v10` is now **non-blind development/validation**, not a
+  blind holdout. `docs/benchmarks/v10-evaluation.md` reports aggregates only
+  and reproduces no sealed rows.
+- **Reserved final holdout `final_v10` (external, not committed):** 31,410
+  rows, seed `20261220`, SHA-256
+  `16a748c7d0e35632f914c58b9c4a95f0a18612ba24373a50998f0c13face8af1`,
+  manifest SHA-256
+  `f73ccafeaf36f6c25e56fc22baab147a31253654a17acd3cab597d7c0860f640`. Frozen
+  outside the repository and untouched at the time of this draft; final
+  metrics are **to be added in a follow-up** and are not claimed here.
+
 ## 5. Exclusions (not used)
 
 - **No third-party frequency/word lists in final tables or evaluation data:**
@@ -198,7 +264,10 @@ Builders are Python 3 standard-library only. Frozen hashes below match
   are not inputs to `tools/build_language_tables.py`,
   `tools/build_eval_datasets.py`, `tools/build_special_datasets.py` or
   `tools/build_informal_benchmark.py` (which read only Tatoeba exports and/or
-  LNG's own slang lists/lexicon hashes).
+  LNG's own slang lists/lexicon hashes). The external `sealed_v10` validation
+  split used fresh Tatoeba exports, Gutenberg and Russian Wikipedia text as
+  described in Section 4 for internal evaluation only; none of it entered the
+  embedded language tables or slang lists.
 - **No competitor code, assets, tables, models or tests:** none from KeySwitch,
   Mahou, Switcher, Ghbdtn, Yandex Punto, AML Maple, XNeur, FluentSwitcher,
   Caramba or other layout switchers is copied, translated or ported into LNG.
@@ -226,12 +295,15 @@ Builders are Python 3 standard-library only. Frozen hashes below match
    tables, models or updates in the background at runtime. Any table change
    requires a new versioned release with updated hashes, notices and
    provenance.
-2. **Future local personalization.** Any future learning/personalization must
-   remain local and user-controlled, with no raw logs and no telemetry/network
-   upload by default. Do not persist raw typed text, preceding context or chat
-   content; prefer bounded in-memory state or hashes/allow-lists with clear
-   reset. Any such feature needs privacy review and documentation before
-   shipping.
+2. **Local personalization (v10).** Learning/personalization remains local
+   and user-controlled, with no raw logs and no telemetry/network upload by
+   default. Do not persist raw typed text, preceding context or chat content;
+   v10 persists only keyed identifiers, coarse context buckets, counters,
+   stamps and integrity data under `%LOCALAPPDATA%\LNG` with a DPAPI-protected
+   key, plus in-memory bounded feedback snapshots, and provides tray
+   enable/disable and reset. Engine wiring of learned bias is deferred in
+   `10.0.0-rc.1`; any wiring or extension requires privacy review, tests and
+   documentation before shipping.
 3. **Contribution firewall.** Every new data source, list, table, fixture or
    benchmark row requires the provenance manifest and review in
    `docs/research/CLEAN_ROOM.md`: source URL, access date, snapshot/version,
@@ -255,10 +327,25 @@ Builders are Python 3 standard-library only. Frozen hashes below match
   `tools/build_special_datasets.py` and `tools/build_informal_benchmark.py`
   declare original authored data; `tests/make-trigrams.mjs` pins the CC0 TSV
   hashes.
-- **Hash checks:** `build_stats.txt` TSV hashes match `THIRD-PARTY-NOTICES.txt`
-  and `docs/benchmarks/evaluation.md`; legacy `src/correction/{eng,rus}.bin`
-  are byte-identical to `crates/lng-core/src/{eng,rus}.bin`; committed table
-  file SHA-256 values are listed in Section 1.
+- **Hash checks (2026-12-19):** embedded v10 tables match Section 1
+  (`en.lex` `891cbb81…`, `ru.lex` `985658a1…`, unchanged `en.tri`
+  `96d94632…` and `ru.tri` `0784a921…`, `build_stats.txt` `28899515…`);
+  `tools/slang_en.txt` (`b86b3c1a…`, 2,218 lines) and `tools/slang_ru.txt`
+  (`b0c1c116…`, 4,969 lines) match Section 3; `build_stats.txt` raw TSV hashes
+  are unchanged and match `THIRD-PARTY-NOTICES.txt` and
+  `docs/benchmarks/evaluation.md`; legacy `src/correction/{eng,rus}.bin` are
+  byte-identical to `crates/lng-core/src/{eng,rus}.bin`; external
+  `sealed_v10.tsv`/`manifest.json` and `final_v10.tsv`/`manifest.json` match
+  the SHA-256 values listed in Section 4 (rows were not read or inspected for
+  this documentation pass).
+- **v10 test verification (Linux aarch64, 2026-12-19):** `lng-core` release
+  tests pass 68 library + 28 personalization core + 11 engine invariants +
+  public acceptance 293/293; `edit_guard` 24 pure tests and `personal_host` 20
+  pure tests; `render_preview` 7/7 Python tests and 36 stub glass/backdrop
+  tests; v10 synthetic preview PNG hashes reproduce. Windows-target
+  `cargo check --tests` is compile-only; Windows-native CI/build/package,
+  interactive Windows verification and the final `final_v10` holdout run were
+  still pending at draft time.
 - **Cargo.lock / crate verification (offline):** 17 locked packages = 2
   first-party workspace crates + 15 registry crates. All 15 registry `.crate`
   archives exist in the local cargo cache and their SHA-256 matched the

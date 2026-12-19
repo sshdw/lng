@@ -44,13 +44,14 @@ LNG's 8.1 detector profiles, bigram/vowel/suffix scoring and development
 corpus were adapted from Switch Please. The 8.1 baseline implementation is
 preserved in crates/lng-core/src/v81.rs with profiles_v81.rs, eng.bin and
 rus.bin for baseline evaluation and rollback reference; legacy tracked copies
-of the tables and profiles remain under src/correction/. The v9 engine is an
+of the tables and profiles remain under src/correction/. The v9/v10 engine is an
 independent implementation; its research notes are in docs/research/.
 
-Tatoeba sentence data (v9 language tables)
-------------------------------------------
-LNG v9 embeds compact statistical tables derived from Tatoeba sentence
-exports:
+Tatoeba sentence data (v9/v10 language tables)
+----------------------------------------------
+LNG v9/v10 embed compact statistical tables derived from Tatoeba sentence
+exports (v10 rebuilt the lexicon tables by adding original curated slang
+vocabulary only; raw source exports and trigram tables are unchanged from v9):
   crates/lng-core/src/data/en.lex
   crates/lng-core/src/data/ru.lex
   crates/lng-core/src/data/en.tri
@@ -75,16 +76,26 @@ Changes made by LNG (generator: tools/build_language_tables.py):
   excluded from the embedded tables.
 - Text was lowercased and tokenized into English/Russian words (length <= 32)
   to build the 45,000-word English and 75,000-word Russian frequency
-  lexicons, plus LNG's original curated slang entries (1,041 English and 3,541
-  Russian entries not already present in the corpus top lists).
-- Final embedded lexicon totals include slang: 46,041 English entries (45,000
-  corpus + 1,041 slang additions) and 78,541 Russian entries (75,000 corpus +
-  3,541 slang additions).
+  lexicons, plus LNG's original curated slang entries (1,076 English and 3,658
+  Russian entries not already present in the corpus top lists; v10 adds 35
+  English and 117 Russian absent-from-corpus entries to the v9 counts of 1,041
+  and 3,541).
+- Final embedded lexicon totals include slang: 46,076 English entries (45,000
+  corpus + 1,076 slang additions) and 78,658 Russian entries (75,000 corpus +
+  3,658 slang additions).
 - The tables store 64-bit FNV-1a hashes of words with quantized log10 word
   probabilities, and quantized smoothed character-trigram conditional log10
   probabilities with shared start/end sentinels. No sentence text is
   redistributed.
 - Build statistics are recorded in crates/lng-core/src/data/build_stats.txt.
+- v10 derived artifact SHA-256 (2026-12-19):
+  en.lex 891cbb81378652338a41b01e6d174467828f94328e31adabb19eea93728b7a96
+  ru.lex 985658a18df8d0b6537f6702e92632b5fb3c95b291a48df97f1b07b7444ac3c2
+  en.tri 96d94632105d2cdc5f8e0c2aeb72fbc695c416a8dad2d4fe42d4c722468d7343 (unchanged)
+  ru.tri 0784a921de2fff172e03ccca99016d2c642322d233855df2b7a3813245218824 (unchanged)
+  build_stats.txt 28899515dd4d2f38b847e2621b85fa6d80eee75b25102dab09dc76207016c6d0
+  The raw source hashes below are unchanged; no new Tatoeba source data was
+  used for the v10 table rebuild.
 
 Source file SHA-256 (decompressed TSV):
   English: 39080818f25ad6d79294348dc7e62ab37d385daab3d953579d7fd417f3dad7a9
@@ -110,11 +121,23 @@ Russian c6dd1bd81d48d56e1a832e5d435273e1f9246289f9ced0d4196fa866dcae3b9c).
 
 Curated slang lists
 -------------------
-tools/slang_en.txt and tools/slang_ru.txt are original LNG work created for
-v9, not copied from third-party slang dictionaries. A trailing "*" marks a
-common form with a higher prior in tools/build_language_tables.py. Entries
-are compiled into crates/lng-core/src/data/en.lex and ru.lex as described
-above.
+tools/slang_en.txt (15,750 bytes, 2,218 lines including comments and blank
+lines; SHA-256 b86b3c1a80e983a8b5668b8a5eac7cb855ba59c30e6e16c4086ff507952b575a)
+and tools/slang_ru.txt (74,241 bytes, 4,969 lines including comments and blank
+lines; SHA-256 b0c1c116fff4b52da48956867c37e577f7c54a34f9a7486e6269877ddf8e53b5)
+are original LNG work: the v9 base lists made for LNG, not copied from
+third-party slang dictionaries, plus 176 original v10 curated entries (+55
+English / +121 Russian token lines, plus 3 comment lines per file). The v10
+additions include short forms чд*, бл*, эт* and contemporary slang, gaming,
+internet and developer loanwords; 35 English and 117 Russian additions were
+absent from the corpus top lists and were compiled into en.lex/ru.lex. The
+v10 entries are original LNG authorship based only on public usage
+observations (behavioral research recorded in docs/research/REFERENCES.md). No
+definitions were copied, no third-party dictionary or CC BY-SA vocabulary list
+was ingested, and no sealed/evaluation/holdout rows were used. A trailing "*"
+marks a common form with a higher prior in tools/build_language_tables.py.
+Entries are compiled into crates/lng-core/src/data/en.lex and ru.lex as
+described above.
 
 Benchmark data and committed output excerpts
 --------------------------------------------
@@ -125,7 +148,16 @@ special/informal fixtures, and original LNG work. See
 docs/benchmarks/NOTICE.md for the attribution and change notice for committed
 output excerpts, and docs/PROVENANCE.md for the full data pipeline, hashes and
 exclusions. The final v9 sealed evaluation is non-blind (see
-docs/benchmarks/evaluation.md and docs/benchmarks/NOTICE.md).
+docs/benchmarks/evaluation.md and docs/benchmarks/NOTICE.md). v10 public
+acceptance rows (tests/v10_acceptance.tsv) are original authored LNG fixtures.
+The external v10 validation split sealed_v10 (now non-blind development) and
+reserved final holdout final_v10 are not committed or redistributed;
+docs/benchmarks/v10-evaluation.md reports aggregates only. sealed_v10 was built
+from fresh Tatoeba CC BY 2.0 FR exports (attribution Tatoeba Association and
+Tatoeba contributors), Project Gutenberg public-domain English texts, 600
+Russian Wikipedia articles used only for internal evaluation under CC BY-SA
+4.0 (not redistributed), public slang research terms, and authored fixtures;
+see docs/PROVENANCE.md and docs/benchmarks/v10-evaluation.md.
 
 Rust dependencies (Windows build)
 ---------------------------------
@@ -513,5 +545,5 @@ tools/render_preview/** is an internal offline preview harness: it compiles this
 repository's own src/glass.rs and src/backdrop.rs (and extracts the repository's
 own v8.1 src/glass.rs from git history for comparison) against a minimal stub
 of Windows API imports, using Python 3 standard library only. It adds no
-third-party code, data or assets. The generated PNGs in v9-evidence/ are
-synthetic offline renders, not Windows desktop captures.
+third-party code, data or assets. The generated PNGs in v9-evidence/ and
+v10-evidence/ are synthetic offline renders, not Windows desktop captures.

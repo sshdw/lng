@@ -127,7 +127,7 @@ and tools/slang_ru.txt (74,241 bytes, 4,969 lines including comments and blank
 lines; SHA-256 b0c1c116fff4b52da48956867c37e577f7c54a34f9a7486e6269877ddf8e53b5)
 are original LNG work: the v9 base lists made for LNG, not copied from
 third-party slang dictionaries, plus 176 original v10 curated entries (+55
-English / +121 Russian token lines, plus 3 comment lines per file). The v10
+English / +121 Russian token lines, plus 2 comment lines plus a blank separator per file). The v10
 additions include short forms чд*, бл*, эт* and contemporary slang, gaming,
 internet and developer loanwords; 35 English and 117 Russian additions were
 absent from the corpus top lists and were compiled into en.lex/ru.lex. The

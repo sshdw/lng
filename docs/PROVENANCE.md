@@ -135,7 +135,7 @@ the unchanged raw source TSV hashes and the new lexicon counts below.
   marks a common form with a higher prior (builder uses `-4.7` for starred and
   `-5.6` for unstarred entries).
 - **v10 additions (176 original curated entries):** +55 English and +121
-  Russian token lines (plus 3 comment lines per file). Of these, 35 English and
+  Russian token lines (plus 2 comment lines plus a blank separator per file). Of these, 35 English and
   117 Russian entries were absent from the corpus top lists and were added to
   the embedded lexicons (`build_stats.txt`: 1,076 EN / 3,658 RU total slang
   additions, up from 1,041 / 3,541 in v9); the remainder already appeared in

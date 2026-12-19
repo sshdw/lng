@@ -91,6 +91,17 @@ unsafe extern "system" {
     ) -> *mut c_void;
 }
 
+// Session-lock/unlock broadcasts require registering the top-level tray
+// window with WTS. Declared directly so no Cargo feature changes are needed.
+#[link(name = "wtsapi32")]
+unsafe extern "system" {
+    fn WTSRegisterSessionNotification(hwnd: HWND, flags: u32) -> BOOL;
+    fn WTSUnRegisterSessionNotification(hwnd: HWND) -> BOOL;
+}
+
+/// `NOTIFY_FOR_THIS_SESSION`.
+const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+
 pub unsafe fn create_mutex() -> MutexStatus {
     unsafe {
         let mut name: Vec<u16> = "Local\\LngPill".encode_utf16().collect();
@@ -129,6 +140,9 @@ pub unsafe fn create_tray_window(instance: HINSTANCE) -> Option<HWND> {
             None,
         )
         .ok()?;
+        // Best-effort: WM_WTSSESSION_CHANGE is only delivered after a
+        // successful registration; WM_POWERBROADCAST is broadcast regardless.
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         TRAY_HWND.store(hwnd.0, Ordering::Release);
         Some(hwnd)
     }
@@ -140,6 +154,7 @@ pub unsafe fn abandon_tray_window(hwnd: HWND) {
             return;
         }
         TRAY_HWND.store(std::ptr::null_mut(), Ordering::Release);
+        let _ = WTSUnRegisterSessionNotification(hwnd);
         let _ = DestroyWindow(hwnd);
     }
 }
@@ -245,6 +260,14 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
             present::on_display_change();
+            return LRESULT(0);
+        }
+        if msg == present::WM_POWERBROADCAST_RAW {
+            present::on_power_session_change(msg, wparam.0);
+            return LRESULT(1);
+        }
+        if msg == present::WM_WTSSESSION_CHANGE_RAW {
+            present::on_power_session_change(msg, wparam.0);
             return LRESULT(0);
         }
         if msg == WM_TRAYICON {
@@ -435,6 +458,7 @@ unsafe fn shutdown(session: *mut Session) {
         if !tray.is_invalid() {
             TRAY_HWND.store(std::ptr::null_mut(), Ordering::Release);
             (*session).tray = HWND::default();
+            let _ = WTSUnRegisterSessionNotification(tray);
             let _ = SetWindowLongPtrW(tray, GWLP_USERDATA, 0);
             let _ = DestroyWindow(tray);
         }

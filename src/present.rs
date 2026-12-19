@@ -274,6 +274,48 @@ pub fn on_motion_settings_change() {
     });
 }
 
+/// Power/session broadcast message ids. The `windows` crate feature set used
+/// by this binary does not include `Win32::System::Power` or Terminal
+/// Services, so the documented raw message/wParam values are matched here.
+pub const WM_POWERBROADCAST_RAW: u32 = 0x0218;
+pub const WM_WTSSESSION_CHANGE_RAW: u32 = 0x02B1;
+
+/// True when a power or terminal-session notification must discard a captured
+/// backdrop: suspend/resume (lock screen, sleep, hibernate, fast startup) and
+/// session lock/unlock or console/remote (dis)connect can all leave stale or
+/// protected pixels in the map. Pure so it is testable without Win32 state.
+pub fn session_event_invalidates(msg: u32, wparam: usize) -> bool {
+    let event = wparam as u32;
+    match msg {
+        // PBT_APMSUSPEND, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND,
+        // PBT_APMRESUMEAUTOMATIC.
+        WM_POWERBROADCAST_RAW => matches!(event, 0x0004 | 0x0006 | 0x0007 | 0x0012),
+        // WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
+        // WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK.
+        WM_WTSSESSION_CHANGE_RAW => matches!(event, 1 | 2 | 3 | 4 | 7 | 8),
+        _ => false,
+    }
+}
+
+/// Drop the captured backdrop on a power/session transition and recompose
+/// live material once. Bounded: it performs at most one redraw and re-arms
+/// (or, with no frame left, kills) the one-shot backdrop timer.
+pub fn on_power_session_change(msg: u32, wparam: usize) {
+    if !session_event_invalidates(msg, wparam) {
+        return;
+    }
+    let _ = with_presenter(|presenter| {
+        let now = ticks();
+        presenter.last_frame = None;
+        let had = presenter.backdrop.invalidate();
+        if had && presenter.on_screen && !presenter.redraw(now) {
+            presenter.hide_now();
+            return;
+        }
+        presenter.sync_backdrop_timer(now);
+    });
+}
+
 pub fn on_display_change() {
     let _ = with_presenter(|presenter| {
         presenter.backdrop.invalidate();
@@ -2629,6 +2671,24 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_and_session_events_invalidate_only_on_transitions() {
+        for w in [0x0004usize, 0x0006, 0x0007, 0x0012] {
+            assert!(session_event_invalidates(WM_POWERBROADCAST_RAW, w));
+        }
+        for w in [0usize, 0x0005, 0x0010, 0x8013] {
+            assert!(!session_event_invalidates(WM_POWERBROADCAST_RAW, w));
+        }
+        for w in [1usize, 2, 3, 4, 7, 8] {
+            assert!(session_event_invalidates(WM_WTSSESSION_CHANGE_RAW, w));
+        }
+        for w in [0usize, 5, 6, 9, 0x100] {
+            assert!(!session_event_invalidates(WM_WTSSESSION_CHANGE_RAW, w));
+        }
+        assert!(!session_event_invalidates(WM_DISPLAYCHANGE, 7));
+        assert!(!session_event_invalidates(WM_DPICHANGED, 7));
+    }
 
     #[test]
     fn resolve_averages_all_four_premultiplied_samples_per_pixel() {

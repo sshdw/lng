@@ -14,6 +14,7 @@ mod backdrop;
 mod focus_track;
 mod glass;
 mod correction;
+mod edit_guard;
 mod practice;
 mod layout_codes;
 mod pill_geom;

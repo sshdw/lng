@@ -805,9 +805,13 @@ fn personalize_typo(
         return Some(typo);
     }
     let margin = f64::from(typo.features.margin);
-    if delta < 0.0 && margin + delta < PERSONAL_KEEP_MIN_MARGIN {
-        trace.suppress(delta);
-        return None;
+    if delta < 0.0 {
+        if margin + delta < PERSONAL_KEEP_MIN_MARGIN {
+            trace.suppress(delta);
+            return None;
+        }
+        // Clear typo gain: negative Keep has no effect on an unmarginal edit.
+        return Some(typo);
     }
     typo.features.personal_bias_applied = delta as f32;
     typo.confidence = decision::replace_confidence_biased(
@@ -1081,24 +1085,23 @@ fn evaluate(
                 // Personal bias applies only after the hard collision guards
                 // above, and only to the frequency margin of an accepted
                 // precursor (never to source protection or context absence).
+                // Positive Prefer may rescue a marginal collision; negative
+                // Keep never weakens legacy acceptance here (the bounded
+                // margin floor below decides whether a legacy conversion is
+                // marginal enough to veto).
                 let legacy_freq_ok = alt.score >= raw.score - COLLISION_FREQ_DEFICIT
                     || strong_current_ctx;
-                let eff_freq_ok = if personal.is_disabled() {
-                    legacy_freq_ok
-                } else {
+                let mut eff_freq_ok = legacy_freq_ok;
+                if !personal.is_disabled() {
                     personal_delta = personal_candidate_delta(personal, m);
                     personal_queried = true;
-                    if personal_delta == 0.0 {
-                        legacy_freq_ok
-                    } else {
-                        (alt.score + personal_delta) >= raw.score - COLLISION_FREQ_DEFICIT
-                            || strong_current_ctx
+                    if personal_delta > 0.0 {
+                        eff_freq_ok = (alt.score + personal_delta)
+                            >= raw.score - COLLISION_FREQ_DEFICIT
+                            || strong_current_ctx;
                     }
-                };
+                }
                 if !(enough_ctx && eff_freq_ok) {
-                    if personal_delta < 0.0 && enough_ctx && legacy_freq_ok {
-                        trace.suppress(personal_delta);
-                    }
                     return None;
                 }
                 if personal_delta > 0.0 && eff_freq_ok && !legacy_freq_ok {
@@ -1179,10 +1182,14 @@ fn evaluate(
                     personal_delta = personal_candidate_delta(personal, m);
                     personal_queried = true;
                 }
-                let eff_margin = if personal_delta == 0.0 {
-                    margin
-                } else {
+                // Only positive Prefer may relax a legacy-rejected marginal
+                // threshold. Negative Keep never rejects at these gates; a
+                // legacy conversion is suppressed below only when its adjusted
+                // margin falls under PERSONAL_KEEP_MIN_MARGIN.
+                let eff_margin = if personal_delta > 0.0 {
                     margin + personal_delta
+                } else {
+                    margin
                 };
                 if n == 2 {
                     let passes = |candidate_margin: f64| {
@@ -1194,9 +1201,6 @@ fn evaluate(
                         ctx_ok || no_ctx || implausible || ctx_override
                     };
                     if !passes(eff_margin) {
-                        if personal_delta < 0.0 && passes(margin) {
-                            trace.suppress(personal_delta);
-                        }
                         return None;
                     }
                     if personal_delta > 0.0 && !passes(margin) {
@@ -1211,9 +1215,6 @@ fn evaluate(
                             || (strong_target && candidate_margin >= -2.5)
                     };
                     if !passes(eff_margin) {
-                        if personal_delta < 0.0 && passes(margin) {
-                            trace.suppress(personal_delta);
-                        }
                         return None;
                     }
                     if personal_delta > 0.0 && !passes(margin) {
@@ -1230,9 +1231,6 @@ fn evaluate(
                             && !(support < -0.55 && candidate_margin < need + 2.0)
                     };
                     if !passes(eff_margin) {
-                        if personal_delta < 0.0 && passes(margin) {
-                            trace.suppress(personal_delta);
-                        }
                         return None;
                     }
                     if personal_delta > 0.0 && !passes(margin) {
@@ -1247,11 +1245,15 @@ fn evaluate(
         if !personal_queried && !personal.is_disabled() {
             personal_delta = personal_candidate_delta(personal, m);
         }
-        // Negative (Keep) bias can veto a marginal accepted conversion only
-        // after all hard guards passed; high-margin conversions stay intact.
-        if personal_delta < 0.0 && margin + personal_delta < PERSONAL_KEEP_MIN_MARGIN {
-            trace.suppress(personal_delta);
-            return None;
+        // Negative (Keep) bias can veto only a marginal accepted conversion
+        // whose adjusted margin falls below the bounded floor. High-margin
+        // conversions are unchanged legacy decisions (bias ignored entirely).
+        if personal_delta < 0.0 {
+            if margin + personal_delta < PERSONAL_KEEP_MIN_MARGIN {
+                trace.suppress(personal_delta);
+                return None;
+            }
+            personal_delta = 0.0;
         }
         let tier = if alt.exact { 4 } else { 3 };
         let mut quality = if alt.known {
@@ -1366,100 +1368,62 @@ fn evaluate(
     if raw_avg > UNKNOWN_SRC_AVG_CEIL {
         return None;
     }
-    let personal_delta = personal_candidate_delta(personal, m);
-    let delta_avg = if personal_delta == 0.0 {
-        0.0
-    } else {
-        personal_delta / alt_steps
+    // Unknown-target trigram/floor acceptance is intentionally closed to
+    // personalization: a positive delta must never rescue a nonword that
+    // failed legacy structural/layout/trigram/unknown-target floors, and a
+    // negative delta must not suppress an accepted layout-alone conversion.
+    // Callback is not consulted on this branch.
+    let certain_layout_alone = !m.punct_keys
+        && raw_avg <= LAYOUT_ALONE_SRC_AVG
+        && alt_avg >= LAYOUT_ALONE_ALT_AVG
+        && diff_avg >= LAYOUT_ALONE_DIFF
+        && support >= -0.2;
+    let mut floor = match m.case {
+        layout::CaseMode::Title if strong_target => UNKNOWN_TITLE_AVG_FLOOR,
+        layout::CaseMode::CapsPrefix if strong_target => UNKNOWN_TITLE_AVG_FLOOR,
+        layout::CaseMode::Upper if strong_target => UNKNOWN_UPPER_AVG_FLOOR,
+        _ if n == 3 => -1.75,
+        _ => UNKNOWN_AVG_FLOOR,
     };
-    let eff_alt_avg = if personal_delta == 0.0 {
-        alt_avg
-    } else {
-        alt_avg + delta_avg
-    };
-    let eff_diff_avg = if personal_delta == 0.0 {
-        diff_avg
-    } else {
-        diff_avg + delta_avg
-    };
+    if strong_target && n >= 4 && m.case == layout::CaseMode::Lower {
+        floor = floor.min(UNKNOWN_LOWER_STRONG_AVG_FLOOR);
+        if alt_avg < UNKNOWN_LOWER_STRONG_AVG_FLOOR && diff_avg >= UNKNOWN_DEEP_MIN_DIFF {
+            floor = floor.min(UNKNOWN_LOWER_DEEP_AVG_FLOOR);
+        }
+        // Deeply implausible source gibberish with a much better target and
+        // strong current target-language context may be a rare/unknown word.
+        if alt_avg < UNKNOWN_LOWER_DEEP_AVG_FLOOR && diff_avg >= 1.0 && raw_avg <= -3.0 {
+            floor = floor.min(-3.4);
+        }
+    }
+    if certain_layout_alone {
+        floor = floor.min(LAYOUT_ALONE_ALT_AVG);
+    }
+    if alt_avg < floor {
+        return None;
+    }
     let need_avg = match n {
         3 => UNKNOWN_NEED_AVG_3,
         4 => UNKNOWN_NEED_AVG_4,
         5 => UNKNOWN_NEED_AVG_5,
         _ => UNKNOWN_NEED_AVG_6,
     };
-    let passes = |candidate_alt_avg: f64, candidate_diff_avg: f64| -> bool {
-        let certain_layout_alone = !m.punct_keys
-            && raw_avg <= LAYOUT_ALONE_SRC_AVG
-            && candidate_alt_avg >= LAYOUT_ALONE_ALT_AVG
-            && candidate_diff_avg >= LAYOUT_ALONE_DIFF
-            && support >= -0.2;
-        let mut floor = match m.case {
-            layout::CaseMode::Title if strong_target => UNKNOWN_TITLE_AVG_FLOOR,
-            layout::CaseMode::CapsPrefix if strong_target => UNKNOWN_TITLE_AVG_FLOOR,
-            layout::CaseMode::Upper if strong_target => UNKNOWN_UPPER_AVG_FLOOR,
-            _ if n == 3 => -1.75,
-            _ => UNKNOWN_AVG_FLOOR,
-        };
-        if strong_target && n >= 4 && m.case == layout::CaseMode::Lower {
-            floor = floor.min(UNKNOWN_LOWER_STRONG_AVG_FLOOR);
-            if candidate_alt_avg < UNKNOWN_LOWER_STRONG_AVG_FLOOR
-                && candidate_diff_avg >= UNKNOWN_DEEP_MIN_DIFF
-            {
-                floor = floor.min(UNKNOWN_LOWER_DEEP_AVG_FLOOR);
-            }
-            // Deeply implausible source gibberish with a much better target and
-            // strong current target-language context may be a rare/unknown word.
-            if candidate_alt_avg < UNKNOWN_LOWER_DEEP_AVG_FLOOR
-                && candidate_diff_avg >= 1.0
-                && raw_avg <= -3.0
-            {
-                floor = floor.min(-3.4);
-            }
-        }
-        if certain_layout_alone {
-            floor = floor.min(LAYOUT_ALONE_ALT_AVG);
-        }
-        if candidate_alt_avg < floor {
-            return false;
-        }
-        let diff_ok = candidate_diff_avg >= need_avg
-            || (strong_target
-                && m.punct_keys
-                && candidate_alt_avg >= -1.85
-                && candidate_diff_avg >= -0.9)
-            || (strong_target && candidate_alt_avg >= -1.7 && candidate_diff_avg >= -0.35)
-            || (strong_target
-                && m.case == layout::CaseMode::Title
-                && candidate_alt_avg >= UNKNOWN_TITLE_DIFF_AVG_FLOOR
-                && candidate_diff_avg >= UNKNOWN_TITLE_DIFF_MIN);
-        if !diff_ok {
-            return false;
-        }
-        if support < -0.35 && candidate_diff_avg < need_avg + UNKNOWN_NEG_SUPPORT_PAD {
-            return false;
-        }
-        true
-    };
-    if !passes(eff_alt_avg, eff_diff_avg) {
-        if personal_delta < 0.0 && passes(alt_avg, diff_avg) {
-            trace.suppress(personal_delta);
-        }
+    let diff_ok = diff_avg >= need_avg
+        || (strong_target && m.punct_keys && alt_avg >= -1.85 && diff_avg >= -0.9)
+        || (strong_target && alt_avg >= -1.7 && diff_avg >= -0.35)
+        || (strong_target
+            && m.case == layout::CaseMode::Title
+            && alt_avg >= UNKNOWN_TITLE_DIFF_AVG_FLOOR
+            && diff_avg >= UNKNOWN_TITLE_DIFF_MIN);
+    if !diff_ok {
         return None;
     }
-    let personal_rescued = personal_delta > 0.0 && !passes(alt_avg, diff_avg);
-    if personal_delta < 0.0 && margin + personal_delta < PERSONAL_KEEP_MIN_MARGIN {
-        trace.suppress(personal_delta);
+    if support < -0.35 && diff_avg < need_avg + UNKNOWN_NEG_SUPPORT_PAD {
         return None;
     }
-    let certain_layout_alone = !m.punct_keys
-        && raw_avg <= LAYOUT_ALONE_SRC_AVG
-        && eff_alt_avg >= LAYOUT_ALONE_ALT_AVG
-        && eff_diff_avg >= LAYOUT_ALONE_DIFF
-        && support >= -0.2;
     // When both readings are unknown trigram matches, strongly prefer the
     // sentence-punctuation split over hallucinating an extra ю/б inflection.
-    let mut quality = eff_alt_avg * 100.0;
+    let mut quality = alt_avg * 100.0;
     if m.suffix.is_empty() && m.punct_keys && (m.raw.ends_with('.') || m.raw.ends_with(',')) {
         quality -= 50.0;
     }
@@ -1471,9 +1435,9 @@ fn evaluate(
         suffix_class,
         quality as i64,
         -(suffix_chars as i64),
-        (eff_diff_avg * 100.0) as i64,
+        (diff_avg * 100.0) as i64,
     );
-    let mut decided = accepted(
+    Some(accepted(
         m.cased_alt.clone() + &m.suffix,
         rank,
         if certain_layout_alone {
@@ -1488,12 +1452,8 @@ fn evaluate(
         current_support,
         margin,
         false,
-        personal_delta,
-    );
-    if personal_rescued {
-        decided.reason = "personal_prefer_rescued";
-    }
-    Some(decided)
+        0.0,
+    ))
 }
 
 const PUNCT_SUFFIX: &[char] = &['.', ',', '!', '?', '…', '—'];

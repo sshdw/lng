@@ -165,13 +165,15 @@ fn keep_bias_suppresses_marginal_conversion_only() {
     assert!((positive.features.personal_bias_applied - PREFER_LOG10_CAP as f32).abs() < 1e-6);
     assert_bounded(&positive);
 
-    // Clear high-margin conversion is not suppressed by the bounded cap.
+    // Clear high-margin conversion is unchanged legacy: a bounded Keep
+    // preference may veto only conversions whose adjusted margin falls below
+    // the acceptance floor.
     let clear_legacy = decide_context("ghbdtn", Direction::ToRu, ru, 0.0);
     assert_eq!(clear_legacy.action, Action::Replace);
     let clear = decide_context_personal("ghbdtn", Direction::ToRu, ru, 0.0, |_| Some(-1.2));
     assert_eq!(clear.action, Action::Replace);
     assert_eq!(clear.output, "привет");
-    assert!((clear.features.personal_bias_applied + 1.2).abs() < 1e-6);
+    assert_same_decision(&clear, &clear_legacy);
     assert_bounded(&clear);
 }
 
@@ -285,9 +287,14 @@ fn bias_cannot_bypass_hard_guards_and_guards_run_before_callback() {
         ("ОГРН", Direction::ToEn, "I want "),
         ("Ф.", Direction::ToEn, ""),
     ] {
-        let d = decide_context_personal(token, dir, ctx, 0.0, |_| Some(0.8));
+        let calls = Cell::new(0);
+        let d = decide_context_personal(token, dir, ctx, 0.0, |_| {
+            calls.set(calls.get() + 1);
+            Some(0.8)
+        });
         assert_eq!(d.action, Action::Keep, "{token:?} {dir:?}");
         assert_eq!(d.features.personal_bias_applied.to_bits(), 0.0f32.to_bits());
+        assert_eq!(calls.get(), 0, "short/word-initial guard callback: {token:?} {dir:?}");
     }
 
     // A prefix probe never replaces regardless of positive bias, and the
@@ -502,4 +509,192 @@ fn personal_bias_performance_stays_below_budget() {
         let _ = decide_context("ghbdtn", Direction::ToRu, ru, 0.0);
     }
     assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+
+#[test]
+fn unknown_target_trigram_branch_is_closed_to_bias_both_signs() {
+    let ru = "Я хочу сказать ";
+    let cases = [
+        ("ghvdtn", ""),
+        ("aea", ru),
+        ("gjcnb", ru),
+    ];
+    for (token, ctx) in cases {
+        let legacy = decide_context(token, Direction::ToRu, ctx, 0.0);
+        for delta in [0.8, -0.8, -1.2] {
+            let calls = Cell::new(0);
+            let d = decide_context_personal(token, Direction::ToRu, ctx, 0.0, |_| {
+                calls.set(calls.get() + 1);
+                Some(delta)
+            });
+            assert_same_decision(&d, &legacy);
+            assert_eq!(d.features.personal_bias_applied.to_bits(), 0.0f32.to_bits());
+            assert_eq!(calls.get(), 0, "unknown-target callback must not run: {token}");
+        }
+    }
+    let ghvdtn = decide_context("ghvdtn", Direction::ToRu, "", 0.0);
+    assert_eq!(ghvdtn.action, Action::Replace);
+    assert_eq!(ghvdtn.output, "прмвет");
+    let aea = decide_context("aea", Direction::ToRu, ru, 0.0);
+    assert_eq!(aea.action, Action::Keep);
+    assert_eq!(aea.output, "aea");
+}
+
+#[test]
+fn unknown_target_vowel_triple_scan_never_rescued_or_suppressed() {
+    let ru = "Я хочу сказать ";
+    let vowels = ['a', 'e', 'i', 'o', 'u'];
+    let mut scanned = 0usize;
+    for a in vowels {
+        for b in vowels {
+            for c in vowels {
+                let token: String = [a, b, c].iter().collect();
+                let Some(mapping) = lng_core::layout::map_core(&token, Direction::ToRu) else {
+                    continue;
+                };
+                if lng_core::score::analyze(lng_core::Lang::Ru, &mapping.alt).known {
+                    continue;
+                }
+                let legacy = decide_context(&token, Direction::ToRu, ru, 0.0);
+                for delta in [0.8, -1.2] {
+                    let d = decide_context_personal(&token, Direction::ToRu, ru, 0.0, |_| {
+                        Some(delta)
+                    });
+                    assert_same_decision(&d, &legacy);
+                }
+                scanned += 1;
+            }
+        }
+    }
+    assert!(scanned > 0);
+}
+
+#[test]
+fn above_floor_keep_attempts_do_not_suppress_known_target_conversions() {
+    let fn_legacy = decide_context("fn", Direction::ToRu, "", 0.0);
+    assert_eq!(fn_legacy.action, Action::Replace);
+    assert_eq!(fn_legacy.output, "ат");
+    assert!(fn_legacy.features.margin > 3.0);
+    for delta in [-0.8, -1.2] {
+        let d = decide_context_personal("fn", Direction::ToRu, "", 0.0, |_| Some(delta));
+        assert_eq!(d.action, Action::Replace);
+        assert_eq!(d.output, "ат");
+        assert_eq!(d.reason, "layout_exact_target");
+        assert_same_decision(&d, &fn_legacy);
+    }
+}
+
+#[test]
+fn differential_legacy_parity_across_acceptance_corpus() {
+    const TSV: &str = include_str!("../../../tests/v10_acceptance.tsv");
+    let mut checked = 0usize;
+    for line in TSV.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let dir = match cols[2] {
+            "ToRu" => Direction::ToRu,
+            "ToEn" => Direction::ToEn,
+            _ => continue,
+        };
+        let token = cols[3];
+        let before = cols[4];
+        let legacy = decide_context(token, dir, before, 0.0);
+        let no_bias = decide_context_personal(token, dir, before, 0.0, |_| None);
+        let zero_bias = decide_context_personal(token, dir, before, 0.0, |_| Some(0.0));
+        assert_same_decision(&legacy, &no_bias);
+        assert_same_decision(&legacy, &zero_bias);
+        assert_eq!(
+            correction_context_personal(token, dir, before, 0.0, |_| None),
+            correction_context(token, dir, before, 0.0)
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 293);
+}
+
+fn synthetic_word(mut index: usize, prefix: char) -> String {
+    index += 1;
+    let mut letters = Vec::new();
+    while index > 0 {
+        let rem = (index - 1) % 26;
+        letters.push((b'a' + rem as u8) as char);
+        index = (index - 1) / 26;
+    }
+    letters.reverse();
+    let mut out = String::new();
+    out.push(prefix);
+    out.extend(letters);
+    out
+}
+
+#[test]
+fn personal_bias_performance_with_full_store_and_mutex() {
+    use std::sync::Mutex;
+    let day = 0u32;
+    let mut store = PersonalStore::new(PersonalKey::new([0x44; 16]));
+    for index in 0..511usize {
+        let typed = synthetic_word(index, 't');
+        let candidate = synthetic_word(index, 'c');
+        let event = PersonalEvent {
+            direction: Direction::ToRu,
+            context: ContextBucket::En,
+            flags: EvidenceFlags::explicit_user_edit(),
+            independent_stamp: index as u32 + 1,
+            evidence: PersonalEvidence::CorrectedTo {
+                typed_token: &typed,
+                candidate_output: &candidate,
+            },
+        };
+        assert!(matches!(
+            store.record(&event, day),
+            RecordOutcome::Recorded { .. }
+        ));
+    }
+    for stamp in [512u32, 513u32] {
+        let event = PersonalEvent {
+            direction: Direction::ToRu,
+            context: ContextBucket::Ru,
+            flags: EvidenceFlags::explicit_user_edit(),
+            independent_stamp: stamp,
+            evidence: PersonalEvidence::RevertedToTyped { typed_token: "ye" },
+        };
+        assert!(matches!(
+            store.record(&event, day),
+            RecordOutcome::Recorded { .. }
+        ));
+    }
+    assert_eq!(store.len(), 512);
+    let store = Mutex::new(store);
+    let ru = "Я хочу сказать ";
+    let mut samples = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let start = Instant::now();
+        let d = decide_context_personal("ye", Direction::ToRu, ru, 0.0, |candidate| {
+            let guard = store.lock().ok()?;
+            let bias = guard.lookup(
+                Direction::ToRu,
+                "ye",
+                candidate,
+                ContextBucket::Ru,
+                day,
+            );
+            (bias.active && bias.log10_delta.is_finite()).then_some(bias.log10_delta)
+        });
+        let elapsed = start.elapsed();
+        assert_eq!(d.action, Action::Keep);
+        assert_eq!(d.reason, "personal_keep_preference");
+        samples.push(elapsed);
+    }
+    samples.sort();
+    let p95 = samples[samples.len() * 95 / 100];
+    assert!(
+        p95 < Duration::from_millis(5),
+        "512-entry mutex-wrapped lookup p95 took {p95:?}"
+    );
 }

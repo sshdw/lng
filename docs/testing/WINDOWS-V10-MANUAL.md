@@ -201,9 +201,12 @@ grouping, clipboard sentinel, cue only after verified text + layout.
 ## F. Local personalization (host custody, explicit feedback, tray controls)
 
 Status: **untested live**; pure helper tests and Windows-target compile checks
-only. Engine scoring is not wired to personalization yet (see limitations), so
-these checks verify custody, persistence, preferences, and feedback recording,
-not a changed correction output.
+only. Engine scoring is wired to bounded personalization through
+`auto_edit::corrected_word` -> `lng_core::correction_context_personal` ->
+`personal_host::bias_for` (see limitations for the exact bounded semantics), so
+these checks cover custody, persistence, preferences, normalized feedback
+recording, and bounded decision influence, while live Windows runtime remains
+untested.
 
 Host files and preferences:
 
@@ -235,7 +238,7 @@ Host files and preferences:
 
 | Check | Status | Notes |
 | --- | --- | --- |
-| Pure feedback/custody helpers (stamp/day monotonicity and exhaustion, reversion, correction, unchanged/next-word, changed prefix, sliding bounded context, injected/pasted/stale/disabled, same-HWND different element identity, missing element identity, barrier epoch mismatch, sensitive/forbidden flags, duplicate stamp, redacted debug/no raw tokens in encoded store, real bias mapping, effective preference gate) | simulated | 20 tests in `src/personal_host.rs`; run on Linux with `rustc --test src/personal_host.rs --extern lng_core=<liblng_core.rlib>`. This standalone build includes only the pure section; the `#[cfg(windows)]` host section (DPAPI, UIA runtime-id extraction, tray/registry) is excluded and covered by Windows-target compile only. |
+| Pure feedback/custody helpers (stamp/day monotonicity, two-stamp atomicity/exhaustion, reversion, correction Keep+Prefer dual-record flow, unchanged/next-word, changed prefix, sliding bounded context, injected/pasted/stale/disabled, same-HWND different element identity, missing element identity, barrier epoch mismatch, sensitive/forbidden flags, duplicate stamp, outer punctuation/quote/bracket normalization, rejected internal/code/identifier/mixed-script tokens, full 512-entry mutex-wrapped lookup performance, redacted debug/no raw tokens in encoded store, real bias mapping, effective preference gate) | simulated | 32 tests in `src/personal_host.rs`; run on Linux with `rustc --test src/personal_host.rs --extern lng_core=<liblng_core.rlib>`. This standalone build includes only the pure section; the `#[cfg(windows)]` host section (DPAPI, UIA runtime-id extraction, tray/registry) is excluded and covered by Windows-target compile only. |
 | Windows-target typecheck including tests and non-test | simulated (compile only) | `cargo check --locked --target x86_64-pc-windows-msvc [--tests]`; compiles the `cfg(windows)` host/key/UIA code but does not link or run it; no runtime proof of DPAPI/UIA behavior |
 | Live DPAPI/key custody, tray toggles, store persistence, feedback capture in real apps | blocked | Requires interactive Windows 10 1809+/11 x64 desktop |
 
@@ -252,7 +255,7 @@ data behind on a shared machine: use **Reset learned corrections** and remove
 | Tray enable/disable | Uncheck **Learn my corrections locally**: preference DWORD becomes 1, in-memory store is dropped from lookup immediately, pending feedback is revoked, no new events/saves occur; `personal.dat` remains on disk until reset. Re-check: store reloads from disk and learning resumes. Uncheck **Auto-correct**: learning stops, pending feedback is revoked, and the Learn item appears unchecked/greyed (not togglable) while Auto-correct is off; re-check Auto-correct and learning reloads. Verify Learn is checked only when Auto-correct=1 and `DisablePersonalization`!=1. | untested |
 | Tray reset | With learned entries/pending feedback, choose **Reset learned corrections** (tray only; no window). Verify `personal.dat` is replaced by an empty keyed store (key/fingerprint retained), stamp high-water mark and feedback snapshot are cleared, and the next accepted event uses stamp 1. Verify this explicit reset is the only way a WrongKey file is overwritten. | untested |
 | Reversion (Keep), two independent edits | AutoCorrect on, Learn on, fresh state. In a disposable prose field type `ghbdtn ` in EN → verified edit to `привет `. Select/delete `привет` (not paste), type `ghbdtn` back, and trigger a later user check on the reverted token (manual Pause on the word, or type the next word + Space). Repeat independently a second time. Verify two distinct explicit Reversion events are recorded (stamp strictly increases; duplicate/replay stamp rejected); after two events host lookup bias is active Keep. Typing the next normal word after untouched `привет` must NOT record a reversion/correction. | untested |
-| Correction (Prefer), two independent edits | Same setup; after verified auto edit, replace the output with a different alphabetic token (e.g. `пока`) without pasting, then trigger a later user check (on that token or after typing the next word). Repeat independently a second time. Verify Prefer requires two events to become active; case-only change (`Привет`), punctuation-bearing/non-Latin/Cyrillic replacements, or over-long tokens do not create active bias; typing next normal word is NoChange. | untested |
+| Correction (Keep + Prefer), two independent edits | Same setup; after verified auto edit, replace the output with a different alphabetic token (e.g. `пока`) without pasting, then trigger a later user check (on that token or after typing the next word). Repeat independently a second time. Verify each Correction records both Keep evidence for the typed token and Prefer evidence for the corrected candidate (keyed to the typed form that can generate it), consumes two monotonic stamps, and saves once; one correction stays below threshold; two independent corrections activate Keep bias for the engine output (suppressing a marginal known-target conversion, never a high-margin one) and Prefer bias for the corrected candidate when later generated; a Reversion records Keep only. Case-only change (`Привет`) is NoChange; outer sentence punctuation/quotes/brackets are normalized away (e.g. `ghbdtn.`/`привет.`), while internal punctuation, code/identifiers, digits, mixed scripts, other scripts, or over-long tokens are rejected and never learn; typing the next normal word is NoChange. | untested |
 | No sensitive/code learning | Repeat attempted edits in password/secret fields, terminals/consoles (do not execute commands), and code editors/IDEs that are default-denied. Verify no snapshot capture, no event, no `personal.dat` update, and no raw token/context/password in the store file or any LNG log/output. | untested |
 | Two fields sharing one HWND (Chrome/Electron DOM) | AutoCorrect and Learn on. In field A (initially empty, e.g. chat composer) type `ghbdtn ` → verified edit to `привет ` (snapshot captures field A's hashed UIA element identity). Click field B in the same window/HWND (e.g. another empty input/textarea) and type `hello ` so a check runs on field B. Verify **no** Correction/Prefer (ghbdtn→hello) or Reversion event is recorded and field A's snapshot is revoked/ignored (different UIA element identity). Return to field A, revert `привет` to `ghbdtn`, and trigger a check: the old snapshot must not fire. Repeat within the same field: revert/correct on the same field still records once per explicit edit. On a provider without a usable runtime id, verify no snapshot/learning occurs (fail closed). | untested |
 | Paste/injected input ignored | Capture the barrier epoch before write/readback, then replace output via `Ctrl+V`, `Shift+Insert`, or synthetic/injected keyboard input (including during the readback window), then trigger a check. Verify the epoch mismatch invalidates the snapshot (no event). Note limitation: clipboard paste invoked only from a mouse/context menu with no keyboard event may be indistinguishable from typing; do not count it as live evidence in either direction. | untested |
@@ -269,13 +272,19 @@ data behind on a shared machine: use **Reset learned corrections** and remove
   runtime-id extraction, and real app feedback capture are covered only by
   compile checks (`cfg(windows)` excluded from Linux pure tests) and pure
   tests.
-- **Engine wiring is deferred**: `personal_host::bias_for` (and pure
-  `bias_from_store`) are implemented and tested, but `crates/lng-core` engine
-  scoring does not yet call personalization. Learned events are persisted and
-  host lookup returns real active bias only; they do **not** yet change
-  candidate correction output. Remaining wiring: engine accepts/applies an
-  `Option<f64>`/`PersonalBias` after all hard safety guards, and `auto_edit`
-  supplies direction, typed token, candidate, and bounded context bucket.
+- **Engine wiring is bounded and simulated-tested only**: `auto_edit` checks
+  effective learning once, derives the coarse context bucket, and calls the
+  core personal API with a closure using `personal_host::bias_for` (cached
+  effective gate plus a brief HOST lock and in-memory normalized store lookup;
+  no per-candidate registry/disk I/O). Bias deltas are clamped to core caps,
+  run only after all hard guards, and are limited to post-guard marginal
+  known-target collision/short-exact/typo thresholds. Positive Prefer may
+  rescue a marginal generated known-target candidate; negative Keep may veto
+  only a marginal accepted candidate whose adjusted margin falls below the
+  acceptance floor (high-margin conversions are unchanged legacy decisions);
+  the unknown-target trigram/floor branch is closed to bias in both
+  directions. Live Windows verification of the end-to-end auto-edit feedback
+  loop remains untested.
 - Field identity uses the focused UIA element's hashed integer runtime id.
   If a provider fails/returns a malformed runtime id (direct or via the
   RuntimeId property), capture is skipped and observations revoke/ignore

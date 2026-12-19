@@ -526,7 +526,11 @@ fn corrected_word(
         return None;
     }
     let width = word.encode_utf16().count();
-    let out = if crate::personal_host::learning_effective() {
+    // Read the effective preference once per correction; this also refreshes
+    // the host's cached lookup gate so per-candidate bias_for calls do no
+    // registry I/O and only briefly lock the in-memory store.
+    let learning_enabled = crate::personal_host::learning_effective();
+    let out = if learning_enabled {
         // Coarse context bucket only; raw context is never stored or logged.
         let bucket = crate::personal_host::bucket_for_context(context_before);
         lng_core::correction_context_personal(word, dir, context_before, prior, |candidate| {

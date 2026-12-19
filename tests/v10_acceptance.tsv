@@ -1,0 +1,291 @@
+# id	category	dir	token	context_before	context_after	expected	flags	session_group
+example_rsh_hi-001	example_rsh_hi	ToEn	рш	She smiled and said 		hi	required,positive,english_context	fresh
+example_rsh_hi-002	example_rsh_hi	ToEn	рш	Say 		hi	positive,english_context,short_context	fresh
+example_rsh_hi-003	example_rsh_hi	ToEn	Рш	She said 		Hi	positive,case_preserve	fresh
+example_rsh_hi-004	example_rsh_hi	ToEn	рш!	She said 		hi!	positive,trailing_punct	fresh
+example_rsh_hi-005	example_rsh_hi	ToEn	рш	She said, "	"	hi	positive,quoted	fresh
+example_rsh_hi-006	example_rsh_hi	ToEn	рш	В русском тексте буквы 		@unchanged	required,negative,russian_context	fresh
+example_rsh_hi-007	example_rsh_hi	ToEn	рш	Он сказал 	 громко	@unchanged	negative,russian_context	fresh
+example_rsh_hi-008	example_rsh_hi	ToEn	рш			@unchanged	required,negative,isolated	fresh
+example_rsh_hi-009	example_rsh_hi	ToEn	рш	const 	 = 1;	@unchanged	negative,code,identifier,baseline_v9_known_miss	fresh
+example_rsh_hi-010	example_rsh_hi	ToEn	рш	Он написал буквы «	»	@unchanged	negative,quoted,russian_context	fresh
+example_cfg_sap-001	example_cfg_sap	ToRu	cfg	Привет, 		сап	required,positive,casual,russian_context,baseline_v9_known_miss	fresh
+example_cfg_sap-002	example_cfg_sap	ToRu	cfg	О, 		сап	positive,casual,russian_context,baseline_v9_known_miss	fresh
+example_cfg_sap-003	example_cfg_sap	ToRu	cfg	Слушай, 		сап	positive,casual,russian_context,baseline_v9_known_miss	fresh
+example_cfg_sap-004	example_cfg_sap	ToRu	cfg!	Привет, 		сап!	positive,trailing_punct,casual,baseline_v9_known_miss	fresh
+example_cfg_sap-005	example_cfg_sap	ToRu	cfg	Привет — 		сап	positive,separator,casual,baseline_v9_known_miss	fresh
+example_cfg_sap-006	example_cfg_sap	ToRu	cfg	Use 		@unchanged	required,negative,english_context,code	fresh
+example_cfg_sap-007	example_cfg_sap	ToRu	cfg	В файле укажи 		@unchanged	required,negative,russian_context,config	fresh
+example_cfg_sap-008	example_cfg_sap	ToRu	config.cfg	Открой 		@unchanged	required,negative,path,config	fresh
+example_cfg_sap-009	example_cfg_sap	ToRu	CFG	Привет, 		@unchanged	required,negative,uppercase,identifier	fresh
+example_cfg_sap-010	example_cfg_sap	ToRu	cfg	const 	 = 1;	@unchanged	required,negative,code	fresh
+example_cfg_sap-011	example_cfg_sap	ToRu	cfg	Проверь параметр 		@unchanged	negative,russian_context,config	fresh
+example_cfg_sap-012	example_cfg_sap	ToRu	cfgLoader	Привет, 		@unchanged	negative,identifier	fresh
+example_cfg_sap-013	example_cfg_sap	ToRu	--cfg	Запусти 		@unchanged	negative,identifier,config	fresh
+example_cfg_sap-014	example_cfg_sap	ToRu	CFG_PATH	Привет, 		@unchanged	negative,identifier,env	fresh
+example_ye_nu-001	example_ye_nu	ToRu	ye	Ладно, 		ну	required,positive,russian_context	fresh
+example_ye_nu-002	example_ye_nu	ToRu	ye	Он сказал: 		ну	positive,russian_context	fresh
+example_ye_nu-003	example_ye_nu	ToRu	Ye	Ладно, 		Ну	required,positive,case_preserve,russian_context	fresh
+example_ye_nu-004	example_ye_nu	ToRu	Ye	Привет! 		Ну	positive,case_preserve,boundary,previous_sentence_ru,baseline_v9_known_miss	fresh
+example_ye_nu-005	example_ye_nu	ToRu	ye?	Ладно, 		ну?	positive,trailing_punct	fresh
+example_ye_nu-006	example_ye_nu	ToRu	ye	They sell 		@unchanged	required,negative,english_context	fresh
+example_ye_nu-007	example_ye_nu	ToRu	Ye	We saw 	 olde	@unchanged	negative,english_phrase,english_context	fresh
+example_ye_nu-008	example_ye_nu	ToRu	Ye	The artist 	 released a new album.	@unchanged	required,negative,name,english_context	fresh
+example_ye_nu-009	example_ye_nu	ToRu	ye	const 	 = 1;	@unchanged	negative,code	fresh
+example_ye_nu-010	example_ye_nu	ToRu	ye			@unchanged	negative,isolated	fresh
+example_ye_nu-011	example_ye_nu	ToRu	YE	The sign said 	 olde	@unchanged	negative,uppercase,english_context	fresh
+example_apostrophe_n_et-001	example_apostrophe_n_et	ToRu	'n	Ну 		эт	required,positive,ascii_apostrophe,russian_context,baseline_v9_known_miss	fresh
+example_apostrophe_n_et-002	example_apostrophe_n_et	ToRu	'n	Слушай, ну 		эт	positive,ascii_apostrophe,russian_context,baseline_v9_known_miss	fresh
+example_apostrophe_n_et-003	example_apostrophe_n_et	ToRu	'n	Это 		эт	positive,ascii_apostrophe,russian_context,baseline_v9_known_miss	fresh
+example_apostrophe_n_et-004	example_apostrophe_n_et	ToRu	'n!	Ну 		эт!	positive,ascii_apostrophe,trailing_punct,baseline_v9_known_miss	fresh
+example_apostrophe_n_et-005	example_apostrophe_n_et	ToRu	'n	Rock 	 roll	@unchanged	required,negative,ascii_apostrophe,english_phrase,quoted	fresh
+example_apostrophe_n_et-006	example_apostrophe_n_et	ToRu	'n	Он написал «	»	@unchanged	required,negative,ascii_apostrophe,quoted,russian_context	fresh
+example_apostrophe_n_et-007	example_apostrophe_n_et	ToRu	'n	const quote = 	;	@unchanged	required,negative,ascii_apostrophe,code	fresh
+example_apostrophe_n_et-008	example_apostrophe_n_et	ToRu	'n	let s = "	";	@unchanged	negative,ascii_apostrophe,code	fresh
+example_apostrophe_n_et-009	example_apostrophe_n_et	ToRu	'n			@unchanged	negative,ascii_apostrophe,isolated	fresh
+example_bracket_p_hz-001	example_bracket_p_hz	ToRu	[p	Ну 		хз	required,positive,russian_context,slang,baseline_v9_known_miss	fresh
+example_bracket_p_hz-002	example_bracket_p_hz	ToRu	[p	Да 		хз	positive,russian_context,slang,baseline_v9_known_miss	fresh
+example_bracket_p_hz-003	example_bracket_p_hz	ToRu	[p	Ну и 		хз	positive,russian_context,slang,baseline_v9_known_miss	fresh
+example_bracket_p_hz-004	example_bracket_p_hz	ToRu	[p?	Ну 		хз?	positive,trailing_punct,slang,baseline_v9_known_miss	fresh
+example_bracket_p_hz-005	example_bracket_p_hz	ToRu	[p	$ echo 		@unchanged	required,negative,shell,code	fresh
+example_bracket_p_hz-006	example_bracket_p_hz	ToRu	[p	Use 		@unchanged	required,negative,english_context,code	fresh
+example_bracket_p_hz-007	example_bracket_p_hz	ToRu	[p	const a = 	;	@unchanged	required,negative,code	fresh
+example_bracket_p_hz-008	example_bracket_p_hz	ToRu	[p	Открой https://example.com/		@unchanged	negative,url,identifier	fresh
+example_jr_ok-001	example_jr_ok	ToRu	jr	Ладно, 		ок	required,positive,russian_context,slang	fresh
+example_jr_ok-002	example_jr_ok	ToRu	jr	Он ответил: 		ок	positive,russian_context,slang	fresh
+example_jr_ok-003	example_jr_ok	ToRu	jr	Ну 		ок	positive,russian_context,slang	fresh
+example_jr_ok-004	example_jr_ok	ToRu	jr!	Ладно, 		ок!	positive,trailing_punct,slang	fresh
+example_jr_ok-005	example_jr_ok	ToRu	Jr	John Smith 		@unchanged	required,negative,name,english_context	fresh
+example_jr_ok-006	example_jr_ok	ToRu	jr	Sammy 	 scored	@unchanged	required,negative,name,suffix,english_context	fresh
+example_jr_ok-007	example_jr_ok	ToRu	jr	I run 		@unchanged	required,negative,english_context	fresh
+example_jr_ok-008	example_jr_ok	ToRu	jr	const 	 = 0;	@unchanged	negative,code	fresh
+example_jr_ok-009	example_jr_ok	ToRu	jr_dev	Ладно, 		@unchanged	negative,identifier	fresh
+example_jr_ok-010	example_jr_ok	ToRu	john_jr	I met 		@unchanged	negative,identifier,name	fresh
+example_ghbdtn_privet-001	example_ghbdtn_privet	ToRu	ghbdtn	Я хотел сказать 		привет	required,positive,russian_context	fresh
+example_ghbdtn_privet-002	example_ghbdtn_privet	ToRu	ghbdtn	Он написал 		привет	positive,russian_context	fresh
+example_ghbdtn_privet-003	example_ghbdtn_privet	ToRu	Ghbdtn	Он написал 		Привет	positive,case_preserve,russian_context	fresh
+example_ghbdtn_privet-004	example_ghbdtn_privet	ToRu	GHBDTN	Он написал 		ПРИВЕТ	positive,uppercase,russian_context	fresh
+example_ghbdtn_privet-005	example_ghbdtn_privet	ToRu	ghbdtn!	Он сказал 		привет!	positive,trailing_punct	fresh
+example_ghbdtn_privet-006	example_ghbdtn_privet	ToRu	ghbdtn	Он сказал: "	"	привет	positive,quoted,russian_context	fresh
+example_ghbdtn_privet-007	example_ghbdtn_privet	ToRu	ghbdtn	Привет! 		привет	positive,boundary,previous_sentence_ru	fresh
+example_ghbdtn_privet-008	example_ghbdtn_privet	ToRu	ghbdtn	const 	 = null;	@unchanged	required,negative,code	fresh
+example_ghbdtn_privet-009	example_ghbdtn_privet	ToRu	ghbdtn	$ 	 --help	@unchanged	required,negative,shell,command	fresh
+example_ghbdtn_privet-010	example_ghbdtn_privet	ToRu	ghbdtn	Мы запустили ssh 	 и всё	@unchanged	required,negative,shell,prose_guard,inline_shell,baseline_v9_known_miss	fresh
+example_ghbdtn_privet-011	example_ghbdtn_privet	ToRu	ghbdtn	В терминале набери 	 и нажми Enter	@unchanged	negative,shell,prose_guard,inline_shell,baseline_v9_known_miss	fresh
+example_ghbdtn_privet-012	example_ghbdtn_privet	ToRu	ghbdtn	Открой https://example.com/	 в браузере	@unchanged	required,negative,url,identifier,baseline_v9_known_miss	fresh
+example_ghbdtn_privet-013	example_ghbdtn_privet	ToRu	ghbdtn.ru	Сайт 		@unchanged	negative,url,domain,identifier	fresh
+example_ghbdtn_privet-014	example_ghbdtn_privet	ToRu	ghbdtn_var	Я хотел сказать 		@unchanged	negative,identifier	fresh
+example_ghbdtn_privet-015	example_ghbdtn_privet	ToRu	ghbdtn	The wrong-layout string 		@unchanged	negative,english_context,baseline_v9_known_miss	fresh
+example_ghbdtn_privet-016	example_ghbdtn_privet	ToRu	ghbdtn	I typed 	 in the terminal	@unchanged	negative,english_context,baseline_v9_known_miss	fresh
+example_ruddsh_hello-001	example_ruddsh_hello	ToEn	руддщ	She wanted to say 		hello	required,positive,english_context	fresh
+example_ruddsh_hello-002	example_ruddsh_hello	ToEn	руддщ	I wanted to type 		hello	positive,english_context	fresh
+example_ruddsh_hello-003	example_ruddsh_hello	ToEn	Руддщ	She said 		Hello	positive,case_preserve,english_context	fresh
+example_ruddsh_hello-004	example_ruddsh_hello	ToEn	РУДДЩ	She said 		HELLO	positive,uppercase,english_context	fresh
+example_ruddsh_hello-005	example_ruddsh_hello	ToEn	руддщ!	She said 		hello!	positive,trailing_punct,english_context	fresh
+example_ruddsh_hello-006	example_ruddsh_hello	ToEn	руддщ	В тексте слово 		@unchanged	required,negative,russian_context	fresh
+example_ruddsh_hello-007	example_ruddsh_hello	ToEn	руддщ	Он написал 		@unchanged	negative,russian_context	fresh
+example_ruddsh_hello-008	example_ruddsh_hello	ToEn	руддщ	$ 	 --help	@unchanged	required,negative,shell,code	fresh
+example_ruddsh_hello-009	example_ruddsh_hello	ToEn	руддщ			@unchanged	negative,isolated,baseline_v9_known_miss	fresh
+example_ruddsh_hello-010	example_ruddsh_hello	ToEn	руддщ	const 	 = 1;	@unchanged	negative,code,baseline_v9_known_miss	fresh
+example_ruddsh_hello-011	example_ruddsh_hello	ToEn	руддщ	Он написал слово «	»	@unchanged	negative,quoted,russian_context	fresh
+example_ruddsh_hello-012	example_ruddsh_hello	ToEn	руддщ	Открой https://example.com/	 в браузере	@unchanged	negative,url,identifier	fresh
+example_ghvdtn_typo-001	example_ghvdtn_typo	ToRu	ghvdtn	Я хотел написать 		привет	required,positive,typo,strong_russian_context,baseline_v9_known_miss	fresh
+example_ghvdtn_typo-002	example_ghvdtn_typo	ToRu	ghvdtn	Он опять набрал 		привет	required,positive,typo,strong_russian_context,baseline_v9_known_miss	fresh
+example_ghvdtn_typo-003	example_ghvdtn_typo	ToRu	Ghvdtn	Я хотел написать 		Привет	required,positive,typo,strong_russian_context,case_preserve,baseline_v9_known_miss	fresh
+example_ghvdtn_typo-004	example_ghvdtn_typo	ToRu	ghvdtn!	Я хотел написать 		привет!	positive,typo,strong_russian_context,trailing_punct,baseline_v9_known_miss	fresh
+example_ghvdtn_typo-005	example_ghvdtn_typo	ToRu	ghvdtn	О, 		прмвет|@unchanged	ambiguous,guard,typo,weak_context,no_typo_hallucination	fresh
+example_ghvdtn_typo-006	example_ghvdtn_typo	ToRu	ghvdtn			прмвет|@unchanged	ambiguous,guard,typo,empty_context,no_typo_hallucination	fresh
+example_ghvdtn_typo-007	example_ghvdtn_typo	ToRu	ghvdtn	123 		прмвет|@unchanged	ambiguous,guard,typo,neutral_context,no_typo_hallucination	fresh
+example_ghvdtn_typo-008	example_ghvdtn_typo	ToRu	ghvdtn	I typed 		@unchanged	negative,guard,typo,english_context,no_typo_hallucination	fresh
+example_ghvdtn_typo-009	example_ghvdtn_typo	ToRu	ghvdtn	const 	 = 1;	@unchanged	negative,guard,typo,code	fresh
+layout_typo_correction-001	layout_typo_correction	ToRu	ghbdtm	Я хотел написать 		привет	positive,typo,adjacent_substitution,strong_russian_context,baseline_v9_known_miss	fresh
+layout_typo_correction-002	layout_typo_correction	ToRu	ghbdnt	Я хотел написать 		привет	positive,typo,transposition,strong_russian_context,baseline_v9_known_miss	fresh
+layout_typo_correction-003	layout_typo_correction	ToRu	ghbdttn	Я хотел написать 		привет	positive,typo,extra_letter,strong_russian_context,baseline_v9_known_miss	fresh
+layout_typo_correction-004	layout_typo_correction	ToRu	ghbtn	Я хотел написать 		привет	positive,typo,omission,strong_russian_context,baseline_v9_known_miss	fresh
+layout_typo_correction-005	layout_typo_correction	ToRu	ghbdn	Я хотел написать 		привет	positive,typo,omission,strong_russian_context,baseline_v9_known_miss	fresh
+layout_typo_correction-006	layout_typo_correction	ToRu	ghbdtnn	Он написал 		привет	positive,typo,extra_letter,strong_russian_context,baseline_v9_known_miss	fresh
+layout_typo_correction-007	layout_typo_correction	ToRu	Ghbdtm	Я хотел написать 		Привет	positive,typo,adjacent_substitution,strong_russian_context,case_preserve,baseline_v9_known_miss	fresh
+layout_typo_correction-008	layout_typo_correction	ToRu	ghbdtm	Он сказал: "	"	привет	positive,typo,quoted,strong_russian_context,baseline_v9_known_miss	fresh
+layout_typo_correction-009	layout_typo_correction	ToRu	ghbdtm	I typed 		@unchanged	negative,guard,typo,english_context	fresh
+layout_typo_correction-010	layout_typo_correction	ToRu	ghbdtm	const 	 = 1;	@unchanged	negative,guard,typo,code	fresh
+layout_typo_correction-011	layout_typo_correction	ToEn	рудщ	She said 		hello	positive,typo,omission,strong_english_context,baseline_v9_known_miss	fresh
+layout_typo_correction-012	layout_typo_correction	ToEn	ерфлы	She said 		thanks	positive,typo,omission,strong_english_context,baseline_v9_known_miss	fresh
+layout_typo_correction-013	layout_typo_correction	ToEn	ерфтлы	She said 		thanks	positive,exact_layout,strong_english_context	fresh
+same_layout_typo_negative-001	same_layout_typo_negative	ToEn	превет	Я хотел написать 		@unchanged	negative,typo,same_layout_typo,russian_context	fresh
+same_layout_typo_negative-002	same_layout_typo_negative	ToEn	привееет	Я хотел написать 		@unchanged	negative,elongation,same_layout_typo,russian_context	fresh
+same_layout_typo_negative-003	same_layout_typo_negative	ToEn	приветт	Он сказал 		@unchanged	negative,typo,same_layout_typo,russian_context	fresh
+same_layout_typo_negative-004	same_layout_typo_negative	ToEn	пиривет	Он сказал 		@unchanged	negative,typo,same_layout_typo,russian_context	fresh
+same_layout_typo_negative-005	same_layout_typo_negative	ToRu	teh	I saw 		@unchanged	negative,typo,same_layout_typo,english_context	fresh
+same_layout_typo_negative-006	same_layout_typo_negative	ToRu	recieve	I will 		@unchanged	negative,typo,same_layout_typo,english_context	fresh
+same_layout_typo_negative-007	same_layout_typo_negative	ToRu	hahaha	She wrote 		@unchanged	negative,elongation,slang,english_context	fresh
+same_layout_typo_negative-008	same_layout_typo_negative	ToRu	yessss	He said 		@unchanged	negative,elongation,english_context	fresh
+same_layout_typo_negative-009	same_layout_typo_negative	ToRu	broooo	My friend said 		@unchanged	negative,elongation,slang,english_context	fresh
+name_slang_elongation_negative-001	name_slang_elongation_negative	ToEn	Джон	Вчера 	 пришёл	@unchanged	negative,name,russian_context	fresh
+name_slang_elongation_negative-002	name_slang_elongation_negative	ToEn	Иван	Вчера 	 звонил	@unchanged	negative,name,russian_context	fresh
+name_slang_elongation_negative-003	name_slang_elongation_negative	ToRu	John	Вчера 	 написал	@unchanged	negative,name,loanword,russian_context	fresh
+name_slang_elongation_negative-004	name_slang_elongation_negative	ToRu	Apple	Вчера 	 показала	@unchanged	negative,brand,loanword,russian_context	fresh
+name_slang_elongation_negative-005	name_slang_elongation_negative	ToEn	кринж	Это 	 какой-то	@unchanged	negative,slang,russian_context	fresh
+name_slang_elongation_negative-006	name_slang_elongation_negative	ToEn	лол	Ну ты 	 выдал	@unchanged	negative,slang,russian_context	fresh
+name_slang_elongation_negative-007	name_slang_elongation_negative	ToEn	го	Ну что, 	 в игру?	@unchanged	negative,slang,russian_context	fresh
+name_slang_elongation_negative-008	name_slang_elongation_negative	ToEn	имба	Это 	 просто	@unchanged	negative,slang,russian_context	fresh
+name_slang_elongation_negative-009	name_slang_elongation_negative	ToEn	краш	Мой 	 пишет	@unchanged	negative,slang,russian_context	fresh
+name_slang_elongation_negative-010	name_slang_elongation_negative	ToEn	рофл	Ну ты 	 выдал	@unchanged	negative,slang,russian_context	fresh
+name_slang_elongation_negative-011	name_slang_elongation_negative	ToRu	yeet	He will 	 it	@unchanged	negative,slang,english_context	fresh
+punctuation_quotes_separators-001	punctuation_quotes_separators	ToRu	ghbdtn!	Он крикнул 		привет!	positive,trailing_punct,exclamation	fresh
+punctuation_quotes_separators-002	punctuation_quotes_separators	ToRu	ghbdtn,	Он сказал 		привет,	positive,trailing_punct,comma	fresh
+punctuation_quotes_separators-003	punctuation_quotes_separators	ToRu	ghbdtn?	Он спросил 		привет?	positive,trailing_punct,question	fresh
+punctuation_quotes_separators-004	punctuation_quotes_separators	ToRu	ghbdtn	Он сказал: "	"	привет	positive,quoted,double_quotes	fresh
+punctuation_quotes_separators-005	punctuation_quotes_separators	ToRu	ghbdtn	Он написал «	»	привет	positive,quoted,guillemets	fresh
+punctuation_quotes_separators-006	punctuation_quotes_separators	ToRu	ghbdtn	Он произнёс: '	'	привет	positive,quoted,single_quotes	fresh
+punctuation_quotes_separators-007	punctuation_quotes_separators	ToRu	ghbdtn	Он сказал (	)	привет	positive,bracketed	fresh
+punctuation_quotes_separators-008	punctuation_quotes_separators	ToEn	руддщ!	She said 		hello!	positive,trailing_punct,exclamation	fresh
+punctuation_quotes_separators-009	punctuation_quotes_separators	ToEn	руддщ,	She said 		hello,	positive,trailing_punct,comma	fresh
+punctuation_quotes_separators-010	punctuation_quotes_separators	ToEn	руддщ	She wrote "	"	hello	positive,quoted,double_quotes	fresh
+punctuation_quotes_separators-011	punctuation_quotes_separators	ToEn	руддщ	She wrote «	»	hello	positive,quoted,guillemets	fresh
+punctuation_quotes_separators-012	punctuation_quotes_separators	ToRu	ye	Ладно — 		ну	positive,separator,emdash	fresh
+punctuation_quotes_separators-013	punctuation_quotes_separators	ToRu	cfg	Привет... 		сап	positive,separator,ellipsis,casual,baseline_v9_known_miss	fresh
+suffix_identifier_guard-001	suffix_identifier_guard	ToRu	ghbdtn2	Он сказал 		@unchanged	negative,suffix,identifier	fresh
+suffix_identifier_guard-002	suffix_identifier_guard	ToRu	cfg1	Привет, 		@unchanged	negative,suffix,identifier	fresh
+suffix_identifier_guard-003	suffix_identifier_guard	ToRu	ghbdtn_test	Я хотел сказать 		@unchanged	negative,identifier,underscore	fresh
+suffix_identifier_guard-004	suffix_identifier_guard	ToRu	ghbdtn-test	Я хотел сказать 		@unchanged	negative,identifier,hyphen	fresh
+suffix_identifier_guard-005	suffix_identifier_guard	ToRu	ghbdtn.ru	Сайт 		@unchanged	negative,url,domain	fresh
+suffix_identifier_guard-006	suffix_identifier_guard	ToRu	src/ghbdtn.rs	Открой 		@unchanged	negative,path,identifier	fresh
+suffix_identifier_guard-007	suffix_identifier_guard	ToRu	ghbdtn@example.com	Напиши 		@unchanged	negative,email,identifier	fresh
+suffix_identifier_guard-008	suffix_identifier_guard	ToRu	sk-ghbdtn123	Ключ 		@unchanged	negative,secret,identifier	fresh
+suffix_identifier_guard-009	suffix_identifier_guard	ToRu	AKIA-GHBDTN-EXAMPLE	Ключ 		@unchanged	negative,secret,identifier	fresh
+suffix_identifier_guard-010	suffix_identifier_guard	ToRu	cfg=1	Формула 		@unchanged	negative,formula,identifier	fresh
+suffix_identifier_guard-011	suffix_identifier_guard	ToRu	E=mc2	Формула 		@unchanged	negative,formula	fresh
+suffix_identifier_guard-012	suffix_identifier_guard	ToEn	руддщ_тест	const 	 = 1;	@unchanged	negative,identifier,code	fresh
+mixed_language-001	mixed_language	ToRu	push	я сегодня 	 сделал	@unchanged	negative,mixed_language,english_loanword,russian_context	fresh
+mixed_language-002	mixed_language	ToRu	deploy	Мы обсудили 	 перед релизом	@unchanged	negative,mixed_language,english_loanword,russian_context	fresh
+mixed_language-003	mixed_language	ToRu	Docker	Мы используем 	 для сборки	@unchanged	negative,mixed_language,brand,loanword,russian_context	fresh
+mixed_language-004	mixed_language	ToRu	Kubernetes	Мы используем Docker и 	 в проде	@unchanged	negative,mixed_language,brand,loanword,russian_context	fresh
+mixed_language-005	mixed_language	ToRu	API	Проверь 	 перед релизом	@unchanged	negative,mixed_language,acronym,russian_context	fresh
+mixed_language-006	mixed_language	ToRu	pull	Он открыл 	 request вчера	@unchanged	negative,mixed_language,english_loanword,russian_context	fresh
+mixed_language-007	mixed_language	ToRu	request	Он открыл pull 	 вчера	@unchanged	negative,mixed_language,english_loanword,russian_context	fresh
+mixed_language-008	mixed_language	ToRu	review	Я жду 	 от коллеги	@unchanged	negative,mixed_language,english_loanword,russian_context	fresh
+mixed_language-009	mixed_language	ToRu	fix	Он запушил 	 в ветку	@unchanged	negative,mixed_language,english_loanword,russian_context	fresh
+mixed_language-010	mixed_language	ToRu	bug	Нашёл 	 в проде	@unchanged	negative,mixed_language,english_loanword,russian_context	fresh
+mixed_language-011	mixed_language	ToRu	commit	Сделай 	 и пуш	@unchanged	negative,mixed_language,english_loanword,russian_context	fresh
+mixed_language-012	mixed_language	ToRu	ghbdtn	я сегодня push сделал и 	 коллеге	привет	positive,mixed_language,russian_target,russian_context	fresh
+mixed_language-013	mixed_language	ToRu	cltkfk	я сегодня push 	 и всё	сделал	positive,mixed_language,russian_target,russian_context	fresh
+mixed_language-014	mixed_language	ToEn	вуздщн	I will 	 tomorrow	deploy	positive,mixed_language,english_target,english_context	fresh
+mixed_language-015	mixed_language	ToEn	лгиуктуеуы	We use Docker and 	 in production	kubernetes	positive,mixed_language,english_target,english_context	fresh
+mixed_language-016	mixed_language	ToEn	привет	I said 	 to him	@unchanged	negative,mixed_language,russian_word,english_context	fresh
+slang_abbrev-001	slang_abbrev	ToRu	xl	Ну 		чд	positive,slang,abbreviation,russian_context,baseline_v9_known_miss	fresh
+slang_abbrev-002	slang_abbrev	ToRu	cgc	Ну 		спс	required,positive,slang,abbreviation,russian_context	fresh
+slang_abbrev-003	slang_abbrev	ToRu	cgc!	Спасибо 		спс!	positive,slang,abbreviation,trailing_punct	fresh
+slang_abbrev-004	slang_abbrev	ToRu	g;	Ну 		пж	positive,slang,abbreviation,russian_context,baseline_v9_known_miss	fresh
+slang_abbrev-005	slang_abbrev	ToRu	,k	Ну 		бл	positive,slang,profanity,russian_context,baseline_v9_known_miss	fresh
+slang_abbrev-006	slang_abbrev	ToRu	v,	Ну 		мб	positive,slang,abbreviation,russian_context	fresh
+slang_abbrev-007	slang_abbrev	ToRu	of	Ну 		ща	positive,slang,abbreviation,russian_context,ambiguous	fresh
+slang_abbrev-008	slang_abbrev	ToRu	,kz	Да 		бля	positive,slang,profanity,russian_context	fresh
+slang_abbrev-009	slang_abbrev	ToRu	gbpltw	Ну это 		пиздец	positive,slang,profanity,russian_context	fresh
+slang_abbrev-010	slang_abbrev	ToRu	[eqyz	Ну 		хуйня	positive,slang,profanity,russian_context	fresh
+slang_abbrev-011	slang_abbrev	ToEn	хз	Ну 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-012	slang_abbrev	ToEn	чд	Ну 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-013	slang_abbrev	ToEn	спс	Ну 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-014	slang_abbrev	ToEn	пж	Ну 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-015	slang_abbrev	ToEn	бл	Ну 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-016	slang_abbrev	ToEn	мб	Ну 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-017	slang_abbrev	ToEn	ок	Ну 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-018	slang_abbrev	ToEn	ща	Ну 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-019	slang_abbrev	ToEn	эт	Ну 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-020	slang_abbrev	ToEn	сап	Привет, 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-021	slang_abbrev	ToEn	бля	Да 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-022	slang_abbrev	ToEn	пиздец	Это 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-023	slang_abbrev	ToEn	хуйня	Ну 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-024	slang_abbrev	ToEn	кринж	Это 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-025	slang_abbrev	ToEn	краш	Мой 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-026	slang_abbrev	ToEn	вайб	Какой 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-027	slang_abbrev	ToEn	рофл	Ну ты 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-028	slang_abbrev	ToEn	имба	Это 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-029	slang_abbrev	ToEn	го	Ну что, 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-030	slang_abbrev	ToEn	лол	Ну ты 		@unchanged	negative,slang,valid_russian_slang,russian_context	fresh
+slang_abbrev-031	slang_abbrev	ToRu	of	One 	 the best	@unchanged	required,negative,english_context,ambiguous,english_function_word	fresh
+slang_abbrev-032	slang_abbrev	ToRu	xl	Buy size 	 shirt	@unchanged	negative,english_context,abbreviation,ambiguous	fresh
+slang_abbrev-033	slang_abbrev	ToRu	g;	for (	)	@unchanged	negative,code,ambiguous	fresh
+slang_abbrev-034	slang_abbrev	ToRu	v,	foo(	);	@unchanged	negative,code,ambiguous	fresh
+slang_abbrev-035	slang_abbrev	ToRu	,k	Use 		@unchanged	negative,english_context,code,ambiguous	fresh
+slang_english-001	slang_english	ToEn	рш	She said 		hi	positive,slang,english_target,english_context	fresh
+slang_english-002	slang_english	ToEn	дщд	He laughed and said 		lol	positive,slang,english_target,english_context	fresh
+slang_english-003	slang_english	ToEn	цеа	He yelled 		wtf	positive,slang,english_target,english_context	fresh
+slang_english-004	slang_english	ToEn	швл	She shrugged: 		idk	positive,slang,english_target,english_context	fresh
+slang_english-005	slang_english	ToEn	тпд	Honestly, 		ngl	positive,slang,english_target,english_context	fresh
+slang_english-006	slang_english	ToEn	ак	He nodded: 		fr	positive,slang,english_target,english_context,baseline_v9_known_miss	fresh
+slang_english-007	slang_english	ToEn	икгр	He sighed 		bruh	positive,slang,english_target,english_context	fresh
+slang_english-008	slang_english	ToEn	пп	She wrote 		gg	positive,slang,english_target,english_context	fresh
+slang_english-009	slang_english	ToEn	фал	He is 		afk	positive,slang,english_target,english_context	fresh
+slang_english-010	slang_english	ToRu	hi	She said 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-011	slang_english	ToRu	lol	He laughed and said 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-012	slang_english	ToRu	wtf	He yelled 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-013	slang_english	ToRu	idk	She shrugged: 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-014	slang_english	ToRu	ngl	Honestly, 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-015	slang_english	ToRu	fr	He nodded: 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-016	slang_english	ToRu	bruh	He sighed 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-017	slang_english	ToRu	gg	She wrote 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-018	slang_english	ToRu	afk	He is 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-019	slang_english	ToRu	based	That take is 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-020	slang_english	ToRu	cringe	That video is 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-021	slang_english	ToRu	vibe	Nice 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-022	slang_english	ToRu	rizz	He has 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-023	slang_english	ToRu	sigma	He is a 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-024	slang_english	ToRu	sus	That looks 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-025	slang_english	ToRu	cap	No 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-026	slang_english	ToRu	bet	Alright, 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-027	slang_english	ToRu	lowkey	I 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-028	slang_english	ToRu	highkey	That is 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-029	slang_english	ToRu	yeet	He will 		@unchanged	negative,slang,valid_english_slang,english_context	fresh
+slang_english-030	slang_english	ToEn	дщд	Он сказал 		@unchanged	negative,slang,russian_context,ambiguous	fresh
+slang_english-031	slang_english	ToEn	цеа	Он крикнул 		@unchanged	negative,slang,russian_context,ambiguous	fresh
+slang_english-032	slang_english	ToEn	швл	Он пожал плечами 		@unchanged	negative,slang,russian_context,ambiguous	fresh
+guards_code_config-001	guards_code_config	ToRu	ghbdtn	function 	() {}	@unchanged	negative,guard,code,function	fresh
+guards_code_config-002	guards_code_config	ToRu	ghbdtn	git 	 --help	@unchanged	negative,guard,code,command	fresh
+guards_code_config-003	guards_code_config	ToRu	ghbdtn	export const 	 = 1;	@unchanged	negative,guard,code,declaration	fresh
+guards_code_config-004	guards_code_config	ToRu	ghbdtn	ssh 	@host	@unchanged	negative,guard,shell,command,inline_shell,baseline_v9_known_miss	fresh
+guards_code_config-005	guards_code_config	ToRu	ghbdtn	sudo 	 install	@unchanged	negative,guard,shell,command	fresh
+guards_code_config-006	guards_code_config	ToRu	ghbdtn	echo 	 > file	@unchanged	negative,guard,shell,command	fresh
+guards_code_config-007	guards_code_config	ToRu	ghbdtn	{"key": "	"}	@unchanged	negative,guard,code,json,baseline_v9_known_miss	fresh
+guards_code_config-008	guards_code_config	ToRu	ghbdtn	def 	(x):	@unchanged	negative,guard,code,python	fresh
+guards_code_config-009	guards_code_config	ToRu	ghbdtn	import 	 from module	@unchanged	negative,guard,code,python	fresh
+guards_code_config-010	guards_code_config	ToRu	cfg	docker run --	 /app	@unchanged	negative,guard,config,command	fresh
+guards_code_config-011	guards_code_config	ToRu	ghbdtn	SELECT * FROM 	;	@unchanged	negative,guard,code,sql,baseline_v9_known_miss	fresh
+guards_code_config-012	guards_code_config	ToEn	руддщ	const 	 = 1;	@unchanged	negative,guard,code,baseline_v9_known_miss	fresh
+guards_code_config-013	guards_code_config	ToEn	дщд	print("	")	@unchanged	negative,guard,code,baseline_v9_known_miss	fresh
+guards_code_config-014	guards_code_config	ToEn	руддщ	api_key=	;	@unchanged	negative,guard,config,secret,baseline_v9_known_miss	fresh
+guards_code_config-015	guards_code_config	ToRu	ghbdtn	token=	;	@unchanged	negative,guard,config,secret,baseline_v9_known_miss	fresh
+guards_url_path_email-001	guards_url_path_email	ToRu	ghbdtn	https://example.com/		@unchanged	negative,guard,url,baseline_v9_known_miss	fresh
+guards_url_path_email-002	guards_url_path_email	ToRu	example.com/ghbdtn	Открой 		@unchanged	negative,guard,url	fresh
+guards_url_path_email-003	guards_url_path_email	ToRu	C:\Users\ghbdtn\file.txt	Открой 		@unchanged	negative,guard,path,windows	fresh
+guards_url_path_email-004	guards_url_path_email	ToRu	/home/ghbdtn/.ssh/id_rsa	Файл 		@unchanged	negative,guard,path,unix	fresh
+guards_url_path_email-005	guards_url_path_email	ToRu	user@example.com	Напиши 		@unchanged	negative,guard,email	fresh
+guards_url_path_email-006	guards_url_path_email	ToRu	ghbdtn@example.com	Напиши 		@unchanged	negative,guard,email	fresh
+guards_url_path_email-007	guards_url_path_email	ToRu	www.ghbdtn.com	Сайт 		@unchanged	negative,guard,url,domain	fresh
+guards_url_path_email-008	guards_url_path_email	ToEn	руддщ	https://example.com/		@unchanged	negative,guard,url,baseline_v9_known_miss	fresh
+guards_url_path_email-009	guards_url_path_email	ToEn	руддщ	C:\Users\	\file.txt	@unchanged	negative,guard,path,windows,baseline_v9_known_miss	fresh
+guards_url_path_email-010	guards_url_path_email	ToEn	руддщ@example.com	Напиши 		@unchanged	negative,guard,email	fresh
+guards_url_path_email-011	guards_url_path_email	ToEn	example.com/руддщ	Открой 		@unchanged	negative,guard,url	fresh
+guards_secret_formula-001	guards_secret_formula	ToRu	sk-proj-AbCdEf123456	Ключ: 		@unchanged	negative,guard,secret,api_key	fresh
+guards_secret_formula-002	guards_secret_formula	ToRu	ghp_1234567890abcdefghijklmnopqrstuvwxyz	Токен 		@unchanged	negative,guard,secret,token	fresh
+guards_secret_formula-003	guards_secret_formula	ToRu	AKIAIOSFODNN7EXAMPLE	AWS ключ 		@unchanged	negative,guard,secret,aws	fresh
+guards_secret_formula-004	guards_secret_formula	ToRu	password=ghbdtn	config 		@unchanged	negative,guard,secret,config	fresh
+guards_secret_formula-005	guards_secret_formula	ToRu	ghbdtn	api_key=	;	@unchanged	negative,guard,secret,config,baseline_v9_known_miss	fresh
+guards_secret_formula-006	guards_secret_formula	ToRu	ghbdtn+1	Формула 		@unchanged	negative,guard,formula	fresh
+guards_secret_formula-007	guards_secret_formula	ToRu	ghbdtn^2	Формула 		@unchanged	negative,guard,formula	fresh
+guards_secret_formula-008	guards_secret_formula	ToRu	x=ghbdtn	Код 		@unchanged	negative,guard,formula,code	fresh
+guards_secret_formula-009	guards_secret_formula	ToEn	руддщ	password=	;	@unchanged	negative,guard,secret,config,baseline_v9_known_miss	fresh
+boundary_behavior-001	boundary_behavior	ToEn	рш	I went home. Он сказал 	 громко	@unchanged	negative,boundary,russian_context,sentence_reset	fresh
+boundary_behavior-002	boundary_behavior	ToRu	ghbdtn	Он ушёл. 	 домой	привет	positive,boundary,previous_sentence_ru	fresh
+boundary_behavior-003	boundary_behavior	ToRu	ghbdtn	I went home. 	 again	@unchanged	negative,boundary,english_context,sentence_reset,baseline_v9_known_miss	fresh
+rapid_continuation-001	rapid_continuation	ToRu	ghbdtn	Я хотел сказать 		привет	positive,russian_context,sequence_start	seq_ru
+rapid_continuation-002	rapid_continuation	ToRu	rfr	ghbdtn 		как	positive,russian_context,sequential	seq_ru
+rapid_continuation-003	rapid_continuation	ToRu	ltkf	ghbdtn rfr 		дела	positive,russian_context,sequential	seq_ru
+rapid_continuation-004	rapid_continuation	ToRu	jr			ок	positive,rapid_continuation,session_prior_ru,slang,baseline_v9_known_miss	seq_ru
+rapid_continuation-005	rapid_continuation	ToRu	hello	He said 		@unchanged	negative,english_valid,sequence_start	seq_en
+rapid_continuation-006	rapid_continuation	ToEn	рш	hello 		hi	positive,rapid_continuation,session_prior_en	seq_en
+rapid_continuation-007	rapid_continuation	ToEn	дщд	hi 		lol	positive,rapid_continuation,session_prior_en,slang	seq_en
+rapid_continuation-008	rapid_continuation	ToRu	ghbdtn	Он сказал: 		привет	positive,sequence_start	seq_phrase
+rapid_continuation-009	rapid_continuation	ToRu	rfr	Он сказал: привет 		как	positive,sequential	seq_phrase
+rapid_continuation-010	rapid_continuation	ToRu	ltkf	Он сказал: привет как 		дела	positive,sequential	seq_phrase
+caret_truncated-001	caret_truncated	ToRu	ghbdt	Я хотел написать 		@unchanged	negative,guard,caret_truncated,partial_prefix,baseline_v9_known_miss	fresh
+caret_truncated-002	caret_truncated	ToEn	рудд	She wanted to say 		@unchanged	negative,guard,caret_truncated,partial_prefix,baseline_v9_known_miss	fresh

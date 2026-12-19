@@ -18,7 +18,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextRange,
     TextPatternRangeEndpoint_End as END, TextPatternRangeEndpoint_Start as START,
     TextUnit_Character as CHAR, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_IsReadOnlyAttributeId, UIA_TextPatternId,
+    UIA_IsReadOnlyAttributeId, UIA_TextPatternId, UIA_ComboBoxControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -578,7 +578,8 @@ unsafe fn attempt(
     unsafe {
         let e = a.GetFocusedElement().ok()?;
         let kind = e.CurrentControlType().ok()?;
-        if !(kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId)
+        if !(kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId
+            || kind == UIA_ComboBoxControlTypeId)
             || focus::explicit_password(&e) != Some(false)
             || !e.CurrentIsEnabled().ok()?.as_bool()
             || !e.CurrentHasKeyboardFocus().ok()?.as_bool()
@@ -596,6 +597,12 @@ unsafe fn attempt(
         let p: IUIAutomationTextPattern = e.GetCurrentPattern(UIA_TextPatternId).ok()?.cast().ok()?;
         let r = selection(&p)?;
         let control_ro = focus::value_readonly(&e);
+        // Chromium exposes editable ARIA search suggestions as ComboBox.
+        // Require a writable value as well as a collapsed text range. A
+        // selection-only dropdown must never receive simulated text input.
+        if kind == UIA_ComboBoxControlTypeId && control_ro != Some(false) {
+            return Some(false);
+        }
         let range_ro = r
             .GetAttributeValue(UIA_IsReadOnlyAttributeId)
             .ok()

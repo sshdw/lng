@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "lng"
-version = "9.0.0"
+version = "9.0.1"
 description = "A Windows keyboard layout switcher at the text caret"
 publish = false
 edition = "2021"

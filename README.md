@@ -10,13 +10,13 @@
 
 </div>
 
-> **Release status:** v9.0.0 is a **release candidate** distributed as the `v9.0.0-rc.1` pre-release (draft PR #2). **v8.1 remains the latest stable release** until the RC is approved; both appear on the Releases page. The Windows x64 archive `LNG-v9.0-Windows-x64.zip` is built and checksum-verified in CI for the tagged candidate commit; exact artifact hashes, CI links and the attached assets are in the `v9.0.0-rc.1` release notes and PR #2. The 8.1 user guide and interactive evidence remain unchanged in [V81.md](V81.md) and [v81-evidence](v81-evidence/RESULTS.md) for rollback reference.
+> **Stable release** · [LNG v9.0.1 for Windows x64](https://github.com/sshdw/lng/releases/tag/v9.0.1) adds layout correction in editable Chrome search boxes with suggestions. [Previous release](https://github.com/sshdw/lng/releases/tag/v9.0.0)
 
 LNG puts a small keyboard layout switcher next to the text caret. Click a language or drag the active lens and release. Your editor keeps focus. The switcher follows Windows layout changes and disappears when you leave the field.
 
 ## Get started
 
-1. Open the `v9.0.0-rc.1` pre-release on [Releases](https://github.com/sshdw/lng/releases), download `LNG-v9.0-Windows-x64.zip` and verify its `.sha256` file before extracting. The executable and optional plugin are unsigned; Windows SmartScreen may ask for confirmation.
+1. Open [v9.0.1](https://github.com/sshdw/lng/releases/tag/v9.0.1), download `LNG-v9.0.1-Windows-x64.zip` and verify its `.sha256` file before extracting. The executable and optional plugin are unsigned; Windows SmartScreen may ask for confirmation.
 2. Quit any earlier LNG instance from the notification area. Run `lng.exe` and click a text field. LNG uses the layouts already installed in Windows. Only standard US English and Russian layout pairs are corrected; Kazakh (KZ) and other layouts remain available for manual switching.
 3. Right-click the LNG tray icon to pick **Glacier**, **Jade**, **Iris** or **Windows accent**. You can also toggle **Glass refraction**, turn on **Auto-correct EN ↔ RU across apps** (off by default) and choose whether LNG starts with Windows.
 
@@ -122,7 +122,7 @@ cargo test --locked --manifest-path crates/lng-core/Cargo.toml --release
 cargo build --locked --manifest-path crates/lng-core/Cargo.toml --release --bin lng-eval
 ```
 
-The application is `target/release/lng.exe`; the plugin is `target/release/examples/lng_npp.dll`. `scripts/package.ps1` writes `target/dist/LNG-v9.0-Windows-x64.zip` (containing `lng.exe`, `plugins/LNG/LNG.dll`, `V9.md`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS`) plus its `.sha256`. Language tables and evaluation datasets are regenerated at build/research time with Python 3's standard library (plus Node only for the legacy 8.1 trigram script); the application does not need Python, Qt, Node or a web runtime. CI test groups: **60** core tests, **141** Windows bin tests, and **16** tests in the plugin example run (`cargo test --locked --release --example lng_npp`, covering 4 plugin-specific tests plus 12 shared correction-module tests); review/probe harnesses live outside the repository.
+The application is `target/release/lng.exe`; the plugin is `target/release/examples/lng_npp.dll`. `scripts/package.ps1` writes `target/dist/LNG-v9.0.1-Windows-x64.zip` (containing `lng.exe`, `plugins/LNG/LNG.dll`, `V9.md`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS`) plus its `.sha256`. Language tables and evaluation datasets are regenerated at build/research time with Python 3's standard library (plus Node only for the legacy 8.1 trigram script); the application does not need Python, Qt, Node or a web runtime. CI test groups: **60** core tests, **141** Windows bin tests, and **16** tests in the plugin example run (`cargo test --locked --release --example lng_npp`, covering 4 plugin-specific tests plus 12 shared correction-module tests); review/probe harnesses live outside the repository.
 
 ## Known limitations
 

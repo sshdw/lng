@@ -7,9 +7,9 @@ $dist = Join-Path $target 'dist'
 $work = Join-Path $target ("bundle-" + [guid]::NewGuid().ToString('N'))
 $stage = Join-Path $work 'files'
 $check = Join-Path $work 'extracted'
-$version = (Select-String -Path "$root/Cargo.toml" -Pattern '^version = "(\d+\.\d+)\.0"$').Matches.Groups[1].Value
-if (!$version) { throw 'Expected an x.y.0 package version' }
-$guide = if ($version -like '9.*') { 'V9.md' } elseif ($version -eq '8.1') { 'V81.md' } else { throw "No release guide configured for version $version" }
+$version = (Select-String -Path "$root/Cargo.toml" -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
+if (!$version) { throw 'Expected an x.y.z package version' }
+$guide = if ($version -like '9.*') { 'V9.md' } elseif ($version -eq '8.1.0') { 'V81.md' } else { throw "No release guide configured for version $version" }
 $guidePath = Join-Path $root $guide
 if (!(Test-Path -LiteralPath $guidePath)) { throw "Missing release guide $guide" }
 $name = "LNG-v$version-Windows-x64.zip"

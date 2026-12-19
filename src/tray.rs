@@ -343,6 +343,7 @@ unsafe fn open_menu(session: *mut Session, x: i32, y: i32) {
                 let current = crate::glass::preference(crate::glass::AUTO);
                 if crate::glass::save(crate::glass::AUTO,u32::from(current!=1)) {
                     crate::auto_edit::enable(current!=1);
+                    present::clear_edit_cue();
                 }
             }
             CMD_GLASS => {

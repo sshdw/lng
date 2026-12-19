@@ -1,0 +1,178 @@
+# LNG v10 Windows manual verification matrix
+
+Status: **live Windows verification has not been run for v10 in this
+environment** (Linux aarch64, no interactive Windows desktop). This document
+is the reproducible checklist for closing the remaining live gaps. It does
+not claim any live result. Update the Status column with a dated result and
+link evidence when a run is completed.
+
+## Safety rules (no-submit / no-command-execution)
+
+- **Never press Enter in a chat/Codex/ChatGPT composer, search box, or
+  omnibox during a test.** Use disposable drafts/tabs; a stray `Enter` can
+  submit a message or navigate. Do not press `Ctrl+Enter` either.
+- **Never test in a shell or terminal input.** Terminals/consoles are expected
+  to be default-denied by the capability gate; do not type commands, press
+  Enter, run PowerShell/cmd/WSL/bash, or paste into them. If a terminal did
+  accept an edit, record it as a failure and do not execute anything.
+- **Never use real passwords/secrets, real documents, or production chats.**
+  Use local scratch files, disposable drafts, and synthetic words such as
+  `ghbdtn` / `руддщ`.
+- **Clipboard:** put a harmless sentinel string on the clipboard, run the
+  correction path, and verify the sentinel is unchanged. Restore the original
+  clipboard afterwards. LNG must not read or write the clipboard.
+- **Undo:** after a corrected automatic edit, press `Ctrl+Z` once and verify
+  the single replacement is undone without unrelated history loss. Undo does
+  not switch the keyboard layout back.
+- **No elevation:** run `lng.exe` at medium integrity. Do not test elevated
+  windows, anti-cheat/game surfaces, secure desktops, or UAC prompts; LNG
+  makes no elevation or bypass attempt.
+- Do not leave AutoCorrect enabled on a shared machine after testing; a new
+  profile defaults to off. Do not write logs containing typed/corrected text.
+
+## Status legend
+
+| Status | Meaning |
+| --- | --- |
+| live | Observed interactively on Windows for the listed v10 build and commit |
+| fixture | Reproducible scripted/host fixture result (state host, OS, build) |
+| simulated | Pure/offline unit or synthetic harness only (not live UI) |
+| blocked | Cannot be exercised in the current environment; reason recorded |
+| untested | Checklist item not yet run |
+
+Historical v8.1 fixture results in `v81-evidence/RESULTS.md` are **fixture**
+evidence for v8.1 only and do not count as v10 live evidence. The v9/v10
+synthetic glass previews are **simulated** visuals, not desktop captures.
+
+## Pure / compile evidence already available for v10 auto-edit slice
+
+| Check | Status | Notes |
+| --- | --- | --- |
+| Surface policy/ownership/UIA evidence/quarantine/readback/layout/cue state machine | simulated | 21 pure tests in `src/edit_guard.rs`; run with `rustc --test src/edit_guard.rs` on Linux or Windows bin tests |
+| Cue geometry/non-overlap/hit exclusion/state | simulated | `present.rs` unit tests (Windows bin test target); geometry shared with `edit_guard` |
+| Windows target typecheck including tests | simulated (compile only) | `cargo check --locked --target x86_64-pc-windows-msvc --tests`; no link/runtime |
+| Live UIA/hooks/SendInput/layout/undo/glass/cue behavior | blocked | Requires interactive Windows 10 1809+/11 x64 desktop with EN+RU layouts and AutoCorrect enabled |
+| Local WinForms probe script (`scripts/windows_v10_probe.ps1`) | untested | Added for safe local fixture run; not executed in this Linux environment |
+
+## A. Codex / ChatGPT desktop composers (Electron/Chromium)
+
+Use disposable drafts only; **do not press Enter**. Verify both correction
+enabled (tray menu checked) and disabled (unchecked). For each state record
+status and exact app version.
+
+| Scenario | Enabled expectation | Disabled expectation | Status |
+| --- | --- | --- | --- |
+| Initial focus in composer (empty) | pill appears at caret/field; no correction until word+Space | same pill; no text edit | untested |
+| Populated draft, type `ghbdtn ` in EN | draft becomes `привет `; `EN → RU` cue inside pill for ~1 s; active capsule follows actual RU layout; no submit | text stays `ghbdtn `; no cue | untested |
+| Refocus same composer/window | pill reappears; stale cue from previous edit does not | no cue | untested |
+| Switch to another app and back | pill hides/shows cleanly; no stale cue/window | same | untested |
+| Idle >2 s then Space | no stale correction of old word | no edit | untested |
+| Remount / DOM re-render / new chat | no crash, no stale cue; correction works or safely abstains if UIA not ready | no edit | untested |
+| Scroll inside long thread | pill repositions/invalidates backdrop; cue does not duplicate | same | untested |
+| Resize window / maximize / restore | pill stays anchored to caret/field; cue slot does not overlap labels | same | untested |
+| Blur while cue visible | cue disappears with pill; timer stops; no leak | same | untested |
+| Manual Pause/Break check with enabled | word corrected without adding space; **no** `EN → RU` cue | no edit | untested |
+| Manual pill click/drag layout switch | layout switches; **no** cue | no cue | untested |
+| Password/secret field or unknown UIA state | abstains if not affirmatively editable/non-password | no edit | untested |
+| Foreground/focus during cue | pill/cue never takes foreground; composer keeps caret/focus | same | untested |
+
+## B. Browsers, search, and chat apps
+
+Use disposable tabs/drafts; **never press Enter** in an omnibox/search box
+(navigation/submission risk). Check clipboard sentinel before/after.
+
+| Surface | Scenarios | Expectation | Status |
+| --- | --- | --- | --- |
+| Chrome omnibox | focus, populated URL/text, clear/remount, blur, disabled | editable omnibox may be corrected only with UIA writable/selection evidence; no navigation; no cue when disabled | untested |
+| Google Search box (Google page) | empty/populated, suggestions open/closed, scroll, resize, blur | editable combobox requires explicit writable value + collapsed range; suggestions-only dropdown must not receive input | untested |
+| Edge/Chrome/Firefox textarea, input, contenteditable | EN→RU, RU→EN, short context, punctuation, undo, clipboard | verified readback required; on mismatch no retry, surface quarantined for session (no cue); layout confirmed before cue | untested |
+| Telegram / Discord / WhatsApp desktop & web | empty/populated composer, attachment/emoji UI, focus/refocus, blur, menu open | prose composer may correct with cue; non-text/action/password surfaces denied; layout menu/lock/logon denied | untested |
+| Slack / Teams / other Electron chat | same | same; Electron accessibility disabled => safe abstain | untested |
+| Office (Word, Outlook, Excel) | body document, search/find box, protected/read-only, undo | native/UIA prose allowed with evidence; protected/read-only denied; no cue on failure | untested |
+
+## C. Editors, IDEs, and terminals (expected default-deny for global auto-edit)
+
+No commands, no Enter. For each app verify typing `ghbdtn ` is **not**
+rewritten and **no cue** appears. Notepad++ editor correction belongs only
+to the optional plugin path (separate from global auto-edit).
+
+| Surface | Evidence used | Expectation | Status |
+| --- | --- | --- | --- |
+| VS Code | `code.exe` / `Code - Insiders.exe` | global edit denied; no cue; terminal and editor untouched | untested |
+| Cursor | `cursor.exe` | global edit denied; no cue | untested |
+| JetBrains IDEs (IntelliJ, PyCharm, WebStorm, etc.) | `idea64.exe`, `pycharm64.exe`, ... | global edit denied; no cue | untested |
+| Windows Terminal / conhost / cmd / PowerShell / pwsh / WSL / bash / mintty / PuTTY | class + process names | global edit denied; no text change; no command executed | untested |
+| Notepad++ | `scintilla` class / `notepad++.exe` | global edit denied; plugin path only when AutoCorrect enabled | untested |
+| Explorer rename/search/address bar | `explorer.exe`, `CabinetWClass`, `DirectUIHWND` | default-denied action/shell surface | untested |
+| Other code editors (Zed, Sublime, Visual Studio, Vim/Emacs GUIs) | process names | default-denied | untested |
+
+## D. Raw UI frameworks and host controls
+
+Use disposable local test windows. Check text, caret position, layout, undo
+grouping, clipboard sentinel, cue only after verified text + layout.
+
+| Host | Cases | Expectation | Status |
+| --- | --- | --- | --- |
+| Win32 `Edit` | EN→RU, RU→EN, manual Pause, undo, clipboard, long text >1024 units | single `EM_REPLACESEL`; `EM_STOPGROUPTYPING` sent; bounded `WM_GETTEXT` or UIA tail readback + collapsed caret verified; mismatch => no retry, session quarantine, no cue; undo restores prior text | untested |
+| Win32 `RichEdit` (20W/50W) | same + undo grouping | `EM_STOPGROUPTYPING` before edit separates undo; readback/caret verified; layout confirmed before cue | untested |
+| WinForms `TextBox` / `RichTextBox` | enabled, read-only, password (`UseSystemPasswordChar`), multi-line, long text | enabled verified edit + cue; read-only/password denied; no focus steal; undo grouping checked | untested |
+| WPF `TextBox` / `RichTextBox` | UIA path, undo, long text | `Shift+Left`+Unicode single batch; bounded UIA readback retries (4/12/24 ms); mismatch => no retry + quarantine; cue only after confirmed layout | untested |
+| WinUI 3 `TextBox` / `RichEditBox` | UIA path, password control | affirmative UIA evidence required; password denied | untested |
+| Qt `QLineEdit` / `QTextEdit` | EN→RU/RU→EN, undo, clipboard, blur | UIA readback/layout confirmation; no clipboard use; cue only on verified automatic edit | untested |
+| Generic Electron app | accessibility on/off/late | on: verified path + cue; off/unsupported: safe abstain, no cue | untested |
+| Password/read-only/custom editor without UIA TextPattern | all | denied or abstain before write; no simulated input | untested |
+
+## E. Transactional failure, layout, and cue-specific checks
+
+| Case | Expected behavior | Status |
+| --- | --- | --- |
+| App rejects `WM_INPUTLANGCHANGEREQUEST` (stays EN after edit) | text remains corrected (no destructive rollback); bounded layout confirmation fails; **no cue**; next word not falsely cued | untested |
+| Layout changes manually during/after edit (pill click, Alt+Shift, Win+Space) | manual switch clears cue; no cue on manual action; layout poll/sync follows actual HKL | untested |
+| Focus/foreground changes during readback or layout wait | abort checks stop verification; no cue; no retry write; stale request dropped | untested |
+| Native or UIA readback mismatch (custom test host that ignores/transforms input) | return false, quarantine surface for enabled session, no destructive retries, no cue | untested |
+| AutoCorrect disabled (tray menu) | hooks removed, no read/edit/layout request, active cue cleared, no duplicate toast | untested |
+| Repeated verified edits quickly | one cue slot; duplicate verified identity ignored; new verified edit replaces cue with fresh ~1 s TTL | untested |
+| Cue expiry (~1000 ms) | one-shot pill timer removes cue and restores normal pill width; no recurring/idle wake after expiry | untested |
+| Reduced motion (Settings > Accessibility > Visual effects > Animation effects off) | cue/layout changes snap immediately; no added animation; timer still expires once | untested |
+| High contrast theme | palette uses system colors; cue drawn in label coverage plane with readable system idle ink; no glass refraction | untested |
+| Transparency off / Glass refraction off | solid palette renders cue via same glyph pipeline; no backdrop capture required | untested |
+| DPI 100/125/150/200/300% and monitor edges | cue slot scales via label metrics; pill clamps to work area; labels never overlapped; cue hit area is transparent/non-interactive | untested |
+| Multi-monitor drag between DPIs | placement/scale recomputed on DPI change; cue expiry/layout safe | untested |
+| Click/drag layout segments while cue visible | codes remain clickable/draggable; manual switch clears cue; active accent/capsule unchanged | untested |
+| Window focus after cue appears | foreground window and caret remain in host app; pill never activates | untested |
+| Native Edit/RichEdit undo | one `Ctrl+Z` reverts replacement; clipboard sentinel unchanged | untested |
+
+## Suggested run order
+
+1. Build exact commit (`pwsh -File scripts/build.ps1`), record `git rev-parse HEAD`.
+2. Confirm Windows has standard US (`0x0409`) and Russian (`0x0419`) layouts
+   installed. Close any older `lng.exe`. Ensure AutoCorrect is enabled in the
+   tray menu for enabled cases.
+3. Run the local safe fixture probe (only drives its own WinForms form; never
+   another app or terminal):
+   ```powershell
+   pwsh -File scripts/windows_v10_probe.ps1 -Bin target\release\lng.exe
+   ```
+   Record pass/fail and attach the transcript. Visual cue appearance still
+   needs manual observation.
+4. Execute sections A–E on disposable content. Never press Enter in chats,
+   search, or omniboxes; never test terminals with commands.
+5. Record each row with status (live/fixture/simulated/blocked/untested), app
+   version, Windows build, DPI, theme/transparency/motion settings, and a
+   short observation. Separate auto-edit pass/fail from cue visual pass/fail.
+6. Disable AutoCorrect or quit LNG; restore clipboard; discard scratch files.
+
+## Known limitations to record honestly
+
+- Linux/CI cannot prove UIA/provider timing, hook delivery, SendInput focus
+  races, DirectWrite glyph rendering, layered-window updates, timer behavior,
+  DWM/glass, high contrast or real-app accessibility trees.
+- The verified-edit cue is implemented in the existing pill renderer and is
+  covered by pure state/geometry tests and Windows compile checks only; it has
+  **not** been visually verified live.
+- Electron accessibility can be disabled or load late; UIA providers can lag
+  or withhold text ranges. The safer outcome is abstention, not a forced edit.
+- Layout confirmation is bounded (<100 ms) and a failure never rolls text
+  back destructively; the app may still reject `WM_INPUTLANGCHANGEREQUEST`.
+- Quarantine is in-memory for the current enabled session only; restarting
+  LNG or toggling AutoCorrect clears it.

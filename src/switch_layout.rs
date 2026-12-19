@@ -326,6 +326,11 @@ pub fn request(owner: FocusOwner, hkl: isize) {
     };
     let pills = saved.pills.clone();
     drop(stored);
+    // A manual pill click/drag switch is not an automatic correction: clear
+    // any verified-edit cue instead of creating one. Automatic edits request
+    // layout directly in auto_edit and never pass through this manual path;
+    // LayoutSync still observes their real HKL as an External change.
+    present::clear_edit_cue();
     present::set_labels(owner, pills, index);
 }
 
@@ -440,6 +445,18 @@ fn current_input(owner: FocusOwner) -> Option<InputTarget> {
 fn read_layout(input: InputTarget) -> Option<HKL> {
     let hkl = unsafe { GetKeyboardLayout(input.thread) };
     (!hkl.0.is_null()).then_some(hkl)
+}
+
+/// Live HKL for the window's owning thread (low 32 bits as returned by
+/// `GetKeyboardLayout`). Used by automatic-edit layout confirmation without
+/// touching `LayoutSync`'s manual click settlement state.
+pub(crate) fn current_layout_for_window(input: HWND) -> Option<u32> {
+    let thread = unsafe { GetWindowThreadProcessId(input, None) };
+    if thread == 0 {
+        return None;
+    }
+    let hkl = unsafe { GetKeyboardLayout(thread) };
+    (!hkl.0.is_null()).then(|| hkl_low(hkl))
 }
 
 fn pills_for(list: &[HKL], installed_count: usize) -> Vec<PillLabel> {

@@ -8,8 +8,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, 
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetMessageTime, GetSystemMetrics, PeekMessageW, MSG, PM_NOREMOVE, SM_SWAPBUTTON, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_ENABLE, WM_KEYDOWN, WM_SHOWWINDOW, WM_TIMER, WM_SETTINGCHANGE, SPI_SETMOUSEBUTTONSWAP};
 use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use crate::edit_guard::{self, CueAdmit, CueGate, CueGeometry, CueRequest, CueState};
 use crate::glass::{Lens,Motion,Palette};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::Mutex;
 
 use windows::core::{w, BOOL, IInspectable, IUnknown, Interface};
 use windows::Foundation::TypedEventHandler;
@@ -71,11 +73,15 @@ pub const WM_APP_ACCENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP +
 /// coalesced and safe from any thread.
 pub const WM_APP_BACKDROP_DIRTY: u32 =
     windows::Win32::UI::WindowsAndMessaging::WM_APP + 8;
+/// Posted by `request_edit_cue` after a verified automatic edit. Handled on
+/// the pill window so the cue never activates or focuses it.
+pub const WM_APP_EDIT_CUE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 9;
 
 const WM_PREVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 7;
 const WM_MOUSELEAVE_LOCAL: u32 = 0x02A3;
 const TIMER_DRAG: usize = 1; // pill HWND only; independent of tray timers
 const TIMER_BACKDROP: usize = 2; // pill HWND only, one-shot backdrop fade/expiry wake
+const TIMER_CUE: usize = 3; // pill HWND only, one-shot verified-edit cue expiry
 const DRAG_POLL_MS: u32 = 16;
 const DRAG_CUTOFF_MS: u64 = 12_000;
 const SHOW_MS: u64 = 165;
@@ -90,6 +96,8 @@ static HIT: AtomicPtr<HitSnap> = AtomicPtr::new(std::ptr::null_mut());
 static ACCENT_READY: AtomicBool = AtomicBool::new(false);
 static ACCENT_PACKED: AtomicU32 = AtomicU32::new(0);
 static BACKDROP_DIRTY_POSTED: AtomicBool = AtomicBool::new(false);
+static CUE_POSTED: AtomicBool = AtomicBool::new(false);
+static CUE_PENDING: Mutex<Option<CueRequest>> = Mutex::new(None);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -127,6 +135,10 @@ pub fn startup() {
 
 pub fn release() {
     cancel_interaction();
+    if let Ok(mut slot) = CUE_PENDING.lock() {
+        *slot = None;
+    }
+    CUE_POSTED.store(false, Ordering::Release);
     let ptr = PRESENTER.swap(std::ptr::null_mut(), Ordering::AcqRel);
     if !ptr.is_null() {
         unsafe { drop(Box::from_raw(ptr as *mut Presenter)) };
@@ -137,11 +149,32 @@ pub fn release() {
 pub fn set_labels(owner: FocusOwner, labels: Vec<PillLabel>, active: usize) {
     cancel_interaction();
     let _ = with_presenter(|presenter| {
+        let owner_changed = presenter.labels_owner != Some(owner);
+        if owner_changed {
+            // A cue belongs to the exact focus owner/generation that produced
+            // the verified edit; never carry it across a focus change.
+            presenter.cue.clear();
+            presenter.kill_cue_timer();
+        } else if let Some(active_cue) = presenter.cue.active() {
+            // External/manual layout changes invalidate the cue; a transient
+            // stale label read while the real target HKL is still current does
+            // not, so cue_still_valid consults the live foreground thread.
+            let low = labels
+                .get(active)
+                .and_then(|label| label.request_hkl)
+                .map(|hkl| (hkl as usize as u32 & 0xFFFF) as u16);
+            if low != Some(active_cue.request.target_low)
+                && !crate::auto_edit::cue_still_valid(&active_cue.request)
+            {
+                presenter.cue.clear();
+                presenter.kill_cue_timer();
+            }
+        }
         if !presenter.labels.iter().map(|l| &l.text).eq(labels.iter().map(|l| &l.text)) {
             presenter.glyphs.clear();
             presenter.measured.clear();
         }
-        if presenter.labels_owner != Some(owner) {
+        if owner_changed {
             presenter.last_side = None;
             presenter.side_flipped = false;
             if presenter.anchor_owner.is_some_and(|anchor| anchor != owner) {
@@ -180,6 +213,8 @@ pub fn show_at(anchor: Rect, cursor_fallback: bool) {
         if presenter.anchor_owner != Some(owner) {
             presenter.last_side = None;
             presenter.side_flipped = false;
+            presenter.cue.clear();
+            presenter.kill_cue_timer();
         }
         if !presenter.labels_ready() && presenter.on_screen {
             // Do not leave the previous owner's pixels visible while waiting
@@ -392,6 +427,99 @@ fn on_backdrop_tick() {
     });
 }
 
+/// Queue a verified automatic-edit cue and wake the pill window. Only called
+/// after text readback and actual layout confirmation both succeeded for an
+/// automatic edit. Overwrites any not-yet-handled request; never activates
+/// the pill or changes focus.
+pub(crate) fn request_edit_cue(req: CueRequest) {
+    let hwnd = pill_hwnd();
+    if hwnd.0.is_null() {
+        return;
+    }
+    let Ok(mut slot) = CUE_PENDING.lock() else {
+        return;
+    };
+    *slot = Some(req);
+    drop(slot);
+    if CUE_POSTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if unsafe { PostMessageW(Some(hwnd), WM_APP_EDIT_CUE, WPARAM(0), LPARAM(0)) }.is_err() {
+        CUE_POSTED.store(false, Ordering::Release);
+    }
+}
+
+/// Remove any visible verified-edit cue and restore the normal pill layout.
+/// Used for manual layout switches and when AutoCorrect is disabled.
+pub(crate) fn clear_edit_cue() {
+    let _ = with_presenter(|p| {
+        if p.cue.clear().changed {
+            p.kill_cue_timer();
+            p.glyphs.clear();
+            p.last_frame = None;
+            if p.on_screen && !p.hiding && p.placed_owner.is_some() {
+                let now = ticks();
+                p.place_current(false, false);
+                p.sync_cue_timer(now);
+            }
+        }
+    });
+}
+
+fn on_edit_cue_request(req: CueRequest) {
+    let _ = with_presenter(|p| {
+        let now = ticks();
+        let owner = switch_layout::active_owner();
+        let owner_ok = owner.is_some_and(|o| {
+            o.window().0 as isize == req.root as isize
+                && switch_layout::active_input(o)
+                    .is_some_and(|input| input.focus == req.input as isize)
+        });
+        let shown_ok = p.on_screen
+            && !p.hiding
+            && p.labels_ready()
+            && p.placed_owner.is_some()
+            && p.placed_owner == owner
+            && p.anchor_owner == owner
+            && p.labels_owner == owner;
+        let gate = CueGate {
+            auto_enabled: crate::glass::preference(crate::glass::AUTO) == 1,
+            automatic: true,
+            text_verified: true,
+            layout_confirmed: true,
+            current: owner_ok && shown_ok && crate::auto_edit::cue_still_valid(&req),
+        };
+        if matches!(p.cue.admit(req, gate, now), CueAdmit::Show) {
+            p.kill_cue_timer();
+            p.glyphs.clear();
+            p.last_frame = None;
+            p.place_current(false, false);
+            p.sync_cue_timer(now);
+        }
+    });
+}
+
+fn on_cue_tick() {
+    let _ = with_presenter(|p| {
+        let now = ticks();
+        p.kill_cue_timer();
+        let step = p.cue.expire(now);
+        let stale = p
+            .cue
+            .active()
+            .is_some_and(|active| !crate::auto_edit::cue_still_valid(&active.request));
+        let step = if stale { p.cue.clear() } else { step };
+        if step.changed {
+            p.glyphs.clear();
+            p.last_frame = None;
+            if p.on_screen && !p.hiding && p.placed_owner.is_some() {
+                p.place_current(false, false);
+            }
+        }
+        p.sync_cue_timer(now);
+    });
+}
+
 pub unsafe fn create_pill_window(instance: HINSTANCE) -> Option<HWND> {
     unsafe {
         if !register_pill_class(instance) {
@@ -477,7 +605,7 @@ impl Travel {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Seg {
     index: usize,
     x: i32,
@@ -486,21 +614,27 @@ struct Seg {
 
 #[derive(Clone, Debug)]
 struct BodyLayout {
+    /// Total pill body width including the optional non-interactive cue slot.
     body_w: i32,
+    /// Width of the layout-label region only (identical to body_w without a cue).
+    label_w: i32,
     body_h: i32,
     capsule_y: i32,
     capsule_h: i32,
     segs: Vec<Seg>,
+    cue: Option<CueGeometry>,
 }
 
 impl Default for BodyLayout {
     fn default() -> Self {
         Self {
             body_w: 0,
+            label_w: 0,
             body_h: 0,
             capsule_y: 0,
             capsule_h: 0,
             segs: Vec::new(),
+            cue: None,
         }
     }
 }
@@ -1067,6 +1201,10 @@ struct Presenter {
     contact: f32,
     format: Option<IDWriteTextFormat>,
     format_px: f32,
+    cue_format: Option<IDWriteTextFormat>,
+    cue_format_px: f32,
+    cue: CueState,
+    cue_deadline: Option<u64>,
     dib: Option<Dib>,
     settings: Option<UISettings>,
     cookie: Option<i64>,
@@ -1104,6 +1242,7 @@ impl Drop for Presenter {
     fn drop(&mut self) {
         self.stop_timer();
         self.stop_backdrop_timer();
+        self.stop_cue_timer();
         if let (Some(settings), Some(cookie)) = (self.settings.as_ref(), self.cookie.take()) {
             let _ = settings.RemoveColorValuesChanged(cookie);
         }
@@ -1132,6 +1271,10 @@ impl Presenter {
             press: Travel::snap(0., now), contact: 0.,
             format: None,
             format_px: 0.0,
+            cue_format: None,
+            cue_format_px: 0.0,
+            cue: CueState::new(),
+            cue_deadline: None,
             dib: None,
             settings,
             cookie,
@@ -1273,6 +1416,10 @@ impl Presenter {
     fn begin_hide(&mut self) {
         cancel_interaction();
         free_hit();
+        // The cue is transient feedback for the visible pill only; focus loss
+        // or dismissal never leaves its timer or state behind.
+        self.cue.clear();
+        self.kill_cue_timer();
         if !self.on_screen {
             // Cancel any pending show_at that was waiting for labels.
             self.anchor_owner = None;
@@ -1302,6 +1449,8 @@ impl Presenter {
     fn hide_now(&mut self) {
         self.stop_timer();
         self.stop_backdrop_timer();
+        self.cue.clear();
+        self.kill_cue_timer();
         let hwnd = pill_hwnd();
         if !hwnd.0.is_null() {
             unsafe {
@@ -1343,7 +1492,8 @@ impl Presenter {
         let Some(widths) = self.measure_labels() else {
             return false;
         };
-        let mut body = layout_body(&widths, &metrics);
+        let cue_width = self.measure_cue(&metrics);
+        let mut body = layout_body_cue(&widths, &metrics, cue_width);
         let mut scale = fit_scale(
             body.body_w.saturating_add(metrics.shadow_pad.saturating_mul(2)),
             body.body_h.saturating_add(metrics.shadow_pad.saturating_mul(2)),
@@ -1358,7 +1508,8 @@ impl Presenter {
             let Some(widths) = self.measure_labels() else {
                 return false;
             };
-            body = layout_body(&widths, &metrics);
+            let cue_width = self.measure_cue(&metrics);
+            body = layout_body_cue(&widths, &metrics, cue_width);
             scale = fit_scale(
                 body.body_w.saturating_add(metrics.shadow_pad.saturating_mul(2)),
                 body.body_h.saturating_add(metrics.shadow_pad.saturating_mul(2)),
@@ -1373,7 +1524,8 @@ impl Presenter {
                 let Some(widths) = self.measure_labels() else {
                     return false;
                 };
-                body = layout_body(&widths, &metrics);
+                let cue_width = self.measure_cue(&metrics);
+                body = layout_body_cue(&widths, &metrics, cue_width);
             }
         }
         if body.body_w <= 0 || body.body_h <= 0 || body.segs.is_empty() {
@@ -1399,7 +1551,11 @@ impl Presenter {
         self.side_flipped = update_side(&mut self.last_side, placement.side);
         self.target_cap = capsule_target(&body, self.active, metrics.shadow_pad);
         self.target_xy = (placement.x as f64, placement.y as f64);
-        if self.layout.body_w != body.body_w || self.layout.body_h != body.body_h || self.metrics.dpi != metrics.dpi {
+        if self.layout.body_w != body.body_w
+            || self.layout.body_h != body.body_h
+            || self.metrics.dpi != metrics.dpi
+            || self.layout.cue != body.cue
+        {
             self.glyphs.clear();
         }
         self.metrics = metrics;
@@ -1446,6 +1602,58 @@ impl Presenter {
         true
     }
 
+    fn ensure_cue_format(&mut self, size: f32) -> bool {
+        if size <= 0.0 {
+            return false;
+        }
+        if self.cue_format.is_some() && (self.cue_format_px - size).abs() < 0.01 {
+            return true;
+        }
+        if self.dwrite.is_none() {
+            self.dwrite = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok() };
+            self.weight = self.dwrite.as_ref().and_then(choose_weight);
+        }
+        let (Some(dwrite), Some(weight)) = (self.dwrite.clone(), self.weight) else {
+            return false;
+        };
+        let format = unsafe {
+            dwrite.CreateTextFormat(
+                w!("Segoe UI"),
+                None::<&IDWriteFontCollection>,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-us"),
+            )
+        };
+        let Ok(format) = format else {
+            return false;
+        };
+        unsafe {
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        self.glyphs.clear();
+        self.cue_format = Some(format);
+        self.cue_format_px = size;
+        true
+    }
+
+    /// Measure the compact cue text only while a cue is active. DPI/shrink
+    /// scaling flows through metrics.font_px so the cue follows the pill.
+    fn measure_cue(&mut self, metrics: &FrameMetrics) -> Option<i32> {
+        let active = self.cue.active()?;
+        let size = edit_guard::cue_font_px(metrics.font_px);
+        if !self.ensure_cue_format(size) {
+            return None;
+        }
+        let dwrite = self.dwrite.as_ref()?;
+        let format = self.cue_format.as_ref()?;
+        measure_text(dwrite, format, active.request.kind.text())
+    }
+
     fn measure_labels(&mut self) -> Option<Vec<i32>> {
         if !self.measured.is_empty() {return Some(self.measured.clone());}
         let dwrite = self.dwrite.as_ref()?;
@@ -1488,7 +1696,7 @@ impl Presenter {
         let origin_y = self.win_y.sample(now).round() as i32;
         let (pill, segs) = hit_ranges(pad, pad + rise_px, &self.layout, metrics.gap);
         let track = Track { left: f64::from(pad + metrics.inset),
-            right: f64::from(pad + self.layout.body_w - metrics.inset) };
+            right: f64::from(pad + self.layout.label_w - metrics.inset) };
         let mut snap = HitSnap {
             owner,
             origin_x,
@@ -1511,7 +1719,7 @@ impl Presenter {
         // Let the spring use a little of the side inset, never leave the
         // pill body. Pointer movement itself stays inside the tighter lane.
         let spring_track = Track { left: f64::from(pad + 1),
-            right: f64::from(pad + self.layout.body_w - 1) };
+            right: f64::from(pad + self.layout.label_w - 1) };
         snap.capsule = drag_pose.unwrap_or_else(|| spring_track.clamp(self.capsule.sample(now).0));
         let scale = metrics.outer_h as f64 / 32.;
         let (speed, contact) = DRAG.with(|slot| {
@@ -1601,6 +1809,18 @@ impl Presenter {
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             target.Clear(Some(&D2D1_COLOR_F::default()));
             draw_labels(&target,format,&self.layout,&self.labels,&brush);
+            if let (Some(slot), Some(active), Some(cue_format)) =
+                (self.layout.cue, self.cue.active(), self.cue_format.as_ref())
+            {
+                draw_cue(
+                    &target,
+                    cue_format,
+                    self.layout.body_h,
+                    slot,
+                    active.request.kind.text(),
+                    &brush,
+                );
+            }
             target.EndDraw(None,None).ok()?;
             drop(brush); drop(target);
             let mut buf=vec![0u8;w as usize*h as usize*4];
@@ -1778,6 +1998,66 @@ impl Presenter {
         self.kill_backdrop_timer();
     }
 
+    /// One-shot cue expiry wake on the pill HWND. Armed only while a cue is
+    /// active and the pill is visible; no recurring tick or idle wake exists.
+    fn sync_cue_timer(&mut self, now: u64) {
+        let want = if self.on_screen && !self.hiding {
+            self.cue
+                .active()
+                .filter(|active| now < active.expires_at)
+                .map(|active| active.expires_at)
+        } else {
+            None
+        };
+        if want == self.cue_deadline {
+            return;
+        }
+        self.kill_cue_timer();
+        let Some(deadline) = want else {
+            return;
+        };
+        let hwnd = pill_hwnd();
+        if hwnd.0.is_null() {
+            self.on_cue_timer_failure();
+            return;
+        }
+        let ms = deadline.saturating_sub(now).clamp(1, u32::MAX as u64) as u32;
+        let id = unsafe { SetTimer(Some(hwnd), TIMER_CUE, ms, None) };
+        if id != 0 {
+            self.cue_deadline = Some(deadline);
+        } else {
+            // Never leave a cue state with no expiry wake: clear it now.
+            self.on_cue_timer_failure();
+        }
+    }
+
+    fn on_cue_timer_failure(&mut self) {
+        self.kill_cue_timer();
+        if self.cue.clear().changed {
+            self.glyphs.clear();
+            self.last_frame = None;
+            if self.on_screen && !self.hiding && self.placed_owner.is_some() {
+                let now = ticks();
+                self.place_current(false, false);
+                self.sync_cue_timer(now);
+            }
+        }
+    }
+
+    fn kill_cue_timer(&mut self) {
+        let hwnd = pill_hwnd();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_CUE);
+            }
+        }
+        self.cue_deadline = None;
+    }
+
+    fn stop_cue_timer(&mut self) {
+        self.kill_cue_timer();
+    }
+
     fn settled(&self, now: u64) -> bool {
         self.hover.arrived(now) && self.press.arrived(now) && self.opacity.arrived(now)
             && self.rise.arrived(now)
@@ -1917,6 +2197,17 @@ fn fit_scale(win_w: i32, win_h: i32, fit_w: i32, fit_h: i32) -> f64 {
 }
 
 fn layout_body(text_widths: &[i32], metrics: &FrameMetrics) -> BodyLayout {
+    layout_body_cue(text_widths, metrics, None)
+}
+
+/// Label segments and capsule geometry are computed from the layout labels
+/// only; the optional cue slot is appended after them and never enters the
+/// click/drag hit segments or the capsule track.
+fn layout_body_cue(
+    text_widths: &[i32],
+    metrics: &FrameMetrics,
+    cue_text_width: Option<i32>,
+) -> BodyLayout {
     let mut x = metrics.inset;
     let mut segs = Vec::with_capacity(text_widths.len());
     for (index, width) in text_widths.iter().copied().enumerate() {
@@ -1927,18 +2218,36 @@ fn layout_body(text_widths: &[i32], metrics: &FrameMetrics) -> BodyLayout {
         segs.push(Seg { index, x, w });
         x = x.saturating_add(w);
     }
-    let body_w = if text_widths.is_empty() {
+    let label_right = x;
+    let label_w = if text_widths.is_empty() {
         0
     } else {
-        x.saturating_add(metrics.inset)
+        label_right.saturating_add(metrics.inset)
     };
+    let mut body_w = label_w;
+    let mut cue = None;
+    if !text_widths.is_empty() {
+        if let Some(text_w) = cue_text_width {
+            let geom = edit_guard::cue_geometry(
+                label_right,
+                metrics.inset,
+                metrics.gap,
+                text_w,
+                edit_guard::cue_pad_x(metrics.pad_x),
+            );
+            body_w = geom.body_w;
+            cue = Some(geom);
+        }
+    }
     let capsule_h = metrics.capsule_h.min(metrics.outer_h.max(0));
     BodyLayout {
         body_w,
+        label_w,
         body_h: metrics.outer_h,
         capsule_y: (metrics.outer_h - capsule_h) / 2,
         capsule_h,
         segs,
+        cue,
     }
 }
 
@@ -1968,7 +2277,7 @@ fn hit_ranges(body_x: i32, body_y: i32, body: &BodyLayout, _gap: i32) -> (Rect, 
             gap_start + (gap_end - gap_start) / 2
         };
         let x1 = if i + 1 == n {
-            body_x + body.body_w
+            body_x + body.label_w
         } else {
             let next = &body.segs[i + 1];
             let gap_start = body_x + seg.x + seg.w;
@@ -2074,7 +2383,7 @@ fn solid_brush(target: &ID2D1RenderTarget, color: &D2D1_COLOR_F) -> Option<ID2D1
     brush.cast().ok()
 }
 
-unsafe fn draw_labels(
+fn draw_labels(
     target: &ID2D1RenderTarget,
     format: &IDWriteTextFormat,
     layout: &BodyLayout,
@@ -2102,6 +2411,40 @@ unsafe fn draw_labels(
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+    }
+}
+
+/// Draw the compact verified-edit cue into the cue slot appended inside the
+/// pill body. Same coverage plane/DirectWrite target as labels, so palette,
+/// high contrast, DPI scaling and glass optics apply unchanged; the slot is
+/// not part of hit-testing and never activates the window.
+unsafe fn draw_cue(
+    target: &ID2D1RenderTarget,
+    format: &IDWriteTextFormat,
+    body_h: i32,
+    slot: CueGeometry,
+    text: &str,
+    brush: &ID2D1Brush,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let rect = D2D_RECT_F {
+        left: slot.cue_x as f32,
+        top: 0.0,
+        right: slot.cue_x.saturating_add(slot.cue_w) as f32,
+        bottom: body_h as f32,
+    };
+    unsafe {
+        target.DrawText(
+            &wide,
+            format,
+            &rect,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
     }
 }
 
@@ -2631,6 +2974,18 @@ unsafe extern "system" fn pill_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         on_backdrop_dirty();
         return LRESULT(0);
     }
+    if msg == WM_APP_EDIT_CUE {
+        CUE_POSTED.store(false, Ordering::Release);
+        let req = CUE_PENDING.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(req) = req {
+            on_edit_cue_request(req);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == TIMER_CUE {
+        on_cue_tick();
+        return LRESULT(0);
+    }
     if msg == WM_TIMER && wparam.0 == TIMER_BACKDROP {
         on_backdrop_tick();
         return LRESULT(0);
@@ -2732,6 +3087,91 @@ mod tests {
         let scaled = scale_metrics(&hi, 0.5);
         assert_eq!(scaled.hairline, hi.hairline);
         assert!(scaled.outer_h < hi.outer_h);
+    }
+
+    #[test]
+    fn verified_cue_slot_stays_inside_pill_outside_label_hits_and_capsule_track() {
+        for dpi in [96, 144, 240] {
+            let m = frame_metrics(dpi);
+            let widths = [20, 30, 25];
+            let plain = layout_body(&widths, &m);
+            let cue_text_w = 54;
+            let body = layout_body_cue(&widths, &m, Some(cue_text_w));
+            assert_eq!(plain.cue, None);
+            assert_eq!(plain.label_w, plain.body_w);
+            assert_eq!(body.label_w, plain.body_w);
+            assert_eq!(body.segs, plain.segs);
+            let slot = body.cue.expect("cue slot must exist");
+            assert_eq!(
+                slot,
+                edit_guard::cue_geometry(
+                    plain.body_w - m.inset,
+                    m.inset,
+                    m.gap,
+                    cue_text_w,
+                    edit_guard::cue_pad_x(m.pad_x),
+                )
+            );
+            assert!(slot.cue_x >= body.label_w);
+            assert_eq!(body.body_w, slot.body_w);
+            let (pill, hits) = hit_ranges(m.shadow_pad, m.shadow_pad, &body, m.gap);
+            assert_eq!(pill.w, body.body_w);
+            assert_eq!(hits.last().unwrap().x1, m.shadow_pad + body.label_w);
+            let mid_y = pill.y + pill.h / 2;
+            let cue_x = m.shadow_pad + slot.cue_x;
+            assert_eq!(pill_geom::hit_segment(cue_x, mid_y, pill, &hits), None);
+            assert_eq!(
+                pill_geom::hit_segment(cue_x + slot.cue_w - 1, mid_y, pill, &hits),
+                None
+            );
+            let last_seg = body.segs.last().unwrap();
+            let label_x = m.shadow_pad + last_seg.x + last_seg.w / 2;
+            assert_eq!(
+                pill_geom::hit_segment(label_x, mid_y, pill, &hits),
+                Some(last_seg.index)
+            );
+            assert_eq!(pill_geom::painted_segment(cue_x, mid_y, pill, &hits), None);
+            // The active capsule is clamped inside the label track and never
+            // reaches the cue slot.
+            let track = Track {
+                left: f64::from(m.shadow_pad + m.inset),
+                right: f64::from(m.shadow_pad + body.label_w - m.inset),
+            };
+            assert!(track.right < f64::from(cue_x));
+            let clamped = track.clamp(CapsulePose {
+                center: 100_000.0,
+                width: 40.0,
+            });
+            assert!(clamped.center + clamped.width * 0.5 <= track.right + 1e-9);
+        }
+        // Without a cue the layout is byte-identical to the pre-cue layout.
+        let m = frame_metrics(96);
+        let a = layout_body(&[20, 20], &m);
+        let b = layout_body_cue(&[20, 20], &m, None);
+        assert_eq!(a.body_w, b.body_w);
+        assert_eq!(a.label_w, b.label_w);
+        assert_eq!(a.segs, b.segs);
+        assert_eq!(a.cue, b.cue);
+    }
+
+    #[test]
+    fn cue_state_machine_in_present_is_one_shot_and_never_activates() {
+        use crate::edit_guard::{CueAdmit, CueGate, CueIgnore, CueKind, CueRequest, CueState, CUE_TTL_MS};
+        let req = CueRequest { serial: 4, root: 10, input: 11, target_low: 0x0419, kind: CueKind::EnToRu };
+        let good = CueGate { auto_enabled: true, automatic: true, text_verified: true, layout_confirmed: true, current: true };
+        let mut state = CueState::new();
+        assert_eq!(state.admit(req, good, 1_000), CueAdmit::Show);
+        assert_eq!(state.admit(req, good, 1_100), CueAdmit::Ignore(CueIgnore::Duplicate));
+        let step = state.invalidate_if(1_200, true);
+        assert!(!step.changed && step.visible && !step.activate_window);
+        let expired = state.expire(1_000 + CUE_TTL_MS);
+        assert!(expired.changed && !expired.visible && expired.deadline.is_none() && !expired.activate_window);
+        assert!(state.active().is_none());
+        assert_eq!(
+            state.admit(req, CueGate { automatic: false, ..good }, 2_000),
+            CueAdmit::Ignore(CueIgnore::Manual)
+        );
+        assert!(state.active().is_none());
     }
 
     #[test]

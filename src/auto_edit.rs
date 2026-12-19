@@ -6,14 +6,21 @@
 //! caret move cannot leave a stale count. Only the UI Automation worker can
 //! inspect an actual word and its bounded context, after verifying the editor.
 //! Requests are invalidated by further typing, mouse input, or focus changes.
-use crate::{correction, focus_track as focus, glass};
+use crate::edit_guard::{
+    self, CueKind, CueRequest, ReadbackVerdict, SurfaceCaps, SurfaceDecision, SurfaceKey,
+    SurfaceKind, UiaControlKind, UiaEditability,
+};
+use crate::{correction, focus_track as focus, glass, present, switch_layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextRange,
     TextPatternRangeEndpoint_End as END, TextPatternRangeEndpoint_Start as START,
@@ -38,6 +45,14 @@ const RETRY_MS: [u64; 3] = [4, 12, 24];
 /// Native Edit/RichEdit messages normally complete immediately; cap each
 /// synchronous message so an unresponsive host cannot stall the UIA worker.
 const NATIVE_MSG_TIMEOUT_MS: u32 = 30;
+/// EM_STOPGROUPTYPING = WM_USER + 88 (0x0458). The `windows` crate feature
+/// set does not include Win32_UI_Controls_RichEdit, so the documented value
+/// is declared locally. Plain Edit controls ignore it; RichEdit separates the
+/// single replacement from the user's typing group so Undo stands alone.
+const EM_STOPGROUPTYPING: u32 = 0x0458;
+/// Bounded native readback window. Longer documents fall back to a single
+/// UIA TextPattern tail read instead of requesting an unbounded buffer.
+const NATIVE_READBACK_CAP: usize = 1024;
 const MOD_CTRL: u8 = 1;
 const MOD_ALT: u8 = 2;
 const MOD_SHIFT: u8 = 4;
@@ -74,6 +89,9 @@ const LNG_INPUT: usize = 0x4c4e4738;
 static PENDING: Mutex<Option<Check>> = Mutex::new(None);
 /// Numeric typing-session prior only. Context text is never retained.
 static SESSION: Mutex<Option<correction::Session>> = Mutex::new(None);
+/// Surfaces whose post-write readback failed are skipped for this enabled
+/// session. Keys hold only bounded class/process/root identity, never text.
+static QUARANTINE: Mutex<edit_guard::Quarantine> = Mutex::new(edit_guard::Quarantine::new());
 thread_local! {
     static KEY_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static MOUSE_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
@@ -192,6 +210,9 @@ pub fn cancel() {
 pub fn enable(on: bool) {
     cancel();
     MODS.set(0);
+    if let Ok(mut quarantine) = QUARANTINE.lock() {
+        quarantine.clear();
+    }
     if !on {
         if let Ok(mut g) = SESSION.lock() {
             *g = None;
@@ -341,14 +362,16 @@ impl Check {
     fn input(self) -> HWND {
         HWND(self.input as _)
     }
-    fn valid(self) -> bool {
+    /// Stop/abort checks shared by readback and post-request layout
+    /// confirmation: the current serial (invalidated by any new key, mouse
+    /// event, focus change, cancel or disable), request age, foreground root,
+    /// foreground input, and physically held modifier/button state.
+    fn valid_context(self) -> bool {
         unsafe {
             SERIAL.load(Acquire) == self.serial
                 && self.at.elapsed() < MAX_AGE
                 && GetForegroundWindow() == self.root()
                 && focus::foreground_input(self.root()) == Some(self.input())
-                && GetKeyboardLayout(GetWindowThreadProcessId(self.input(), None)).0 as usize
-                    == self.layout
                 && ![
                     VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON,
                 ]
@@ -356,12 +379,101 @@ impl Check {
                 .any(|key| GetAsyncKeyState(key.0 as i32) < 0)
         }
     }
+    /// Before the layout request, also require the original layout to still
+    /// be active. After posting the request the target layout is expected to
+    /// change, so confirmation uses `valid_context` plus an injected reader.
+    fn valid(self) -> bool {
+        self.valid_context()
+            && unsafe {
+                GetKeyboardLayout(GetWindowThreadProcessId(self.input(), None)).0 as usize
+                    == self.layout
+            }
+    }
 }
 
 fn class(h: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { RealGetWindowClassW(h, &mut buf) } as usize;
     String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase()
+}
+/// Structural process evidence without elevation: open with
+/// PROCESS_QUERY_LIMITED_INFORMATION and read the image basename. Any failure
+/// yields None; policy then denies only known-dangerous classes/processes.
+unsafe fn process_image(h: HWND) -> Option<String> {
+    if h.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(handle);
+    (ok && len > 0 && len as usize <= buf.len()).then(|| {
+        edit_guard::normalize_image_name(&String::from_utf16_lossy(&buf[..len as usize]))
+    })
+}
+fn surface_caps(c: Check) -> SurfaceCaps {
+    let root_class = class(c.root());
+    let input_class = class(c.input());
+    let native_class = input_class == "edit" || input_class.starts_with("richedit");
+    let style = if native_class && !c.input().0.is_null() {
+        unsafe { GetWindowLongPtrW(c.input(), GWL_STYLE) }
+    } else {
+        0
+    };
+    SurfaceCaps {
+        root_class,
+        input_class,
+        root_process: unsafe { process_image(c.root()) },
+        input_process: unsafe { process_image(c.input()) },
+        control_password: native_class.then_some(style & ES_PASSWORD as isize != 0),
+        control_readonly: native_class.then_some(style & ES_READONLY as isize != 0),
+    }
+}
+fn cue_kind(dir: correction::Direction) -> CueKind {
+    match dir {
+        correction::Direction::ToRu => CueKind::EnToRu,
+        correction::Direction::ToEn => CueKind::RuToEn,
+    }
+}
+/// UI-thread gate before the pill paints a verified-edit cue. The cue never
+/// outlives its serial, foreground window/input, confirmed target layout or
+/// enabled AutoCorrect preference.
+pub(crate) fn cue_still_valid(req: &CueRequest) -> bool {
+    if glass::preference(glass::AUTO) != 1 {
+        return false;
+    }
+    unsafe {
+        if SERIAL.load(Acquire) != req.serial {
+            return false;
+        }
+        let root = HWND(req.root as _);
+        let input = HWND(req.input as _);
+        if GetForegroundWindow() != root || focus::foreground_input(root) != Some(input) {
+            return false;
+        }
+        if switch_layout::current_layout_for_window(input)
+            .is_none_or(|hkl| edit_guard::hkl_low(hkl) != req.target_low)
+        {
+            return false;
+        }
+        ![
+            VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON,
+        ]
+        .iter()
+        .any(|key| GetAsyncKeyState(key.0 as i32) < 0)
+    }
 }
 fn selection(p: &IUIAutomationTextPattern) -> Option<IUIAutomationTextRange> {
     unsafe {
@@ -508,6 +620,13 @@ fn read_at(
         Some((s, at_doc_start))
     }
 }
+enum Attempt {
+    Retry,
+    Declined,
+    TextVerified { manual: bool },
+    TextUnverified,
+}
+
 pub fn apply(auto: &IUIAutomation, wire: usize) {
     let (serial, manual) = unwire_serial(wire);
     let check = PENDING.lock().ok().and_then(|mut p| {
@@ -526,22 +645,17 @@ pub fn apply(auto: &IUIAutomation, wire: usize) {
     let Some((dir, target)) = correction::pair(HKL(c.layout as _)) else {
         return;
     };
-    let cls = class(c.input());
-    if cls.is_empty()
-        || matches!(
-            cls.as_str(),
-            "scintilla" | "consolewindowclass" | "cascadia_hosting_window_class"
-        )
-        || class(c.root()) == "lngpractice"
-    {
-        return;
-    }
-    let native = cls == "edit" || cls.starts_with("richedit");
-    if native
-        && unsafe { GetWindowLongPtrW(c.input(), GWL_STYLE) }
-            & ((ES_READONLY | ES_PASSWORD) as isize)
-            != 0
-    {
+    // Capability/ownership gate: pure default-deny decision table over
+    // class/process evidence plus native password/read-only styles. Generic
+    // prose surfaces remain eligible only for the affirmative UIA gate below.
+    let caps = surface_caps(c);
+    let kind = match edit_guard::evaluate_surface(&caps) {
+        SurfaceDecision::Allow(kind) => kind,
+        SurfaceDecision::Deny(_) => return,
+    };
+    let native = matches!(kind, SurfaceKind::NativeEdit | SurfaceKind::NativeRichEdit);
+    let key = SurfaceKey::from_caps(c.root, &caps);
+    if QUARANTINE.lock().ok().is_some_and(|q| q.contains(&key)) {
         return;
     }
     // The hook runs before the host sees Space (or Pause). Give the
@@ -554,89 +668,155 @@ pub fn apply(auto: &IUIAutomation, wire: usize) {
         if !c.valid() {
             return;
         }
-        if let Some(edited) = unsafe { attempt(auto, c, dir, native) } {
-            if edited && c.valid() {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(c.root()),
-                        WM_INPUTLANGCHANGEREQUEST,
-                        WPARAM(0),
-                        LPARAM(target.0 as isize),
-                    );
+        match unsafe { attempt(auto, c, dir, native) } {
+            Attempt::Retry => continue,
+            Attempt::Declined => break,
+            Attempt::TextVerified { manual: manual_edit } => {
+                // Request the layout only after text readback succeeded, then
+                // confirm the foreground thread's actual HKL within a bounded
+                // injected-clock driver (88 ms sleep max; context checked).
+                let target_hkl = target.0 as isize;
+                let posted = c.valid()
+                    && unsafe {
+                        PostMessageW(
+                            Some(c.root()),
+                            WM_INPUTLANGCHANGEREQUEST,
+                            WPARAM(0),
+                            LPARAM(target_hkl),
+                        )
+                        .is_ok()
+                    };
+                if !posted {
+                    break; // text is verified; no false cue
                 }
+                let target_low = edit_guard::hkl_low(target.0 as usize as u32);
+                let verdict = edit_guard::confirm_layout(
+                    target_low,
+                    edit_guard::LAYOUT_CONFIRM_BUDGET_MS,
+                    || c.valid_context(),
+                    || switch_layout::current_layout_for_window(c.input()),
+                    now_ms,
+                    |ms| std::thread::sleep(Duration::from_millis(ms)),
+                );
+                // A failed/rejected layout switch never rolls text back
+                // destructively and never shows a cue. Manual Pause edits
+                // verify text+layout but never show the automatic cue.
+                if verdict == edit_guard::LayoutVerdict::Confirmed
+                    && !manual_edit
+                    && c.valid_context()
+                {
+                    present::request_edit_cue(CueRequest {
+                        serial: c.serial,
+                        root: c.root,
+                        input: c.input,
+                        target_low,
+                        kind: cue_kind(dir),
+                    });
+                }
+                break;
             }
-            break;
+            Attempt::TextUnverified => {
+                // Readback mismatch/unavailability: never send a second
+                // destructive write; quarantine this surface for the session.
+                if let Ok(mut quarantine) = QUARANTINE.lock() {
+                    quarantine.insert(key.clone());
+                }
+                break;
+            }
         }
     }
 }
+
 unsafe fn attempt(
     a: &IUIAutomation,
     c: Check,
     dir: correction::Direction,
     native: bool,
-) -> Option<bool> {
+) -> Attempt {
     unsafe {
-        let e = a.GetFocusedElement().ok()?;
-        let kind = e.CurrentControlType().ok()?;
-        if !(kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId
-            || kind == UIA_ComboBoxControlTypeId)
-            || focus::explicit_password(&e) != Some(false)
-            || !e.CurrentIsEnabled().ok()?.as_bool()
-            || !e.CurrentHasKeyboardFocus().ok()?.as_bool()
-        {
-            return Some(false);
-        }
+        let Ok(e) = a.GetFocusedElement() else {
+            return Attempt::Retry;
+        };
+        let Ok(kind) = e.CurrentControlType() else {
+            return Attempt::Retry;
+        };
+        let uia_kind = if kind == UIA_EditControlTypeId {
+            UiaControlKind::Edit
+        } else if kind == UIA_DocumentControlTypeId {
+            UiaControlKind::Document
+        } else if kind == UIA_ComboBoxControlTypeId {
+            UiaControlKind::ComboBox
+        } else {
+            return Attempt::Declined;
+        };
         let host = HWND(focus::element_host(a, &e) as _);
-        if host != c.input()
-            && host != c.root()
-            && !IsChild(c.input(), host).as_bool()
-            && !IsChild(host, c.input()).as_bool()
-        {
-            return Some(false);
-        }
-        let p: IUIAutomationTextPattern = e.GetCurrentPattern(UIA_TextPatternId).ok()?.cast().ok()?;
-        let r = selection(&p)?;
+        let host_matches = host == c.input()
+            || host == c.root()
+            || IsChild(c.input(), host).as_bool()
+            || IsChild(host, c.input()).as_bool();
+        let password = focus::explicit_password(&e);
+        let enabled = e.CurrentIsEnabled().map(|v| v.as_bool()).unwrap_or(false);
+        let focused = e.CurrentHasKeyboardFocus().map(|v| v.as_bool()).unwrap_or(false);
+        let Ok(pattern) = e.GetCurrentPattern(UIA_TextPatternId) else {
+            return Attempt::Retry;
+        };
+        let Ok(p) = pattern.cast::<IUIAutomationTextPattern>() else {
+            return Attempt::Retry;
+        };
+        let Some(r) = selection(&p) else {
+            return Attempt::Retry;
+        };
         let control_ro = focus::value_readonly(&e);
-        // Chromium exposes editable ARIA search suggestions as ComboBox.
-        // Require a writable value as well as a collapsed text range. A
-        // selection-only dropdown must never receive simulated text input.
-        if kind == UIA_ComboBoxControlTypeId && control_ro != Some(false) {
-            return Some(false);
-        }
         let range_ro = r
             .GetAttributeValue(UIA_IsReadOnlyAttributeId)
             .ok()
             .and_then(|v| focus::explicit_bool(&v));
-        if !editable(control_ro, range_ro) || !c.valid() {
-            return Some(false);
+        // Affirmative evidence: explicit non-password, focused/enabled,
+        // matching host, single collapsed selection, and explicit writable
+        // value or range. Chromium editable ARIA comboboxes must also expose
+        // a writable value; selection-only dropdowns never get input.
+        let evidence = UiaEditability {
+            kind: uia_kind,
+            password,
+            enabled,
+            focused,
+            host_matches,
+            value_readonly: control_ro,
+            range_readonly: range_ro,
+            collapsed_selection: true,
+            bounded_range: true,
+        };
+        if !edit_guard::uia_edit_allowed(&evidence) || !c.valid() {
+            return Attempt::Declined;
         }
-        let (text, at_doc_start) = read_at(&p, &r, c)?;
+        let Some((text, at_doc_start)) = read_at(&p, &r, c) else {
+            return Attempt::Retry;
+        };
         let parsed = if c.manual {
             split_manual(&text)
         } else {
             if !text.ends_with([' ', '\u{a0}']) {
-                return None;
+                return Attempt::Retry;
             }
             split_auto(&text, c.count)
         };
         let Some((context, word)) = parsed else {
-            return Some(false);
+            return Attempt::Declined;
         };
         if context.is_empty() && !at_doc_start {
-            return Some(false);
+            return Attempt::Declined;
         }
         let word_width = word.encode_utf16().count();
         if word_width == 0
             || word_width > MAX_TOKEN
             || (!c.manual && word_width != c.count as usize)
         {
-            return Some(false);
+            return Attempt::Declined;
         }
         let prior = session_prior();
-        let corrected = corrected_word(context, word, dir, prior);
-        let Some(corrected) = corrected else {
+        let Some(corrected) = corrected_word(context, word, dir, prior) else {
             observe(context, word);
-            return Some(false);
+            return Attempt::Declined;
         };
         let same = match selection(&p) {
             Some(now) => {
@@ -650,7 +830,7 @@ unsafe fn attempt(
         };
         if !same {
             observe(context, word);
-            return Some(false);
+            return Attempt::Declined;
         }
         let mut out = corrected.clone();
         let units = if c.manual {
@@ -659,34 +839,93 @@ unsafe fn attempt(
             out.push(' ');
             word_width + 1
         } as u32;
-        let edited = if native && host == c.input() {
-            replace_edit(c, &out, units)
+        if native && host == c.input() {
+            let Some((start, end)) = native_preflight(c, &out, units) else {
+                observe(context, word);
+                return Attempt::Declined;
+            };
+            if !c.valid() {
+                collapse_if_selected(c, start, end);
+                observe(context, word);
+                return Attempt::Declined;
+            }
+            // Single EM_REPLACESEL; whether or not the message reports
+            // success, read back the replacement and caret before trusting it.
+            let _replaced = native_replace(c, &out);
+            match native_readback(a, &p, c, start, end, &out) {
+                ReadbackVerdict::Confirmed => {
+                    observe(context, &corrected);
+                    Attempt::TextVerified { manual: c.manual }
+                }
+                // Context abort (serial/focus/foreground changed) is not a
+                // wrong-write observation: stop without retrying or
+                // quarantining, and never post layout/cue.
+                ReadbackVerdict::Aborted => {
+                    collapse_if_selected(c, start, end);
+                    observe(context, word);
+                    Attempt::Declined
+                }
+                ReadbackVerdict::Mismatch | ReadbackVerdict::Unavailable => {
+                    collapse_if_selected(c, start, end);
+                    observe(context, word);
+                    Attempt::TextUnverified
+                }
+            }
         } else {
-            replace_unicode(c, &out)
-        };
-        observe(context, if edited { &corrected } else { word });
-        Some(edited)
+            if !c.valid() {
+                observe(context, word);
+                return Attempt::Declined;
+            }
+            // One serial Shift+Left + Unicode SendInput batch (no clipboard,
+            // no Backspace). Never retried, even on a short send count.
+            let _sent = replace_unicode(c, &out);
+            let verdict = edit_guard::confirm_readback(
+                &out,
+                edit_guard::READBACK_BUDGET_MS,
+                || c.valid(),
+                || uia_tail(a, c, out.encode_utf16().count()),
+                now_ms,
+                |ms| std::thread::sleep(Duration::from_millis(ms)),
+            );
+            match verdict {
+                ReadbackVerdict::Confirmed => {
+                    observe(context, &corrected);
+                    Attempt::TextVerified { manual: c.manual }
+                }
+                // Stale context during readback: no retry write, no cue, no
+                // quarantine (there is no observed wrong text).
+                ReadbackVerdict::Aborted => {
+                    observe(context, word);
+                    Attempt::Declined
+                }
+                ReadbackVerdict::Mismatch | ReadbackVerdict::Unavailable => {
+                    observe(context, word);
+                    Attempt::TextUnverified
+                }
+            }
+        }
     }
 }
 
 fn editable(control: Option<bool>, range: Option<bool>) -> bool {
-    !matches!(
-        (control, range),
-        (Some(true), _) | (_, Some(true)) | (None, None)
-    )
+    edit_guard::editable(control, range)
 }
 
-unsafe fn msg(h: HWND, id: u32, wp: usize, lp: isize) -> bool {
-    SendMessageTimeoutW(
+unsafe fn send_msg_result(h: HWND, id: u32, wp: usize, lp: isize) -> Option<usize> {
+    let mut result = 0usize;
+    let ok = SendMessageTimeoutW(
         h,
         id,
         WPARAM(wp),
         LPARAM(lp),
         SMTO_ABORTIFHUNG | SMTO_BLOCK,
         NATIVE_MSG_TIMEOUT_MS,
-        None,
-    )
-    .0 != 0
+        Some(&mut result as *mut usize),
+    );
+    (ok.0 != 0).then_some(result)
+}
+unsafe fn msg(h: HWND, id: u32, wp: usize, lp: isize) -> bool {
+    send_msg_result(h, id, wp, lp).is_some()
 }
 unsafe fn positions(h: HWND) -> Option<(u32, u32)> {
     let mut a = u32::MAX;
@@ -699,31 +938,116 @@ unsafe fn positions(h: HWND) -> Option<(u32, u32)> {
     ) && b < i32::MAX as u32)
         .then_some((a, b))
 }
-unsafe fn replace_edit(c: Check, out: &str, units: u32) -> bool {
+/// Select the exact replacement span and stop the current RichEdit typing
+/// group so a single Undo reverses this replacement. Returns None without
+/// sending EM_REPLACESEL if any pre-edit check fails.
+unsafe fn native_preflight(c: Check, out: &str, units: u32) -> Option<(usize, usize)> {
     if out.encode_utf16().count() != units as usize {
-        return false;
+        return None;
     }
     let h = c.input();
-    let Some((a, end)) = positions(h) else {
-        return false;
-    };
+    let (a, end) = positions(h)?;
     let Some(start) = end.checked_sub(units) else {
-        return false;
+        return None;
     };
+    if a != end || !c.valid() {
+        return None;
+    }
+    // Plain Edit ignores it; RichEdit separates the Undo group. Best effort.
+    let _ = msg(h, EM_STOPGROUPTYPING, 0, 0);
+    if !msg(h, 0xb1, start as usize, end as isize) {
+        return None;
+    }
+    if positions(h) != Some((start, end)) || !c.valid() {
+        collapse_if_selected(c, start as usize, end as usize);
+        return None;
+    }
+    Some((start as usize, end as usize))
+}
+unsafe fn native_replace(c: Check, out: &str) -> bool {
+    let h = c.input();
     let buf: Vec<u16> = out.encode_utf16().chain([0]).collect();
-    if a != end || !c.valid() || !msg(h, 0xb1, start as usize, end as isize) {
-        return false;
+    msg(h, 0xc2, 1, buf.as_ptr() as isize)
+}
+/// Restore a collapsed caret only; never changes text and never retries the
+/// replacement. Used after a failed pre-edit/post-edit check.
+unsafe fn collapse_if_selected(c: Check, start: usize, end: usize) {
+    let h = c.input();
+    if positions(h) == Some((start as u32, end as u32)) {
+        let _ = msg(h, 0xb1, end, end as isize);
     }
-    if positions(h) != Some((start, end)) {
-        return false;
+}
+/// Bounded native readback: caret must be collapsed at the expected end and
+/// WM_GETTEXT must contain the exact replacement at the edited span. Longer
+/// documents fall back to one UIA TextPattern tail read at the caret.
+/// `Aborted` means the context went stale while reading (not a wrong-write
+/// observation); `Mismatch`/`Unavailable` fail closed and quarantine.
+unsafe fn native_readback(
+    a: &IUIAutomation,
+    _p: &IUIAutomationTextPattern,
+    c: Check,
+    start: usize,
+    end: usize,
+    out: &str,
+) -> ReadbackVerdict {
+    let h = c.input();
+    if positions(h) != Some((end as u32, end as u32)) {
+        return if c.valid() {
+            ReadbackVerdict::Mismatch
+        } else {
+            ReadbackVerdict::Aborted
+        };
     }
-    if !c.valid() || !msg(h, 0xc2, 1, buf.as_ptr() as isize) {
-        if positions(h) == Some((start, end)) {
-            msg(h, 0xb1, end as usize, end as isize);
+    if let Some(len) = send_msg_result(h, WM_GETTEXTLENGTH, 0, 0) {
+        if len < NATIVE_READBACK_CAP {
+            let mut buf = vec![0u16; len + 1];
+            if let Some(copied) =
+                send_msg_result(h, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize)
+            {
+                let n = copied.min(buf.len()).min(len);
+                let matched = edit_guard::native_suffix_matches(&buf[..n], start, end, out);
+                if !c.valid() {
+                    return ReadbackVerdict::Aborted;
+                }
+                return if matched {
+                    ReadbackVerdict::Confirmed
+                } else {
+                    ReadbackVerdict::Mismatch
+                };
+            }
         }
-        return false;
     }
-    positions(h) == Some((end, end))
+    let tail = uia_tail(a, c, out.encode_utf16().count());
+    let verdict = edit_guard::readback_observed(out, tail.as_deref());
+    if !c.valid() {
+        ReadbackVerdict::Aborted
+    } else {
+        verdict
+    }
+}
+/// Bounded UIA tail read immediately before a collapsed caret. Returns None
+/// for any unavailable/unsafe state so the caller retries only reads and
+/// ultimately fails closed without rewriting.
+unsafe fn uia_tail(a: &IUIAutomation, c: Check, expected_units: usize) -> Option<String> {
+    let e = a.GetFocusedElement().ok()?;
+    if focus::explicit_password(&e) != Some(false) || focus::value_readonly(&e) == Some(true) {
+        return None;
+    }
+    let host = HWND(focus::element_host(a, &e) as _);
+    if host != c.input()
+        && host != c.root()
+        && !IsChild(c.input(), host).as_bool()
+        && !IsChild(host, c.input()).as_bool()
+    {
+        return None;
+    }
+    let p: IUIAutomationTextPattern = e.GetCurrentPattern(UIA_TextPatternId).ok()?.cast().ok()?;
+    let r = selection(&p)?;
+    let back = expected_units.saturating_add(16).min(MAX_READ as usize) as i32;
+    let span = r.Clone().ok()?;
+    let _ = span.MoveEndpointByUnit(START, CHAR, -back).ok()?;
+    let s = span.GetText(MAX_READ).ok()?.to_string();
+    (s.chars().count() <= MAX_READ as usize).then_some(s)
 }
 
 fn key(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -1123,5 +1447,13 @@ mod tests {
             assert_eq!(v[16].Anonymous.ki.wScan, 'п' as u16);
             assert_eq!(v[29].Anonymous.ki.wScan, 32);
         }
+    }
+    #[test]
+    fn verified_cue_direction_matches_layout_pair() {
+        use correction::Direction::*;
+        assert_eq!(cue_kind(ToRu), CueKind::EnToRu);
+        assert_eq!(cue_kind(ToRu).text(), "EN → RU");
+        assert_eq!(cue_kind(ToEn), CueKind::RuToEn);
+        assert_eq!(cue_kind(ToEn).text(), "RU → EN");
     }
 }

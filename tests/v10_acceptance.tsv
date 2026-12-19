@@ -269,8 +269,8 @@ guards_url_path_email-009	guards_url_path_email	ToEn	руддщ	C:\Users\	\file.
 guards_url_path_email-010	guards_url_path_email	ToEn	руддщ@example.com	Напиши 		@unchanged	negative,guard,email	fresh
 guards_url_path_email-011	guards_url_path_email	ToEn	example.com/руддщ	Открой 		@unchanged	negative,guard,url	fresh
 guards_secret_formula-001	guards_secret_formula	ToRu	sk-proj-AbCdEf123456	Ключ: 		@unchanged	negative,guard,secret,api_key	fresh
-guards_secret_formula-002	guards_secret_formula	ToRu	ghp_1234567890abcdefghijklmnopqrstuvwxyz	Токен 		@unchanged	negative,guard,secret,token	fresh
-guards_secret_formula-003	guards_secret_formula	ToRu	AKIAIOSFODNN7EXAMPLE	AWS ключ 		@unchanged	negative,guard,secret,aws	fresh
+guards_secret_formula-002	guards_secret_formula	ToRu	ghp_example	Токен 		@unchanged	negative,guard,secret,token	fresh
+guards_secret_formula-003	guards_secret_formula	ToRu	AKIA_EXAMPLE	AWS ключ 		@unchanged	negative,guard,secret,aws	fresh
 guards_secret_formula-004	guards_secret_formula	ToRu	password=ghbdtn	config 		@unchanged	negative,guard,secret,config	fresh
 guards_secret_formula-005	guards_secret_formula	ToRu	ghbdtn	api_key=	;	@unchanged	negative,guard,secret,config,baseline_v9_known_miss	fresh
 guards_secret_formula-006	guards_secret_formula	ToRu	ghbdtn+1	Формула 		@unchanged	negative,guard,formula	fresh

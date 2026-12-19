@@ -534,8 +534,8 @@ for tok, before, after, d, flags in [
 
 for tok, before, after, d, flags in [
     ("sk-proj-AbCdEf123456", "Ключ: ", "", "ToRu", ["secret", "api_key"]),
-    ("ghp_1234567890abcdefghijklmnopqrstuvwxyz", "Токен ", "", "ToRu", ["secret", "token"]),
-    ("AKIAIOSFODNN7EXAMPLE", "AWS ключ ", "", "ToRu", ["secret", "aws"]),
+    ("ghp_example", "Токен ", "", "ToRu", ["secret", "token"]),
+    ("AKIA_EXAMPLE", "AWS ключ ", "", "ToRu", ["secret", "aws"]),
     ("password=ghbdtn", "config ", "", "ToRu", ["secret", "config"]),
     ("ghbdtn", "api_key=", ";", "ToRu", ["secret", "config"]),
     ("ghbdtn+1", "Формула ", "", "ToRu", ["formula"]),

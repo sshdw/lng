@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use lng_core::personal::{
-    normalize_token, ContextBucket, EvidenceFlags, PersonalEvidence, PersonalStore,
-    MAX_TOKEN_CHARS,
+    normalize_token, ContextBucket, EvidenceFlags, PersonalEvent, PersonalEvidence,
+    PersonalStore, RecordOutcome, MAX_TOKEN_CHARS,
 };
 use lng_core::Direction;
 
@@ -56,6 +56,16 @@ pub(crate) fn take_stamp(next: &mut Option<u32>) -> Option<u32> {
     let stamp = (*next)?;
     *next = stamp.checked_add(1);
     Some(stamp)
+}
+
+/// Atomically take two consecutive monotonic stamps for one explicit
+/// Correction (Keep + Prefer evidence). Returns `None` without mutating the
+/// counter when fewer than two stamps remain.
+pub(crate) fn take_two_stamps(next: &mut Option<u32>) -> Option<(u32, u32)> {
+    let first = (*next)?;
+    let second = first.checked_add(1)?;
+    *next = second.checked_add(1);
+    Some((first, second))
 }
 
 /// Convert Unix seconds to a bounded Unix day counter (`u32`).
@@ -183,6 +193,152 @@ fn tail_chars(text: &str, max_chars: usize) -> (String, bool) {
     (text[byte_start..].to_string(), true)
 }
 
+/// Typed keys are prefixed with this Cyrillic domain tag so a typed group key
+/// can never equal a target-language candidate key (e.g. typed `gjrf` maps to
+/// `пока`, and core rejects CorrectedTo candidate == typed).
+const TYPED_KEY_TAG: char = 'я';
+
+/// Leading/trailing sentence punctuation and quote/bracket wrappers. Never
+/// includes Latin or Cyrillic letters, so target letters such as `ю/б/ё/х`
+/// are never stripped from candidate/output keys.
+const TOKEN_TRIM_PUNCT: &[char] = &[
+    '.', ',', '!', '?', ';', ':', '…', '—', '–', '"', '\'', '`', '«', '»', '“', '”', '‘',
+    '’', '(', ')', '[', ']', '{', '}', '<', '>',
+];
+
+fn is_cyrillic_letter(ch: char) -> bool {
+    ('\u{0400}'..='\u{04FF}').contains(&ch) && ch.is_alphabetic()
+}
+
+fn is_latin_letter(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+}
+
+fn trim_sentence_wrappers(raw: &str) -> &str {
+    raw.trim_matches(|c| TOKEN_TRIM_PUNCT.contains(&c))
+}
+
+fn trim_sentence_ws_wrappers(raw: &str) -> &str {
+    raw.trim_matches(|c: char| c.is_whitespace() || TOKEN_TRIM_PUNCT.contains(&c))
+}
+
+/// Trim only outer real sentence punctuation/quote/whitespace wrappers that
+/// are NOT ToRu layout keys. Layout punctuation keys (`. , ; ' ` [ ] : < > "`)
+/// map to letters and are preserved so typed keys stay injective.
+fn trim_non_layout_ru_wrappers(raw: &str) -> &str {
+    raw.trim_matches(|c: char| {
+        (c.is_whitespace() || TOKEN_TRIM_PUNCT.contains(&c))
+            && lng_core::layout::map_char(c, Direction::ToRu).is_none()
+    })
+}
+
+/// Defense-in-depth host rejection for obvious dotted ASCII hostname shapes
+/// (e.g. `ghbdtn.com`). Such a token is technically a layout-key sequence,
+/// so without this check it could be captured as a typed key. Other
+/// code/identifier forms are still rejected by the canonical key rules and
+/// engine guards remain the primary protection.
+fn looks_like_dotted_hostname(raw: &str) -> bool {
+    if !raw.contains('.') {
+        return false;
+    }
+    let mut labels = 0usize;
+    let mut any_alpha = false;
+    for label in raw.split('.') {
+        if label.is_empty() || !label.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
+        any_alpha |= label.chars().any(|c| c.is_ascii_alphabetic());
+        labels += 1;
+    }
+    labels >= 2 && any_alpha
+}
+
+fn tagged_typed_key(mapped: &str) -> Option<String> {
+    let lowered = mapped.to_lowercase();
+    let count = lowered.chars().count();
+    // Reserve one character for TYPED_KEY_TAG within the core's 32-char /
+    // 64-byte token bounds.
+    if count == 0 || count >= FEEDBACK_MAX_CORRECTION_CHARS {
+        return None;
+    }
+    if !lowered.chars().all(is_cyrillic_letter) {
+        return None;
+    }
+    let mut key = String::with_capacity(lowered.len() + 2);
+    key.push(TYPED_KEY_TAG);
+    key.push_str(&lowered);
+    (key.chars().count() <= FEEDBACK_MAX_CORRECTION_CHARS).then_some(key)
+}
+
+/// Canonical target-language candidate/output key: strip only leading/trailing
+/// real sentence punctuation/quotes/brackets (never target letters), normalize
+/// to lowercase letters-only, and require the script that matches `direction`
+/// (ToRu => Cyrillic, ToEn => Latin).
+pub(crate) fn candidate_key(direction: Direction, raw: &str) -> Option<String> {
+    let trimmed = trim_sentence_wrappers(raw);
+    if trimmed.is_empty() || trimmed.chars().count() > FEEDBACK_MAX_CORRECTION_CHARS {
+        return None;
+    }
+    let normalized = normalize_token(trimmed)?;
+    let script_ok = match direction {
+        Direction::ToRu => normalized.chars().all(is_cyrillic_letter),
+        Direction::ToEn => normalized.chars().all(is_latin_letter),
+    };
+    script_ok.then_some(normalized)
+}
+
+/// Canonical, injective typed-group key for learning and lookup.
+///
+/// * ToRu: lowercase the full raw source token, trim only outer non-layout
+///   sentence punctuation/quote wrappers (e.g. `! ? … — –`, never layout keys
+///   such as `. , ; ' ` [ ] : < >`), then map every layout key through
+///   `layout::map_string` to Cyrillic target letters and prefix the domain
+///   tag. Thus `to``, `to`, `ghbdtn;`, `ghbdtn`, `ghbdtn.`, `k.,k.` and
+///   `cgfcb,j` all produce distinct keys while `ghbdtn!`/`ghbdtn?`/`ghbdtn…`/
+///   `ghbdtn—` share `ghbdtn`'s canonical key. Dotted ASCII hostname shapes
+///   (`ghbdtn.com`) are rejected as defense-in-depth.
+/// * ToEn: raw source is Cyrillic; strip only real leading/trailing sentence
+///   punctuation/quotes/brackets/whitespace wrappers (never Cyrillic letters),
+///   normalize to letters-only, prefix the same domain tag.
+///
+/// Keys over the core's 32-char limit are rejected.
+pub(crate) fn typed_key(direction: Direction, raw: &str) -> Option<String> {
+    match direction {
+        Direction::ToRu => {
+            let lowered = raw.to_lowercase();
+            let trimmed = trim_non_layout_ru_wrappers(&lowered);
+            if trimmed.is_empty() || looks_like_dotted_hostname(trimmed) {
+                return None;
+            }
+            let mapped = lng_core::layout::map_string(trimmed, Direction::ToRu)?;
+            tagged_typed_key(&mapped)
+        }
+        Direction::ToEn => {
+            let trimmed = trim_sentence_ws_wrappers(raw);
+            if trimmed.is_empty() {
+                return None;
+            }
+            let normalized = normalize_token(trimmed)?;
+            if !normalized.chars().all(is_cyrillic_letter) {
+                return None;
+            }
+            tagged_typed_key(&normalized)
+        }
+    }
+}
+
+/// Validate that a stored/transient snapshot typed field is one of our
+/// canonical tagged letters-only keys.
+pub(crate) fn is_canonical_typed_key(key: &str) -> bool {
+    let count = key.chars().count();
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(ch) if ch == TYPED_KEY_TAG)
+        && count >= 2
+        && count <= FEEDBACK_MAX_CORRECTION_CHARS
+        && key.chars().all(is_cyrillic_letter)
+        && normalize_token(key).is_some()
+}
+
 fn valid_snapshot_token(token: &str) -> bool {
     let count = token.chars().count();
     count > 0
@@ -277,6 +433,8 @@ pub(crate) fn capture_snapshot(request: &CaptureRequest<'_>) -> Option<FeedbackS
     if !valid_snapshot_token(request.typed) || !valid_snapshot_token(request.output) {
         return None;
     }
+    let typed = typed_key(request.direction, request.typed)?;
+    let output = candidate_key(request.direction, request.output)?;
     let (context_tail, context_truncated) =
         tail_chars(request.context_before, FEEDBACK_MAX_CONTEXT_CHARS);
     let context_bucket = bucket_for_context(&context_tail);
@@ -284,8 +442,8 @@ pub(crate) fn capture_snapshot(request: &CaptureRequest<'_>) -> Option<FeedbackS
         surface: request.surface,
         context_tail,
         context_truncated,
-        typed: request.typed.to_string(),
-        output: request.output.to_string(),
+        typed,
+        output,
         direction: request.direction,
         context_bucket,
         automatic: request.automatic,
@@ -346,41 +504,25 @@ pub(crate) fn snapshot_stale(snapshot: &FeedbackSnapshot, now_ms: u64) -> bool {
         || now_ms.saturating_sub(snapshot.captured_ms) > FEEDBACK_MAX_AGE_MS
 }
 
-fn tokens_equal(left: &str, right: &str) -> bool {
-    if left == right {
-        return true;
-    }
-    match (normalize_token(left), normalize_token(right)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
-}
-
-fn is_correction_token(token: &str) -> bool {
-    let count = token.chars().count();
-    count > 0
-        && count <= FEEDBACK_MAX_CORRECTION_CHARS
-        && token.chars().all(char::is_alphabetic)
-        && normalize_token(token).is_some()
-}
-
 fn classify_token(snapshot: &FeedbackSnapshot, token: &str) -> FeedbackVerdict {
     if !valid_snapshot_token(token) {
         return FeedbackVerdict::Ignore;
     }
-    if tokens_equal(token, &snapshot.output) {
-        return FeedbackVerdict::NoChange;
+    // Target-script observation: unchanged output or an explicit correction.
+    if let Some(candidate) = candidate_key(snapshot.direction, token) {
+        return if candidate == snapshot.output {
+            FeedbackVerdict::NoChange
+        } else {
+            FeedbackVerdict::Correction { token: candidate }
+        };
     }
-    if tokens_equal(token, &snapshot.typed) {
-        return FeedbackVerdict::Reversion;
-    }
-    if is_correction_token(token) {
-        FeedbackVerdict::Correction {
-            token: token.to_string(),
+    // Source-script observation: exact canonical typed token is a reversion.
+    if let Some(typed) = typed_key(snapshot.direction, token) {
+        if typed == snapshot.typed {
+            return FeedbackVerdict::Reversion;
         }
-    } else {
-        FeedbackVerdict::Ignore
     }
+    FeedbackVerdict::Ignore
 }
 
 fn classify_after_anchor(
@@ -581,18 +723,177 @@ pub(crate) fn evidence_for_verdict<'a>(
     }
 }
 
+/// Canonical Prefer typed key for a corrected target candidate: reverse-map
+/// the candidate target letters through the physical layout back to source
+/// layout keys, then canonicalize with `typed_key`. Returns `None` when the
+/// mapping fails, exceeds bounds, or does not produce a distinct valid key.
+/// For typo repairs the corrected candidate may not be the literal layout
+/// image of the typed token; Prefer is keyed to the candidate's reverse-layout
+/// source key (so it applies only if/when the engine proposes that candidate
+/// from that key), while Keep evidence for the original typed token is still
+/// recorded separately.
+pub(crate) fn typed_key_for_candidate(direction: Direction, candidate: &str) -> Option<String> {
+    let candidate = candidate_key(direction, candidate)?;
+    let reverse = match direction {
+        Direction::ToRu => Direction::ToEn,
+        Direction::ToEn => Direction::ToRu,
+    };
+    // Map each target letter back through its physical key; `map_char`
+    // preserves punctuation-key source forms (e.g. `спасибо` ->
+    // `cgfcb,j`, `люблю` -> `k.,k.`) that `map_core` would reject because
+    // the reverse-side target punctuation is non-alphabetic.
+    let reverse_raw: Option<String> = candidate
+        .chars()
+        .map(|ch| lng_core::layout::map_char(ch, reverse))
+        .collect();
+    let key = typed_key(direction, &reverse_raw?)?;
+    (key != candidate).then_some(key)
+}
+
+/// Outcome of recording one feedback verdict into a portable store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FeedbackRecordOutcome {
+    NoEvidence,
+    StampsExhausted,
+    Recorded {
+        keep: RecordOutcome,
+        prefer: Option<RecordOutcome>,
+    },
+}
+
+impl FeedbackRecordOutcome {
+    pub(crate) fn recorded(&self) -> bool {
+        match self {
+            Self::Recorded { keep, prefer } => {
+                matches!(keep, RecordOutcome::Recorded { .. })
+                    || matches!(prefer, Some(RecordOutcome::Recorded { .. }))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Portable host record step shared by `observe_check` and pure tests.
+///
+/// * Reversion records one explicit RevertedToTyped/Keep event.
+/// * Correction records Keep evidence for the typed token and, when a
+///   distinct valid source-layout key exists for the corrected candidate, a
+///   Prefer event for that candidate. It consumes two monotonic stamps for two
+///   records, or one stamp when Prefer is skipped. Prefer never falls back to
+///   the Keep key, so Keep/Prefer can never cancel in the same group.
+/// * Tokens are canonical letters-only keys; invalid/code/mixed/unreachable
+///   tokens never learn and never consume stamps.
+pub(crate) fn record_feedback_verdict(
+    store: &mut PersonalStore,
+    snapshot: &FeedbackSnapshot,
+    verdict: &FeedbackVerdict,
+    next_stamp: &mut Option<u32>,
+    day: u32,
+) -> FeedbackRecordOutcome {
+    if store.is_disabled() || !is_canonical_typed_key(&snapshot.typed) {
+        return FeedbackRecordOutcome::NoEvidence;
+    }
+    let flags = EvidenceFlags::explicit_user_edit();
+    match verdict {
+        FeedbackVerdict::Ignore | FeedbackVerdict::NoChange => {
+            FeedbackRecordOutcome::NoEvidence
+        }
+        FeedbackVerdict::Reversion => {
+            let Some(evidence) = evidence_for_verdict(snapshot, verdict) else {
+                return FeedbackRecordOutcome::NoEvidence;
+            };
+            let Some(stamp) = take_stamp(next_stamp) else {
+                return FeedbackRecordOutcome::StampsExhausted;
+            };
+            let event = PersonalEvent {
+                direction: snapshot.direction,
+                context: snapshot.context_bucket,
+                flags,
+                independent_stamp: stamp,
+                evidence,
+            };
+            FeedbackRecordOutcome::Recorded {
+                keep: store.record(&event, day),
+                prefer: None,
+            }
+        }
+        FeedbackVerdict::Correction { token } => {
+            let Some(candidate) = candidate_key(snapshot.direction, token) else {
+                return FeedbackRecordOutcome::NoEvidence;
+            };
+            let prefer_typed = typed_key_for_candidate(snapshot.direction, &candidate)
+                .filter(|key| {
+                    is_canonical_typed_key(key)
+                        && key != &snapshot.typed
+                        && key != &candidate
+                });
+            if let Some(prefer_typed) = prefer_typed {
+                let Some((keep_stamp, prefer_stamp)) = take_two_stamps(next_stamp) else {
+                    return FeedbackRecordOutcome::StampsExhausted;
+                };
+                let keep_event = PersonalEvent {
+                    direction: snapshot.direction,
+                    context: snapshot.context_bucket,
+                    flags,
+                    independent_stamp: keep_stamp,
+                    evidence: PersonalEvidence::RevertedToTyped {
+                        typed_token: &snapshot.typed,
+                    },
+                };
+                let prefer_event = PersonalEvent {
+                    direction: snapshot.direction,
+                    context: snapshot.context_bucket,
+                    flags,
+                    independent_stamp: prefer_stamp,
+                    evidence: PersonalEvidence::CorrectedTo {
+                        typed_token: &prefer_typed,
+                        candidate_output: &candidate,
+                    },
+                };
+                let keep = store.record(&keep_event, day);
+                let prefer = store.record(&prefer_event, day);
+                return FeedbackRecordOutcome::Recorded {
+                    keep,
+                    prefer: Some(prefer),
+                };
+            }
+            // No distinct source-layout key for the corrected candidate:
+            // skip Prefer rather than falling back to the Keep key.
+            let Some(stamp) = take_stamp(next_stamp) else {
+                return FeedbackRecordOutcome::StampsExhausted;
+            };
+            let keep_event = PersonalEvent {
+                direction: snapshot.direction,
+                context: snapshot.context_bucket,
+                flags,
+                independent_stamp: stamp,
+                evidence: PersonalEvidence::RevertedToTyped {
+                    typed_token: &snapshot.typed,
+                },
+            };
+            FeedbackRecordOutcome::Recorded {
+                keep: store.record(&keep_event, day),
+                prefer: None,
+            }
+        }
+    }
+}
+
 /// Map a core lookup to the host's optional log10 bias. Only an active,
-/// finite bias is returned; the host never synthesizes a bias.
-#[allow(dead_code)] // Pure mapping used by deferred bias_for and unit tests.
+/// finite bias is returned; the host never synthesizes a bias. Raw engine
+/// typed/candidate tokens are canonicalized (`typed_key` + `candidate_key`)
+/// before the store lookup, without altering engine output.
 pub(crate) fn bias_from_store(
     store: &PersonalStore,
     direction: Direction,
-    typed: &str,
-    candidate: &str,
+    typed_raw: &str,
+    candidate_raw: &str,
     context: ContextBucket,
     now_day: u32,
 ) -> Option<f64> {
-    let bias = store.lookup(direction, typed, candidate, context, now_day);
+    let typed = typed_key(direction, typed_raw)?;
+    let candidate = candidate_key(direction, candidate_raw)?;
+    let bias = store.lookup(direction, &typed, &candidate, context, now_day);
     if bias.active && bias.log10_delta.is_finite() {
         Some(bias.log10_delta)
     } else {
@@ -628,13 +929,11 @@ pub(crate) fn revoke_feedback() {
 #[cfg(windows)]
 mod host {
     use super::*;
-    use lng_core::personal::{
-        atomic_write, EvidenceFlags, LoadStatus, PersonalEvent, PersonalKey, PersonalStore,
-        RecordOutcome,
-    };
+    use lng_core::personal::{atomic_write, LoadStatus, PersonalKey, PersonalStore};
     use std::fs::{self, File};
     use std::io::Read;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows::core::{w, PCWSTR};
@@ -699,6 +998,12 @@ mod host {
     }
 
     static HOST: Mutex<Option<Host>> = Mutex::new(None);
+    /// Cached effective learning gate for hot per-candidate lookups. Updated
+    /// once per correction by `learning_effective()` and on startup/refresh
+    /// (the tray paths that also clear the in-memory store when disabled), so
+    /// `bias_for` performs only a brief HOST lock and in-memory store lookup.
+    /// If the gate is false, lookups fail closed without registry I/O.
+    static LOOKUP_ENABLED: AtomicBool = AtomicBool::new(false);
 
     fn app_paths() -> Option<Paths> {
         let base = std::env::var_os("LOCALAPPDATA")?;
@@ -721,10 +1026,13 @@ mod host {
         )
     }
 
-    /// Effective learning state for the tray checkbox: checked only when
-    /// AutoCorrect is on and `DisablePersonalization` is not 1.
+    /// Effective learning state for the tray checkbox and the once-per-check
+    /// auto_edit gate: checked only when AutoCorrect is on and
+    /// `DisablePersonalization` is not 1. Refreshes the cached lookup gate.
     pub(crate) fn learning_effective() -> bool {
-        preference_enabled()
+        let enabled = preference_enabled();
+        LOOKUP_ENABLED.store(enabled, Ordering::Release);
+        enabled
     }
 
     fn elem_variant_i64(var: &VARIANT) -> Option<i64> {
@@ -1142,7 +1450,9 @@ mod host {
     }
 
     fn host_is_active() -> bool {
-        if !preference_enabled() {
+        let enabled = preference_enabled();
+        LOOKUP_ENABLED.store(enabled, Ordering::Release);
+        if !enabled {
             return false;
         }
         HOST.lock().ok().is_some_and(|guard| {
@@ -1156,17 +1466,19 @@ mod host {
     /// unavailable or the store file cannot be used. Disabled cleanly on any
     /// failure; never falls back to an unkeyed store.
     pub(crate) fn startup() {
+        let enabled = preference_enabled();
+        LOOKUP_ENABLED.store(enabled, Ordering::Release);
         let Ok(mut guard) = HOST.lock() else {
             return;
         };
         let host = guard.get_or_insert_with(Host::new);
-        if preference_enabled() {
+        if enabled {
             activate(host);
         } else {
             clear_memory(host);
         }
         drop(guard);
-        if !preference_enabled() {
+        if !enabled {
             revoke_feedback();
         }
     }
@@ -1177,6 +1489,7 @@ mod host {
     /// first time if disabled at startup).
     pub(crate) fn refresh() {
         let enabled = preference_enabled();
+        LOOKUP_ENABLED.store(enabled, Ordering::Release);
         let Ok(mut guard) = HOST.lock() else {
             return;
         };
@@ -1212,6 +1525,8 @@ mod host {
     /// stamps and never touches the key file (a corrupt key remains disabled;
     /// the unreadable data file is removed best-effort in that case).
     pub(crate) fn reset_learning() {
+        let enabled = preference_enabled();
+        LOOKUP_ENABLED.store(enabled, Ordering::Release);
         let Ok(mut guard) = HOST.lock() else {
             return;
         };
@@ -1237,7 +1552,7 @@ mod host {
         match fresh.save_atomic(&paths.data) {
             Ok(()) => {
                 host.blocked = None;
-                if preference_enabled() {
+                if enabled {
                     host.store = Some(fresh);
                     host.next_stamp = Some(1);
                 } else {
@@ -1362,9 +1677,9 @@ mod host {
             command_or_code: flags.command_or_code,
         };
         let verdict = evaluate_feedback(&mut snapshot, &observation);
-        let Some(evidence) = evidence_for_verdict(&snapshot, &verdict) else {
+        if matches!(verdict, FeedbackVerdict::Ignore | FeedbackVerdict::NoChange) {
             return;
-        };
+        }
         if !preference_enabled() {
             return;
         }
@@ -1382,48 +1697,58 @@ mod host {
         if current_paste_epoch() != snapshot.paste_epoch {
             return;
         }
-        let Some(stamp) = take_stamp(&mut host.next_stamp) else {
-            return;
-        };
-        let event = PersonalEvent {
-            direction: snapshot.direction,
-            context: snapshot.context_bucket,
-            flags: EvidenceFlags::explicit_user_edit(),
-            independent_stamp: stamp,
-            evidence,
-        };
         let day = current_unix_days();
         let outcome = match host.store.as_mut() {
-            Some(store) => store.record(&event, day),
+            Some(store) => {
+                record_feedback_verdict(store, &snapshot, &verdict, &mut host.next_stamp, day)
+            }
             None => return,
         };
-        if matches!(outcome, RecordOutcome::Recorded { .. }) {
-            // Atomic save only after an accepted event; failures are ignored
-            // without logging any token/context.
-            if let (Some(store), Some(paths)) = (host.store.as_ref(), host.paths.as_ref()) {
-                let _ = store.save_atomic(&paths.data);
+        match outcome {
+            FeedbackRecordOutcome::StampsExhausted => {
+                // Correction needs two monotonic stamps; fail closed rather
+                // than wrap or record only half the evidence.
+                clear_memory(host);
+                host.blocked = Some(BlockKind::StampExhausted);
             }
-        }
-        if host.next_stamp.is_none() {
-            // u32::MAX was just consumed: disable cleanly rather than wrap.
-            clear_memory(host);
-            host.blocked = Some(BlockKind::StampExhausted);
+            FeedbackRecordOutcome::Recorded { .. } => {
+                if outcome.recorded() {
+                    // Atomic save once after accepted event(s); failures are
+                    // ignored without logging any token/context.
+                    if let (Some(store), Some(paths)) =
+                        (host.store.as_ref(), host.paths.as_ref())
+                    {
+                        let _ = store.save_atomic(&paths.data);
+                    }
+                }
+                if host.next_stamp.is_none() {
+                    // u32::MAX was just consumed: disable cleanly.
+                    clear_memory(host);
+                    host.blocked = Some(BlockKind::StampExhausted);
+                }
+            }
+            FeedbackRecordOutcome::NoEvidence => {}
         }
     }
 
-    /// Host-side lookup hook for the engine personalization API. Returns the
-    /// core's active log10 delta only (never a synthesized/fake bias).
+    /// Host-side lookup hook called by the engine personalization API via
+    /// `auto_edit::corrected_word`. Returns the core's active log10 delta only
+    /// (never a synthesized/fake bias); disabled, subthreshold, wrong-key,
+    /// missing-key, or inactive stores return `None` from the in-memory store.
     ///
-    /// Deferred wiring: `crates/lng-core` engine integration is a separate
-    /// follow-up; until then `auto_edit` does not call this function.
-    #[allow(dead_code)] // Host lookup is exposed; engine wiring is the follow-up.
+    /// The effective learning gate is refreshed once per correction by
+    /// `auto_edit` (`learning_effective`) and on startup/refresh, which also
+    /// clear the in-memory store when disabled. Per-candidate lookup therefore
+    /// performs no registry I/O: it checks the cached gate, briefly locks HOST,
+    /// and reads the in-memory store. Disable/refresh races fail closed because
+    /// the store is cleared under the same lock.
     pub(crate) fn bias_for(
         direction: Direction,
         typed: &str,
         candidate: &str,
         context: ContextBucket,
     ) -> Option<f64> {
-        if !preference_enabled() {
+        if !LOOKUP_ENABLED.load(Ordering::Acquire) {
             return None;
         }
         let guard = HOST.lock().ok()?;
@@ -1445,14 +1770,9 @@ mod host {
 
 #[cfg(windows)]
 pub(crate) use host::{
-    capture_verified_edit, learning_effective, learning_enabled_preference, observe_check, refresh,
-    reset_learning, set_learning_enabled, startup, uia_element_hash, CheckFlags,
+    bias_for, capture_verified_edit, learning_effective, learning_enabled_preference, observe_check,
+    refresh, reset_learning, set_learning_enabled, startup, uia_element_hash, CheckFlags,
 };
-// Host lookup is implemented and unit-tested; engine wiring to call `bias_for`
-// is the only deferred piece, so silence only its unused re-export here.
-#[cfg(windows)]
-#[allow(unused_imports)]
-pub(crate) use host::bias_for;
 
 #[cfg(test)]
 mod tests {
@@ -1531,6 +1851,26 @@ mod tests {
             "привет",
         ))
         .expect("snapshot")
+    }
+
+    fn tk(dir: Direction, raw: &str) -> String {
+        typed_key(dir, raw).expect("canonical typed key")
+    }
+
+    fn ck(dir: Direction, raw: &str) -> String {
+        candidate_key(dir, raw).expect("canonical candidate key")
+    }
+
+    fn reverse_raw(dir: Direction, candidate: &str) -> String {
+        let candidate = ck(dir, candidate);
+        let reverse = match dir {
+            Direction::ToRu => Direction::ToEn,
+            Direction::ToEn => Direction::ToRu,
+        };
+        candidate
+            .chars()
+            .map(|ch| lng_core::layout::map_char(ch, reverse).expect("reverse key"))
+            .collect()
     }
 
     #[test]
@@ -1931,7 +2271,16 @@ mod tests {
     #[test]
     fn non_alphabetic_or_too_long_replacements_are_ignored() {
         let surface = test_surface(7);
-        for token in ["123", "пока!", "ghbdtn!", &"a".repeat(33), "αβγ"] {
+        for token in [
+            "123",
+            "ghbdtn_var",
+            "foo/bar",
+            "gh,bdtn",
+            "ghbdtn42",
+            "ghbdtnпривет",
+            &"a".repeat(33),
+            "αβγ",
+        ] {
             let mut snap = snapshot();
             let obs = observation(surface, "I know ", token);
             assert_eq!(evaluate_feedback(&mut snap, &obs), FeedbackVerdict::Ignore, "{token}");
@@ -2001,7 +2350,13 @@ mod tests {
             ..event1
         };
         assert_eq!(store.record(&event2, 10), RecordOutcome::Recorded { weight: 2 });
-        let bias = store.lookup(Direction::ToRu, "ghbdtn", "привет", ContextBucket::En, 10);
+        let bias = store.lookup(
+            Direction::ToRu,
+            &tk(Direction::ToRu, "ghbdtn"),
+            &ck(Direction::ToRu, "привет"),
+            ContextBucket::En,
+            10,
+        );
         assert_eq!(bias.kind, BiasKind::Keep);
         assert!(bias.active);
         assert!(bias_from_store(&store, Direction::ToRu, "ghbdtn", "привет", ContextBucket::En, 10).is_some());
@@ -2034,8 +2389,9 @@ mod tests {
         let context = ContextBucket::En;
         assert_eq!(bias_from_store(&store, dir, "ghbdtn", "привет", context, 20), None);
 
+        let typed = tk(dir, "ghbdtn");
         let correction = PersonalEvidence::CorrectedTo {
-            typed_token: "ghbdtn",
+            typed_token: &typed,
             candidate_output: "привет",
         };
         let event1 = PersonalEvent {
@@ -2074,7 +2430,7 @@ mod tests {
         // Negative Keep mapping after two reverts.
         let mut keep_store = PersonalStore::new(PersonalKey::new([3u8; 16]));
         let revert = PersonalEvidence::RevertedToTyped {
-            typed_token: "ghbdtn",
+            typed_token: &typed,
         };
         let revert1 = PersonalEvent {
             direction: dir,
@@ -2112,4 +2468,1382 @@ mod tests {
         ];
         assert_eq!(statuses.len(), 5);
     }
+
+    fn assert_same_decision(a: &lng_core::Decision, b: &lng_core::Decision) {
+        assert_eq!(a.action, b.action);
+        assert_eq!(a.output, b.output);
+        assert_eq!(a.confidence.to_bits(), b.confidence.to_bits());
+        assert_eq!(a.trigger, b.trigger);
+        assert_eq!(a.reason, b.reason);
+        assert_eq!(a.features, b.features);
+    }
+
+    #[test]
+    fn disabled_personalization_gate_is_identical_to_legacy() {
+        for (auto_correct, disable_personalization) in
+            [(false, false), (true, true), (false, true)]
+        {
+            let enabled = effective_learning(auto_correct, disable_personalization);
+            assert!(!enabled);
+            let legacy = lng_core::decide_context("ye", Direction::ToRu, "Я хочу сказать ", 0.0);
+            let d = if enabled {
+                lng_core::decide_context_personal("ye", Direction::ToRu, "Я хочу сказать ", 0.0, |_| {
+                    Some(0.8)
+                })
+            } else {
+                legacy.clone()
+            };
+            assert_same_decision(&d, &legacy);
+        }
+        assert!(effective_learning(true, false));
+    }
+
+    #[test]
+    fn personalized_pipeline_is_identical_when_disabled_or_subthreshold() {
+        use lng_core::personal::RecordOutcome;
+        for (word, dir, ctx) in [
+            ("ye", Direction::ToRu, "Я хочу сказать "),
+            ("deps", Direction::ToRu, ""),
+            ("ghbdtn", Direction::ToRu, "Я хочу сказать "),
+            ("ghbdtn", Direction::ToRu, "const "),
+            ("ghbdtn_var", Direction::ToRu, "Я хочу сказать "),
+            ("ауыл", Direction::ToEn, "В Казахстане говорят "),
+            ("руддщ", Direction::ToEn, "I want "),
+        ] {
+            let bucket = bucket_for_context(ctx);
+            let legacy = lng_core::decide_context(word, dir, ctx, 0.0);
+
+            // Disabled preference and a disabled (zero-key) store never emit bias.
+            let disabled_store = PersonalStore::new(PersonalKey::zero());
+            assert_eq!(
+                bias_from_store(&disabled_store, dir, word, "ну", bucket, 10),
+                None
+            );
+            let disabled = lng_core::decide_context_personal(word, dir, ctx, 0.0, |_| None);
+            assert_same_decision(&disabled, &legacy);
+
+            // Enabled but empty store / single sub-threshold event is identical.
+            let mut store = PersonalStore::new(PersonalKey::new([4u8; 16]));
+            if let Some(typed) = typed_key(dir, word) {
+                let first = PersonalEvent {
+                    direction: dir,
+                    context: bucket,
+                    flags: EvidenceFlags::explicit_user_edit(),
+                    independent_stamp: 1,
+                    evidence: PersonalEvidence::RevertedToTyped {
+                        typed_token: &typed,
+                    },
+                };
+                match store.record(&first, 10) {
+                    RecordOutcome::Recorded { .. } | RecordOutcome::Ignored(_) => {}
+                }
+            }
+            let personalized =
+                lng_core::decide_context_personal(word, dir, ctx, 0.0, |candidate| {
+                    bias_from_store(&store, dir, word, candidate, bucket, 10)
+                });
+            assert_same_decision(&personalized, &legacy);
+        }
+
+        // Wrong key and missing token/candidate information return None.
+        let mut wrong_key = PersonalStore::new(PersonalKey::new([5u8; 16]));
+        let ye_key = tk(Direction::ToRu, "ye");
+        let event = PersonalEvent {
+            direction: Direction::ToRu,
+            context: ContextBucket::Ru,
+            flags: EvidenceFlags::explicit_user_edit(),
+            independent_stamp: 1,
+            evidence: PersonalEvidence::RevertedToTyped {
+                typed_token: &ye_key,
+            },
+        };
+        assert!(matches!(
+            wrong_key.record(&event, 10),
+            RecordOutcome::Recorded { .. }
+        ));
+        assert_eq!(
+            bias_from_store(
+                &wrong_key,
+                Direction::ToRu,
+                "ye",
+                "ну",
+                ContextBucket::Ru,
+                10
+            ),
+            None
+        );
+        let valid = PersonalStore::new(PersonalKey::new([6u8; 16]));
+        assert_eq!(
+            bias_from_store(
+                &valid,
+                Direction::ToRu,
+                "",
+                "ну",
+                ContextBucket::Ru,
+                10
+            ),
+            None
+        );
+        assert_eq!(
+            bias_from_store(
+                &valid,
+                Direction::ToRu,
+                "ye",
+                "",
+                ContextBucket::Ru,
+                10
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn two_reverted_events_produce_active_keep_bias_through_engine() {
+        use lng_core::personal::RecordOutcome;
+        let dir = Direction::ToRu;
+        let ctx = "Я хочу сказать ";
+        let bucket = bucket_for_context(ctx);
+        assert_eq!(bucket, ContextBucket::Ru);
+        let mut store = PersonalStore::new(PersonalKey::new([8u8; 16]));
+        let ye_key = tk(dir, "ye");
+        for stamp in [1u32, 2u32] {
+            let event = PersonalEvent {
+                direction: dir,
+                context: bucket,
+                flags: EvidenceFlags::explicit_user_edit(),
+                independent_stamp: stamp,
+                evidence: PersonalEvidence::RevertedToTyped {
+                    typed_token: &ye_key,
+                },
+            };
+            assert!(matches!(
+                store.record(&event, 10),
+                RecordOutcome::Recorded { .. }
+            ));
+        }
+        let delta = bias_from_store(&store, dir, "ye", "ну", bucket, 10).expect("active keep bias");
+        assert!(delta.is_finite());
+        assert!((-1.2..=-0.8).contains(&delta));
+
+        let legacy = lng_core::decide_context("ye", dir, ctx, 0.0);
+        assert_eq!(legacy.action, lng_core::Action::Replace);
+        assert_eq!(legacy.output, "ну");
+        assert_eq!(
+            lng_core::correction_context("ye", dir, ctx, 0.0).as_deref(),
+            Some("ну")
+        );
+
+        // The host closure passes the real active Keep delta through the engine.
+        let personalized = lng_core::decide_context_personal("ye", dir, ctx, 0.0, |candidate| {
+            bias_from_store(&store, dir, "ye", candidate, bucket, 10)
+        });
+        assert_eq!(personalized.action, lng_core::Action::Keep);
+        assert_eq!(personalized.output, "ye");
+        assert_eq!(personalized.reason, "personal_keep_preference");
+        assert!(personalized.features.personal_bias_applied < 0.0);
+        assert!((0.0..=1.0).contains(&personalized.confidence));
+        assert_eq!(
+            lng_core::correction_context_personal("ye", dir, ctx, 0.0, |candidate| {
+                bias_from_store(&store, dir, "ye", candidate, bucket, 10)
+            }),
+            None
+        );
+
+        // Wrong bucket, wrong direction, wrong key, and stale day emit no bias.
+        assert_eq!(
+            bias_from_store(&store, dir, "ye", "ну", ContextBucket::En, 10),
+            None
+        );
+        assert_eq!(
+            bias_from_store(&store, Direction::ToEn, "ye", "ну", bucket, 10),
+            None
+        );
+        assert_eq!(
+            bias_from_store(&store, dir, "ye", "ну", bucket, 10 + 400),
+            None
+        );
+        // Wrong-key decode fails closed; a store opened under the wrong key
+        // exposes no bias and matches the legacy decision byte-for-byte.
+        let encoded = store.encode().unwrap();
+        assert!(matches!(
+            PersonalStore::decode(&PersonalKey::new([7u8; 16]), &encoded),
+            Err(PersonalError::WrongKey)
+        ));
+        let wrong_key_store = PersonalStore::new(PersonalKey::new([7u8; 16]));
+        let wrong_key = lng_core::decide_context_personal("ye", dir, ctx, 0.0, |candidate| {
+            bias_from_store(&wrong_key_store, dir, "ye", candidate, bucket, 10)
+        });
+        assert_same_decision(&wrong_key, &legacy);
+        // Disabled (zero) key also yields no bias and the identical legacy result.
+        let disabled = PersonalStore::new(PersonalKey::zero());
+        let unchanged = lng_core::decide_context_personal("ye", dir, ctx, 0.0, |candidate| {
+            bias_from_store(&disabled, dir, "ye", candidate, bucket, 10)
+        });
+        assert_same_decision(&unchanged, &legacy);
+    }
+
+    #[test]
+    fn two_corrected_events_produce_active_prefer_bias_through_engine() {
+        use lng_core::personal::RecordOutcome;
+        let dir = Direction::ToRu;
+        let bucket = bucket_for_context("");
+        assert_eq!(bucket, ContextBucket::Unknown);
+        let mut store = PersonalStore::new(PersonalKey::new([9u8; 16]));
+        let deps_key = tk(dir, "deps");
+        for stamp in [1u32, 2u32] {
+            let event = PersonalEvent {
+                direction: dir,
+                context: bucket,
+                flags: EvidenceFlags::explicit_user_edit(),
+                independent_stamp: stamp,
+                evidence: PersonalEvidence::CorrectedTo {
+                    typed_token: &deps_key,
+                    candidate_output: "вузы",
+                },
+            };
+            assert!(matches!(
+                store.record(&event, 10),
+                RecordOutcome::Recorded { .. }
+            ));
+        }
+        let delta =
+            bias_from_store(&store, dir, "deps", "вузы", bucket, 10).expect("active prefer bias");
+        assert!(delta.is_finite());
+        assert!((0.5..=0.8).contains(&delta));
+        assert_eq!(
+            bias_from_store(&store, dir, "deps", "сфер", bucket, 10),
+            None
+        );
+
+        let legacy = lng_core::decide_context("deps", dir, "", 0.0);
+        assert_eq!(legacy.action, lng_core::Action::Keep);
+        assert_eq!(lng_core::correction_context("deps", dir, "", 0.0), None);
+
+        let personalized = lng_core::decide_context_personal("deps", dir, "", 0.0, |candidate| {
+            bias_from_store(&store, dir, "deps", candidate, bucket, 10)
+        });
+        assert_eq!(personalized.action, lng_core::Action::Replace);
+        assert_eq!(personalized.output, "вузы");
+        assert_eq!(personalized.reason, "personal_prefer_rescued");
+        assert!(personalized.features.personal_bias_applied > 0.0);
+        assert!((0.0..=1.0).contains(&personalized.confidence));
+        assert_eq!(
+            lng_core::correction_context_personal("deps", dir, "", 0.0, |candidate| {
+                bias_from_store(&store, dir, "deps", candidate, bucket, 10)
+            })
+            .as_deref(),
+            Some("вузы")
+        );
+
+        // Candidate mismatch stays legacy Keep; disabled/wrong bucket no bias.
+        let mismatch = lng_core::decide_context_personal("deps", dir, "", 0.0, |candidate| {
+            if candidate == "сфер" {
+                bias_from_store(&store, dir, "deps", candidate, bucket, 10)
+            } else {
+                None
+            }
+        });
+        assert_same_decision(&mismatch, &legacy);
+        assert_eq!(
+            bias_from_store(&store, dir, "deps", "вузы", ContextBucket::En, 10),
+            None
+        );
+        assert_eq!(
+            bias_from_store(&store, Direction::ToEn, "deps", "вузы", bucket, 10),
+            None
+        );
+    }
+
+    #[test]
+    fn canonical_keys_are_injective_script_checked_and_punctuation_safe() {
+        use lng_core::personal::RecordOutcome;
+        // Candidate keys preserve target letters (ю/б/ё/х etc) and strip only
+        // real outer sentence punctuation/quotes/brackets; script must match
+        // direction.
+        assert_eq!(candidate_key(Direction::ToRu, "«Привет!»").as_deref(), Some("привет"));
+        assert_eq!(candidate_key(Direction::ToRu, "привет.").as_deref(), Some("привет"));
+        assert_eq!(candidate_key(Direction::ToRu, "приветю").as_deref(), Some("приветю"));
+        assert_eq!(candidate_key(Direction::ToRu, "ghbdtn"), None);
+        assert_eq!(candidate_key(Direction::ToEn, "привет"), None);
+        assert_eq!(candidate_key(Direction::ToEn, "Hello!").as_deref(), Some("hello"));
+        for bad in ["", "!!!", "gh.bdtn", "ghbdtn_var", "ghbdtn42", "ghbdtnпривет", "αβγ", &"a".repeat(33)] {
+            assert_eq!(candidate_key(Direction::ToRu, bad), None, "ToRu {bad:?}");
+        }
+
+        // Typed keys map the full ToRu key sequence (including layout
+        // punctuation keys) injectively and tag the result so it is distinct
+        // from target candidates.
+        assert_eq!(typed_key(Direction::ToRu, "to`").as_deref(), Some("яещё"));
+        assert_eq!(typed_key(Direction::ToRu, "to").as_deref(), Some("яещ"));
+        assert_ne!(typed_key(Direction::ToRu, "to`"), typed_key(Direction::ToRu, "to"));
+        assert_eq!(typed_key(Direction::ToRu, "ghbdtn;").as_deref(), Some("яприветж"));
+        assert_eq!(typed_key(Direction::ToRu, "ghbdtn").as_deref(), Some("япривет"));
+        assert_eq!(typed_key(Direction::ToRu, "ghbdtn.").as_deref(), Some("яприветю"));
+        assert_ne!(typed_key(Direction::ToRu, "ghbdtn;"), typed_key(Direction::ToRu, "ghbdtn"));
+        assert_ne!(typed_key(Direction::ToRu, "ghbdtn."), typed_key(Direction::ToRu, "ghbdtn"));
+        assert_eq!(typed_key(Direction::ToRu, "k.,k.").as_deref(), Some("ялюблю"));
+        assert_eq!(typed_key(Direction::ToRu, "cgfcb,j").as_deref(), Some("яспасибо"));
+        for suffix in ["!", "?", "…", "—", "–"] {
+            assert_eq!(
+                typed_key(Direction::ToRu, &format!("ghbdtn{suffix}")).as_deref(),
+                Some("япривет"),
+                "{suffix}"
+            );
+        }
+        assert_eq!(typed_key(Direction::ToRu, "«ghbdtn!»").as_deref(), Some("япривет"));
+        assert_eq!(typed_key(Direction::ToRu, "ghbdtn.com"), None);
+        assert_eq!(typed_key(Direction::ToRu, "www.ghbdtn"), None);
+        assert_eq!(typed_key(Direction::ToRu, "user.name"), None);
+        assert!(typed_key(Direction::ToRu, "ghbdtn;").is_some());
+        assert!(typed_key(Direction::ToRu, "ghbdtn.").is_some());
+        assert!(typed_key(Direction::ToEn, "Привет!").is_some());
+        assert_eq!(typed_key(Direction::ToEn, "ghbdtn"), None);
+        for bad in ["", "!!!", "ghbdtn_var", "ghbdtn!/", "αβγ"] {
+            assert_eq!(typed_key(Direction::ToRu, bad), None, "typed ToRu {bad:?}");
+        }
+        for key in [
+            tk(Direction::ToRu, "ghbdtn"),
+            tk(Direction::ToRu, "ghbdtn."),
+            tk(Direction::ToRu, "to`"),
+            tk(Direction::ToRu, "k.,k."),
+            tk(Direction::ToEn, "привет"),
+        ] {
+            assert!(is_canonical_typed_key(&key), "{key:?}");
+            assert_ne!(key, ck(Direction::ToRu, "привет"));
+            assert_ne!(key, ck(Direction::ToRu, "приветю"));
+        }
+        assert!(!is_canonical_typed_key("ghbdtn"));
+        assert!(!is_canonical_typed_key("я"));
+
+        // Punctuation-suffix typed `ghbdtn.` maps through the dot key to
+        // `приветю`, while output `привет.` strips the real suffix to `привет`.
+        let surface = test_surface(7);
+        let snap = capture_snapshot(&request(surface, "I know ", "ghbdtn.", "привет.")).unwrap();
+        assert_eq!(snap.typed, tk(Direction::ToRu, "ghbdtn."));
+        assert_eq!(snap.output, "привет");
+
+        let mut s = snap.clone();
+        let obs = observation(surface, "I know привет. ", "world");
+        assert_eq!(evaluate_feedback(&mut s, &obs), FeedbackVerdict::NoChange);
+
+        let mut s = snap.clone();
+        let obs = observation(surface, "I know ", "ghbdtn.");
+        assert_eq!(evaluate_feedback(&mut s, &obs), FeedbackVerdict::Reversion);
+
+        // `ghbdtn` is a different canonical typed key from `ghbdtn.`.
+        let mut short = capture_snapshot(&request(surface, "I know ", "ghbdtn", "привет")).unwrap();
+        let obs = observation(surface, "I know ", "ghbdtn.");
+        assert_eq!(evaluate_feedback(&mut short, &obs), FeedbackVerdict::Ignore);
+
+        let mut s = snap.clone();
+        let obs = observation(surface, "I know ", "пока!");
+        assert_eq!(
+            evaluate_feedback(&mut s, &obs),
+            FeedbackVerdict::Correction {
+                token: "пока".to_string()
+            }
+        );
+
+        let mut s = snap.clone();
+        let obs = observation(surface, "I know пока! ", "world");
+        assert_eq!(
+            evaluate_feedback(&mut s, &obs),
+            FeedbackVerdict::Correction {
+                token: "пока".to_string()
+            }
+        );
+
+        // Lookup canonicalizes raw typed/candidate tokens with case and real
+        // trailing punctuation; an injective typed key does not match `ghbdtn`.
+        let mut store = PersonalStore::new(PersonalKey::new([0x12; 16]));
+        let typed = tk(Direction::ToRu, "ghbdtn.");
+        for stamp in [1u32, 2u32] {
+            let event = PersonalEvent {
+                direction: Direction::ToRu,
+                context: ContextBucket::En,
+                flags: EvidenceFlags::explicit_user_edit(),
+                independent_stamp: stamp,
+                evidence: PersonalEvidence::CorrectedTo {
+                    typed_token: &typed,
+                    candidate_output: "привет",
+                },
+            };
+            assert!(matches!(
+                store.record(&event, 30),
+                RecordOutcome::Recorded { .. }
+            ));
+        }
+        assert!(bias_from_store(
+            &store,
+            Direction::ToRu,
+            "Ghbdtn.",
+            "Привет!",
+            ContextBucket::En,
+            30
+        )
+        .is_some());
+        assert_eq!(
+            bias_from_store(
+                &store,
+                Direction::ToRu,
+                "ghbdtn",
+                "Привет!",
+                ContextBucket::En,
+                30
+            ),
+            None
+        );
+        assert_eq!(
+            bias_from_store(
+                &store,
+                Direction::ToRu,
+                "Ghbdtn.",
+                "привет_var",
+                ContextBucket::En,
+                30
+            ),
+            None
+        );
+        let bytes = store.encode().unwrap();
+        assert!(!bytes.windows(7).any(|w| w == b"ghbdtn"));
+        assert!(!bytes.windows("привет".len()).any(|w| w == "привет".as_bytes()));
+        let debug_snapshot = format!("{:?}", snap);
+        assert!(!debug_snapshot.contains("ghbdtn"));
+        assert!(!debug_snapshot.contains("привет"));
+    }
+
+    #[test]
+    fn take_two_stamps_are_atomic_and_monotonic() {
+        let mut next = Some(10u32);
+        assert_eq!(take_two_stamps(&mut next), Some((10, 11)));
+        assert_eq!(next, Some(12));
+
+        let mut next = Some(u32::MAX - 1);
+        assert_eq!(take_two_stamps(&mut next), Some((u32::MAX - 1, u32::MAX)));
+        assert_eq!(next, None);
+
+        let mut next = Some(u32::MAX);
+        assert_eq!(take_two_stamps(&mut next), None);
+        assert_eq!(next, Some(u32::MAX));
+
+        let mut next = None;
+        assert_eq!(take_two_stamps(&mut next), None);
+        assert_eq!(next, None);
+    }
+
+    #[test]
+    fn correction_feedback_records_both_keep_and_prefer_with_two_stamps() {
+        use lng_core::personal::RecordOutcome;
+        let dir = Direction::ToRu;
+        let day = 10;
+        let surface = test_surface(7);
+        let mut store = PersonalStore::new(PersonalKey::new([0x13; 16]));
+        let mut next = Some(1u32);
+        let snap = capture_snapshot(&request(surface, "I know ", "ghbdtn.", "привет.")).unwrap();
+
+        let mut first = snap.clone();
+        let verdict = evaluate_feedback(&mut first, &observation(surface, "I know ", "пока!"));
+        assert_eq!(
+            verdict,
+            FeedbackVerdict::Correction {
+                token: "пока".to_string()
+            }
+        );
+        let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+        assert!(outcome.recorded());
+        assert_eq!(
+            outcome,
+            FeedbackRecordOutcome::Recorded {
+                keep: RecordOutcome::Recorded { weight: 1 },
+                prefer: Some(RecordOutcome::Recorded { weight: 1 }),
+            }
+        );
+        assert_eq!(next, Some(3));
+        assert_eq!(store.len(), 2);
+        // Single correction is below threshold for both Keep and Prefer.
+        assert_eq!(
+            bias_from_store(&store, dir, "ghbdtn", "привет", ContextBucket::En, day),
+            None
+        );
+        assert_eq!(
+            bias_from_store(&store, dir, "gjrf", "пока", ContextBucket::En, day),
+            None
+        );
+
+        let mut second = snap.clone();
+        let verdict = evaluate_feedback(&mut second, &observation(surface, "I know ", "пока!"));
+        let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+        assert_eq!(
+            outcome,
+            FeedbackRecordOutcome::Recorded {
+                keep: RecordOutcome::Recorded { weight: 2 },
+                prefer: Some(RecordOutcome::Recorded { weight: 2 }),
+            }
+        );
+        assert_eq!(next, Some(5));
+        assert_eq!(store.len(), 2);
+
+        let keep = bias_from_store(
+            &store,
+            dir,
+            "Ghbdtn.",
+            "Привет!",
+            ContextBucket::En,
+            day,
+        )
+        .expect("active Keep bias");
+        assert!((-1.2..=-0.8).contains(&keep));
+        assert_eq!(
+            typed_key_for_candidate(dir, "пока").as_deref(),
+            Some(tk(dir, "gjrf").as_str())
+        );
+        let prefer = bias_from_store(&store, dir, "gjrf", "пока", ContextBucket::En, day)
+            .expect("active Prefer bias for corrected candidate");
+        assert!((0.5..=0.8).contains(&prefer));
+    }
+
+    #[test]
+    fn real_feedback_correction_flow_suppresses_marginal_engine_candidate() {
+        use lng_core::personal::RecordOutcome;
+        let ru = "Я хочу сказать ";
+        let bucket = bucket_for_context(ru);
+        assert_eq!(bucket, ContextBucket::Ru);
+        let day = 20;
+        let surface = test_surface(7);
+        let snap = capture_snapshot(&request(surface, ru, "ye", "ну")).unwrap();
+        assert_eq!(snap.typed, tk(Direction::ToRu, "ye"));
+        assert_eq!(snap.output, "ну");
+        let legacy = lng_core::decide_context("ye", Direction::ToRu, ru, 0.0);
+        assert_eq!(legacy.action, lng_core::Action::Replace);
+        assert_eq!(legacy.output, "ну");
+
+        let mut store = PersonalStore::new(PersonalKey::new([0x14; 16]));
+        let mut next = Some(1u32);
+        for round in 0..2usize {
+            let mut observation_snapshot = snap.clone();
+            let verdict = evaluate_feedback(
+                &mut observation_snapshot,
+                &observation(surface, ru, "да!"),
+            );
+            assert_eq!(
+                verdict,
+                FeedbackVerdict::Correction {
+                    token: "да".to_string()
+                }
+            );
+            let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+            assert!(matches!(
+                outcome,
+                FeedbackRecordOutcome::Recorded {
+                    keep: RecordOutcome::Recorded { .. },
+                    prefer: Some(RecordOutcome::Recorded { .. }),
+                }
+            ));
+            if round == 0 {
+                assert_eq!(
+                    bias_from_store(&store, Direction::ToRu, "ye", "ну", bucket, day),
+                    None
+                );
+                let d = lng_core::decide_context_personal(
+                    "ye",
+                    Direction::ToRu,
+                    ru,
+                    0.0,
+                    |candidate| {
+                        bias_from_store(
+                            &store,
+                            Direction::ToRu,
+                            "ye",
+                            candidate,
+                            bucket,
+                            day,
+                        )
+                    },
+                );
+                assert_eq!(d.action, lng_core::Action::Replace);
+                assert_eq!(d.output, "ну");
+            }
+        }
+        assert_eq!(next, Some(5));
+        let keep = bias_from_store(&store, Direction::ToRu, "ye", "ну", bucket, day)
+            .expect("active Keep bias");
+        assert!((-1.2..=-0.8).contains(&keep));
+        let prefer = bias_from_store(&store, Direction::ToRu, "lf", "да", bucket, day)
+            .expect("active Prefer bias");
+        assert!((0.5..=0.8).contains(&prefer));
+
+        let suppressed = lng_core::decide_context_personal(
+            "ye",
+            Direction::ToRu,
+            ru,
+            0.0,
+            |candidate| {
+                bias_from_store(
+                    &store,
+                    Direction::ToRu,
+                    "ye",
+                    candidate,
+                    bucket,
+                    day,
+                )
+            },
+        );
+        assert_eq!(suppressed.action, lng_core::Action::Keep);
+        assert_eq!(suppressed.output, "ye");
+        assert_eq!(suppressed.reason, "personal_keep_preference");
+        assert!(suppressed.features.personal_bias_applied < 0.0);
+
+        let preferred = lng_core::decide_context_personal(
+            "lf",
+            Direction::ToRu,
+            ru,
+            0.0,
+            |candidate| {
+                bias_from_store(
+                    &store,
+                    Direction::ToRu,
+                    "lf",
+                    candidate,
+                    bucket,
+                    day,
+                )
+            },
+        );
+        assert_eq!(preferred.action, lng_core::Action::Replace);
+        assert_eq!(preferred.output, "да");
+        assert!(preferred.features.personal_bias_applied > 0.0);
+    }
+
+    #[test]
+    fn reversion_feedback_records_keep_through_real_flow() {
+        use lng_core::personal::RecordOutcome;
+        let ru = "Я хочу сказать ";
+        let bucket = bucket_for_context(ru);
+        let day = 21;
+        let surface = test_surface(7);
+        let snap = capture_snapshot(&request(surface, ru, "ye", "ну")).unwrap();
+        let mut store = PersonalStore::new(PersonalKey::new([0x15; 16]));
+        let mut next = Some(1u32);
+        for round in 0..2usize {
+            let mut observation_snapshot = snap.clone();
+            let verdict = evaluate_feedback(
+                &mut observation_snapshot,
+                &observation(surface, ru, "ye"),
+            );
+            assert_eq!(verdict, FeedbackVerdict::Reversion);
+            let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+            assert_eq!(
+                outcome,
+                FeedbackRecordOutcome::Recorded {
+                    keep: RecordOutcome::Recorded {
+                        weight: round as u16 + 1
+                    },
+                    prefer: None,
+                }
+            );
+            if round == 0 {
+                assert_eq!(
+                    bias_from_store(&store, Direction::ToRu, "ye", "ну", bucket, day),
+                    None
+                );
+            }
+        }
+        assert_eq!(next, Some(3));
+        assert_eq!(store.len(), 1);
+        let keep = bias_from_store(&store, Direction::ToRu, "ye", "ну", bucket, day)
+            .expect("active Keep bias");
+        assert!((-1.2..=-0.8).contains(&keep));
+        let suppressed = lng_core::decide_context_personal(
+            "ye",
+            Direction::ToRu,
+            ru,
+            0.0,
+            |candidate| {
+                bias_from_store(
+                    &store,
+                    Direction::ToRu,
+                    "ye",
+                    candidate,
+                    bucket,
+                    day,
+                )
+            },
+        );
+        assert_eq!(suppressed.action, lng_core::Action::Keep);
+        assert_eq!(suppressed.reason, "personal_keep_preference");
+    }
+
+    #[test]
+    fn no_learning_for_code_identifiers_and_mixed_scripts() {
+        let surface = test_surface(7);
+        for (typed, output) in [
+            ("ghbdtn_var", "привет"),
+            ("ghbdtn.com", "привет"),
+            ("ghbdtn.com!", "привет"),
+            ("ghbdtn42", "привет"),
+            ("ghbdtnпривет", "привет"),
+            ("ghbdtn", "привет_var"),
+            ("ghbdtn", "ghbdtn.com"),
+            ("ghbdtn", "ghbdtn42"),
+            ("ghbdtn", "ghbdtnпривет"),
+            ("αβγ", "привет"),
+        ] {
+            assert!(
+                capture_snapshot(&request(surface, "I know ", typed, output)).is_none(),
+                "{typed:?} -> {output:?}"
+            );
+        }
+
+        let base = snapshot();
+        for bad in [
+            "ghbdtn_var",
+            "ghbdtn.com",
+            "foo/bar",
+            "ghbdtn42",
+            "ghbdtnпривет",
+            "gh,bdtn",
+            "αβγ",
+            &"a".repeat(33),
+        ] {
+            let mut s = base.clone();
+            let obs = observation(surface, "I know ", bad);
+            assert_eq!(evaluate_feedback(&mut s, &obs), FeedbackVerdict::Ignore, "{bad}");
+        }
+
+        let mut store = PersonalStore::new(PersonalKey::new([0x16; 16]));
+        let mut next = Some(7u32);
+        let mut bad_snapshot = base.clone();
+        bad_snapshot.typed = "ghbdtn_var".to_string();
+        assert_eq!(
+            record_feedback_verdict(
+                &mut store,
+                &bad_snapshot,
+                &FeedbackVerdict::Correction {
+                    token: "пока!".to_string()
+                },
+                &mut next,
+                22
+            ),
+            FeedbackRecordOutcome::NoEvidence
+        );
+        assert_eq!(next, Some(7));
+        assert!(store.is_empty());
+        assert_eq!(
+            record_feedback_verdict(
+                &mut store,
+                &base,
+                &FeedbackVerdict::Correction {
+                    token: "пока_var".to_string()
+                },
+                &mut next,
+                22
+            ),
+            FeedbackRecordOutcome::NoEvidence
+        );
+        assert_eq!(next, Some(7));
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn correction_stamp_exhaustion_fails_closed() {
+        use lng_core::personal::RecordOutcome;
+        let snap = snapshot();
+        let verdict = FeedbackVerdict::Correction {
+            token: "пока".to_string(),
+        };
+        let mut store = PersonalStore::new(PersonalKey::new([0x17; 16]));
+        let mut next = Some(u32::MAX);
+        assert_eq!(
+            record_feedback_verdict(&mut store, &snap, &verdict, &mut next, 23),
+            FeedbackRecordOutcome::StampsExhausted
+        );
+        assert_eq!(next, Some(u32::MAX));
+        assert!(store.is_empty());
+
+        let mut next = Some(u32::MAX - 1);
+        let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, 23);
+        assert_eq!(
+            outcome,
+            FeedbackRecordOutcome::Recorded {
+                keep: RecordOutcome::Recorded { weight: 1 },
+                prefer: Some(RecordOutcome::Recorded { weight: 1 }),
+            }
+        );
+        assert_eq!(next, None);
+        assert_eq!(store.len(), 2);
+        assert_eq!(
+            record_feedback_verdict(&mut store, &snap, &verdict, &mut next, 23),
+            FeedbackRecordOutcome::StampsExhausted
+        );
+    }
+
+    #[test]
+    fn full_store_lookup_with_mutex_stays_below_budget() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        fn synthetic_word(mut index: usize, prefix: char) -> String {
+            index += 1;
+            let mut letters = Vec::new();
+            while index > 0 {
+                let rem = (index - 1) % 26;
+                letters.push((b'a' + rem as u8) as char);
+                index = (index - 1) / 26;
+            }
+            letters.reverse();
+            let mut out = String::new();
+            out.push(prefix);
+            out.extend(letters);
+            out
+        }
+        let day = 0u32;
+        let mut store = PersonalStore::new(PersonalKey::new([0x18; 16]));
+        let candidate = ck(Direction::ToRu, "ну");
+        for index in 0..511usize {
+            let typed = tk(Direction::ToRu, &synthetic_word(index, 't'));
+            let event = PersonalEvent {
+                direction: Direction::ToRu,
+                context: ContextBucket::En,
+                flags: EvidenceFlags::explicit_user_edit(),
+                independent_stamp: index as u32 + 1,
+                evidence: PersonalEvidence::CorrectedTo {
+                    typed_token: &typed,
+                    candidate_output: &candidate,
+                },
+            };
+            assert!(matches!(
+                store.record(&event, day),
+                RecordOutcome::Recorded { .. }
+            ));
+        }
+        let ye_key = tk(Direction::ToRu, "ye");
+        for stamp in [512u32, 513u32] {
+            let event = PersonalEvent {
+                direction: Direction::ToRu,
+                context: ContextBucket::Ru,
+                flags: EvidenceFlags::explicit_user_edit(),
+                independent_stamp: stamp,
+                evidence: PersonalEvidence::RevertedToTyped {
+                    typed_token: &ye_key,
+                },
+            };
+            assert!(matches!(
+                store.record(&event, day),
+                RecordOutcome::Recorded { .. }
+            ));
+        }
+        assert_eq!(store.len(), 512);
+        let store = Mutex::new(store);
+        let ru = "Я хочу сказать ";
+        let mut samples = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let start = Instant::now();
+            let d = lng_core::decide_context_personal(
+                "ye",
+                Direction::ToRu,
+                ru,
+                0.0,
+                |candidate| {
+                    let guard = store.lock().ok()?;
+                    bias_from_store(
+                        &guard,
+                        Direction::ToRu,
+                        "ye",
+                        candidate,
+                        ContextBucket::Ru,
+                        day,
+                    )
+                },
+            );
+            let elapsed = start.elapsed();
+            assert_eq!(d.action, lng_core::Action::Keep);
+            assert_eq!(d.reason, "personal_keep_preference");
+            samples.push(elapsed);
+        }
+        samples.sort();
+        let p95 = samples[samples.len() * 95 / 100];
+        assert!(p95 < Duration::from_millis(5), "p95={p95:?}");
+    }
+
+
+    #[test]
+    fn correction_candidates_with_layout_punctuation_activate_keep_and_prefer() {
+        use lng_core::personal::RecordOutcome;
+        let dir = Direction::ToRu;
+        let day = 31;
+        let surface = test_surface(7);
+        let ctx = "Я хочу сказать ";
+        let bucket = bucket_for_context(ctx);
+        for (corrected, reverse_raw) in [
+            ("спасибо", "cgfcb,j"),
+            ("люблю", "k.,k."),
+            ("приветю", "ghbdtn."),
+            ("пока", "gjrf"),
+            ("да", "lf"),
+        ] {
+            let snap = capture_snapshot(&request(surface, ctx, "ye", "ну")).unwrap();
+            let mut store = PersonalStore::new(PersonalKey::new([0x20; 16]));
+            let mut next = Some(1u32);
+            for round in 0..2usize {
+                let mut s = snap.clone();
+                let verdict = evaluate_feedback(&mut s, &observation(surface, ctx, corrected));
+                assert_eq!(
+                    verdict,
+                    FeedbackVerdict::Correction {
+                        token: corrected.to_string()
+                    }
+                );
+                let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+                assert!(outcome.recorded());
+                assert_eq!(
+                    outcome,
+                    FeedbackRecordOutcome::Recorded {
+                        keep: RecordOutcome::Recorded {
+                            weight: round as u16 + 1
+                        },
+                        prefer: Some(RecordOutcome::Recorded {
+                            weight: round as u16 + 1
+                        }),
+                    }
+                );
+                assert_eq!(store.len(), 2);
+                if round == 0 {
+                    assert_eq!(
+                        bias_from_store(&store, dir, "ye", "ну", bucket, day),
+                        None
+                    );
+                    assert_eq!(
+                        bias_from_store(&store, dir, reverse_raw, corrected, bucket, day),
+                        None
+                    );
+                }
+            }
+            assert_eq!(next, Some(5));
+            let keep = bias_from_store(&store, dir, "ye", "ну", bucket, day)
+                .expect("active Keep for original engine output");
+            assert!((-1.2..=-0.8).contains(&keep));
+            let prefer = bias_from_store(&store, dir, reverse_raw, corrected, bucket, day)
+                .expect("active Prefer for corrected candidate");
+            assert!((0.5..=0.8).contains(&prefer));
+            assert_eq!(
+                typed_key_for_candidate(dir, corrected).as_deref(),
+                Some(tk(dir, reverse_raw).as_str())
+            );
+            assert_ne!(tk(dir, reverse_raw), ck(dir, corrected));
+
+            let suppressed = lng_core::decide_context_personal(
+                "ye",
+                dir,
+                ctx,
+                0.0,
+                |candidate| {
+                    bias_from_store(&store, dir, "ye", candidate, bucket, day)
+                },
+            );
+            assert_eq!(suppressed.action, lng_core::Action::Keep);
+            assert_eq!(suppressed.reason, "personal_keep_preference");
+        }
+
+        // Candidate `приветю` reverse-maps to `ghbdtn.`; when the snapshot typed
+        // token is also `ghbdtn.`, Prefer would share the Keep group, so it is
+        // skipped instead of cancelling Keep forever.
+        let coll = capture_snapshot(&request(surface, ctx, "ghbdtn.", "привет.")).unwrap();
+        let mut store = PersonalStore::new(PersonalKey::new([0x21; 16]));
+        let mut next = Some(1u32);
+        for round in 0..2usize {
+            let mut s = coll.clone();
+            let verdict = evaluate_feedback(&mut s, &observation(surface, ctx, "приветю"));
+            assert_eq!(
+                verdict,
+                FeedbackVerdict::Correction {
+                    token: "приветю".to_string()
+                }
+            );
+            let outcome = record_feedback_verdict(&mut store, &coll, &verdict, &mut next, day);
+            assert_eq!(
+                outcome,
+                FeedbackRecordOutcome::Recorded {
+                    keep: RecordOutcome::Recorded {
+                        weight: round as u16 + 1
+                    },
+                    prefer: None,
+                }
+            );
+        }
+        assert_eq!(next, Some(3));
+        assert_eq!(store.len(), 1);
+        let keep = bias_from_store(&store, dir, "ghbdtn.", "привет.", bucket, day)
+            .expect("active Keep for original engine output");
+        assert!((-1.2..=-0.8).contains(&keep));
+        let bias = store.lookup(
+            dir,
+            &tk(dir, "ghbdtn."),
+            &ck(dir, "приветю"),
+            bucket,
+            day,
+        );
+        assert_eq!(bias.kind, BiasKind::Keep);
+        assert!(bias.active);
+
+        // Wrong-script corrections create no unreachable Prefer entry and do
+        // not consume stamps.
+        let mut next = Some(50u32);
+        let before = store.len();
+        let outcome = record_feedback_verdict(
+            &mut store,
+            &coll,
+            &FeedbackVerdict::Correction {
+                token: "hello".to_string(),
+            },
+            &mut next,
+            day,
+        );
+        assert_eq!(outcome, FeedbackRecordOutcome::NoEvidence);
+        assert_eq!(next, Some(50));
+        assert_eq!(store.len(), before);
+        assert_eq!(candidate_key(dir, "hello"), None);
+        assert_eq!(candidate_key(Direction::ToEn, "привет"), None);
+        assert_eq!(typed_key(dir, "привет"), None);
+        assert_eq!(typed_key(Direction::ToEn, "ghbdtn"), None);
+    }
+
+    #[test]
+    fn real_flow_layout_punctuation_tokens_reach_bias_and_engine() {
+        use lng_core::personal::RecordOutcome;
+        let dir = Direction::ToRu;
+        let day = 32;
+        let surface = test_surface(7);
+        let ctx = "Я хочу сказать ";
+        let bucket = bucket_for_context(ctx);
+        for (raw_typed, output, corrected) in [
+            ("to`", "ещё", "уже"),
+            ("k.,k.", "люблю", "обожаю"),
+            ("cgfcb,j", "спасибо", "пожалуйста"),
+            ("ghbdtn.", "привет.", "пока"),
+        ] {
+            let snap = capture_snapshot(&request(surface, ctx, raw_typed, output)).unwrap();
+            assert_eq!(snap.typed, tk(dir, raw_typed));
+            assert_eq!(snap.output, ck(dir, output));
+
+            let mut s = snap.clone();
+            let after_output = format!("{ctx}{output} ");
+            let obs = observation(surface, &after_output, "world");
+            assert_eq!(evaluate_feedback(&mut s, &obs), FeedbackVerdict::NoChange);
+
+            let mut s = snap.clone();
+            let obs = observation(surface, ctx, raw_typed);
+            assert_eq!(evaluate_feedback(&mut s, &obs), FeedbackVerdict::Reversion);
+
+            let mut store = PersonalStore::new(PersonalKey::new([0x22; 16]));
+            let mut next = Some(1u32);
+            for round in 0..2usize {
+                let mut s = snap.clone();
+                let verdict = evaluate_feedback(&mut s, &observation(surface, ctx, corrected));
+                assert_eq!(
+                    verdict,
+                    FeedbackVerdict::Correction {
+                        token: corrected.to_string()
+                    }
+                );
+                let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+                assert!(outcome.recorded());
+                assert_eq!(
+                    outcome,
+                    FeedbackRecordOutcome::Recorded {
+                        keep: RecordOutcome::Recorded {
+                            weight: round as u16 + 1
+                        },
+                        prefer: Some(RecordOutcome::Recorded {
+                            weight: round as u16 + 1
+                        }),
+                    }
+                );
+            }
+            assert_eq!(next, Some(5));
+            assert_eq!(store.len(), 2);
+            let keep_delta = bias_from_store(&store, dir, raw_typed, output, bucket, day)
+                .expect("active Keep bias for original engine output");
+            assert!((-1.2..=-0.8).contains(&keep_delta));
+
+            let correct_key = ck(dir, corrected);
+            let reverse = reverse_raw(dir, corrected);
+            assert_eq!(
+                typed_key_for_candidate(dir, corrected).as_deref(),
+                Some(tk(dir, &reverse).as_str())
+            );
+            let prefer_delta = bias_from_store(&store, dir, &reverse, corrected, bucket, day)
+                .expect("active Prefer bias for corrected candidate");
+            assert!((0.5..=0.8).contains(&prefer_delta));
+
+            // Injectivity: layout-key-distinct typed tokens do not share bias.
+            if raw_typed == "to`" {
+                assert_eq!(
+                    bias_from_store(&store, dir, "to", output, bucket, day),
+                    None
+                );
+            }
+            if raw_typed == "ghbdtn." {
+                assert_eq!(
+                    bias_from_store(&store, dir, "ghbdtn", output, bucket, day),
+                    None
+                );
+            }
+
+            let legacy = lng_core::decide_context(raw_typed, dir, ctx, 0.0);
+            let personalized = lng_core::decide_context_personal(
+                raw_typed,
+                dir,
+                ctx,
+                0.0,
+                |candidate| {
+                    bias_from_store(&store, dir, raw_typed, candidate, bucket, day)
+                },
+            );
+            if legacy.action == lng_core::Action::Replace
+                && f64::from(legacy.features.margin) + keep_delta < 1.5
+            {
+                assert_eq!(personalized.action, lng_core::Action::Keep);
+                assert_eq!(personalized.reason, "personal_keep_preference");
+            } else {
+                assert_same_decision(&personalized, &legacy);
+            }
+
+            let bytes = store.encode().unwrap();
+            assert!(!bytes.windows(raw_typed.len()).any(|w| w == raw_typed.as_bytes()));
+            assert!(!bytes
+                .windows(correct_key.len())
+                .any(|w| w == correct_key.as_bytes()));
+            let debug_snapshot = format!("{:?}", snap);
+            assert!(!debug_snapshot.contains(raw_typed));
+            assert!(!debug_snapshot.contains(output));
+            assert!(!debug_snapshot.contains(corrected));
+            let debug_verdict = format!(
+                "{:?}",
+                FeedbackVerdict::Correction {
+                    token: corrected.to_string()
+                }
+            );
+            assert!(!debug_verdict.contains(corrected));
+        }
+    }
+
+    #[test]
+    fn canonical_key_32_char_limit_and_prefer_skip() {
+        use lng_core::personal::RecordOutcome;
+        let raw31 = "a".repeat(31);
+        let key31 = typed_key(Direction::ToRu, &raw31).unwrap();
+        assert_eq!(key31.chars().count(), 32);
+        assert!(typed_key(Direction::ToRu, &"a".repeat(32)).is_none());
+        let cand32 = "а".repeat(32);
+        assert_eq!(
+            candidate_key(Direction::ToRu, &cand32)
+                .unwrap()
+                .chars()
+                .count(),
+            32
+        );
+        assert!(candidate_key(Direction::ToRu, &"а".repeat(33)).is_none());
+        assert!(typed_key_for_candidate(Direction::ToRu, &cand32).is_none());
+
+        let surface = test_surface(7);
+        assert!(capture_snapshot(&request(
+            surface,
+            "Я хочу сказать ",
+            &"a".repeat(32),
+            "ну"
+        ))
+        .is_none());
+        let long_snap = capture_snapshot(&request(
+            surface,
+            "Я хочу сказать ",
+            &raw31,
+            &cand32,
+        ))
+        .unwrap();
+        assert_eq!(long_snap.typed.chars().count(), 32);
+        assert_eq!(long_snap.output, cand32);
+
+        // 32-char corrected candidate has no distinct in-bounds Prefer key:
+        // Keep is still learned with one stamp and Prefer is skipped.
+        let snap = snapshot();
+        let mut store = PersonalStore::new(PersonalKey::new([0x23; 16]));
+        let mut next = Some(1u32);
+        let verdict = FeedbackVerdict::Correction {
+            token: cand32.clone(),
+        };
+        let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, 33);
+        assert_eq!(
+            outcome,
+            FeedbackRecordOutcome::Recorded {
+                keep: RecordOutcome::Recorded { weight: 1 },
+                prefer: None,
+            }
+        );
+        assert_eq!(next, Some(2));
+        assert_eq!(store.len(), 1);
+        let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, 33);
+        assert_eq!(
+            outcome,
+            FeedbackRecordOutcome::Recorded {
+                keep: RecordOutcome::Recorded { weight: 2 },
+                prefer: None,
+            }
+        );
+        assert_eq!(next, Some(3));
+        assert_eq!(store.len(), 1);
+        assert!(bias_from_store(
+            &store,
+            Direction::ToRu,
+            "ghbdtn",
+            "привет",
+            ContextBucket::En,
+            33
+        )
+        .is_some());
+
+        let mut next = Some(9u32);
+        let before = store.len();
+        let outcome = record_feedback_verdict(
+            &mut store,
+            &snap,
+            &FeedbackVerdict::Correction {
+                token: "а".repeat(33),
+            },
+            &mut next,
+            33,
+        );
+        assert_eq!(outcome, FeedbackRecordOutcome::NoEvidence);
+        assert_eq!(next, Some(9));
+        assert_eq!(store.len(), before);
+    }
+
+
+    #[test]
+    fn sentence_suffix_tokens_capture_learn_and_drive_engine() {
+        use lng_core::personal::RecordOutcome;
+        use std::cell::Cell;
+        let dir = Direction::ToRu;
+        let day = 34;
+        let ru = "Я хочу сказать ";
+        let bucket = bucket_for_context(ru);
+        let surface = test_surface(7);
+
+        for suffix in ["!", "?", "…", "—"] {
+            let raw = format!("ghbdtn{suffix}");
+            let legacy = lng_core::decide_context(&raw, dir, ru, 0.0);
+            assert_eq!(legacy.action, lng_core::Action::Replace, "{raw}");
+            assert!(legacy.output.starts_with("привет"), "{raw}: {}", legacy.output);
+
+            let snap = capture_snapshot(&request(surface, ru, &raw, &legacy.output)).unwrap();
+            assert_eq!(snap.typed, tk(dir, "ghbdtn"));
+            assert_eq!(snap.output, "привет");
+
+            let mut s = snap.clone();
+            let after_output = format!("{ru}{} ", legacy.output);
+            let obs = observation(surface, &after_output, "world");
+            assert_eq!(evaluate_feedback(&mut s, &obs), FeedbackVerdict::NoChange);
+
+            // Reversion to the sentence-suffixed typed token learns Keep.
+            let mut store = PersonalStore::new(PersonalKey::new([0x24; 16]));
+            let mut next = Some(1u32);
+            for round in 0..2usize {
+                let mut obs_snap = snap.clone();
+                let verdict = evaluate_feedback(&mut obs_snap, &observation(surface, ru, &raw));
+                assert_eq!(verdict, FeedbackVerdict::Reversion, "{raw}");
+                let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+                assert_eq!(
+                    outcome,
+                    FeedbackRecordOutcome::Recorded {
+                        keep: RecordOutcome::Recorded {
+                            weight: round as u16 + 1
+                        },
+                        prefer: None,
+                    }
+                );
+            }
+            assert_eq!(next, Some(3));
+            assert_eq!(store.len(), 1);
+            let keep = bias_from_store(&store, dir, &raw, &legacy.output, bucket, day)
+                .expect("active Keep for suffixed token");
+            assert!((-1.2..=-0.8).contains(&keep));
+
+            // Correction to a different output records Keep + Prefer.
+            let mut store = PersonalStore::new(PersonalKey::new([0x25; 16]));
+            let mut next = Some(1u32);
+            for round in 0..2usize {
+                let mut obs_snap = snap.clone();
+                let verdict = evaluate_feedback(&mut obs_snap, &observation(surface, ru, "пока!"));
+                assert_eq!(
+                    verdict,
+                    FeedbackVerdict::Correction {
+                        token: "пока".to_string()
+                    }
+                );
+                let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+                assert_eq!(
+                    outcome,
+                    FeedbackRecordOutcome::Recorded {
+                        keep: RecordOutcome::Recorded {
+                            weight: round as u16 + 1
+                        },
+                        prefer: Some(RecordOutcome::Recorded {
+                            weight: round as u16 + 1
+                        }),
+                    }
+                );
+            }
+            assert_eq!(next, Some(5));
+            assert_eq!(store.len(), 2);
+            assert!(bias_from_store(&store, dir, &raw, &legacy.output, bucket, day).is_some());
+            assert!(bias_from_store(&store, dir, "gjrf", "пока", bucket, day).is_some());
+
+            let calls = Cell::new(0usize);
+            let personalized =
+                lng_core::decide_context_personal(&raw, dir, ru, 0.0, |candidate| {
+                    calls.set(calls.get() + 1);
+                    bias_from_store(&store, dir, &raw, candidate, bucket, day)
+                });
+            assert!(calls.get() > 0, "{raw}");
+            // High-margin ghbdtn conversion stays legacy even with active Keep.
+            assert_same_decision(&personalized, &legacy);
+        }
+
+        // Marginal engine token with non-layout suffix: active Keep suppresses
+        // the replacement through the real callback path.
+        for suffix in ["!", "?", "…", "—"] {
+            let raw = format!("ye{suffix}");
+            let legacy = lng_core::decide_context(&raw, dir, ru, 0.0);
+            assert_eq!(legacy.action, lng_core::Action::Replace, "{raw}");
+            let snap = capture_snapshot(&request(surface, ru, &raw, &legacy.output)).unwrap();
+            assert_eq!(snap.typed, tk(dir, "ye"));
+            assert_eq!(snap.output, "ну");
+            let mut store = PersonalStore::new(PersonalKey::new([0x26; 16]));
+            let mut next = Some(1u32);
+            for _ in 0..2 {
+                let mut obs_snap = snap.clone();
+                let verdict = evaluate_feedback(&mut obs_snap, &observation(surface, ru, &raw));
+                assert_eq!(verdict, FeedbackVerdict::Reversion);
+                let outcome = record_feedback_verdict(&mut store, &snap, &verdict, &mut next, day);
+                assert!(outcome.recorded());
+            }
+            let suppressed =
+                lng_core::decide_context_personal(&raw, dir, ru, 0.0, |candidate| {
+                    bias_from_store(&store, dir, &raw, candidate, bucket, day)
+                });
+            assert_eq!(suppressed.action, lng_core::Action::Keep, "{raw}");
+            assert_eq!(suppressed.reason, "personal_keep_preference");
+            assert_eq!(suppressed.output, raw);
+        }
+
+        // Layout punctuation keys remain distinct and learnable.
+        assert_ne!(tk(Direction::ToRu, "to`"), tk(Direction::ToRu, "to"));
+        assert_ne!(tk(Direction::ToRu, "ghbdtn;"), tk(Direction::ToRu, "ghbdtn"));
+        assert_ne!(tk(Direction::ToRu, "ghbdtn."), tk(Direction::ToRu, "ghbdtn"));
+        let semi = capture_snapshot(&request(surface, "I know ", "ghbdtn;", "приветж")).unwrap();
+        assert_eq!(semi.typed, tk(Direction::ToRu, "ghbdtn;"));
+        assert_eq!(semi.output, "приветж");
+        let mut s = semi.clone();
+        let obs = observation(surface, "I know ", "ghbdtn;");
+        assert_eq!(evaluate_feedback(&mut s, &obs), FeedbackVerdict::Reversion);
+    }
+
 }

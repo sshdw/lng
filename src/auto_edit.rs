@@ -526,7 +526,19 @@ fn corrected_word(
         return None;
     }
     let width = word.encode_utf16().count();
-    let out = correction::correction_context(word, dir, context_before, prior)?;
+    // Read the effective preference once per correction; this also refreshes
+    // the host's cached lookup gate so per-candidate bias_for calls do no
+    // registry I/O and only briefly lock the in-memory store.
+    let learning_enabled = crate::personal_host::learning_effective();
+    let out = if learning_enabled {
+        // Coarse context bucket only; raw context is never stored or logged.
+        let bucket = crate::personal_host::bucket_for_context(context_before);
+        lng_core::correction_context_personal(word, dir, context_before, prior, |candidate| {
+            crate::personal_host::bias_for(dir, word, candidate, bucket)
+        })?
+    } else {
+        correction::correction_context(word, dir, context_before, prior)?
+    };
     (out.encode_utf16().count() == width).then_some(out)
 }
 
@@ -1553,6 +1565,27 @@ mod tests {
         assert!(!bounded_read_ok(1, false, true, 0));
         assert!(bounded_read_ok(2, false, true, 0));
     }
+    #[test]
+    fn corrected_word_without_active_personal_bias_matches_legacy() {
+        use correction::Direction::*;
+        for (ctx, word, dir, prior) in [
+            ("Я хочу сказать ", "ghbdtn", ToRu, 0.0),
+            ("", "deps", ToRu, 0.0),
+            ("Я хочу сказать ", "ye", ToRu, 0.0),
+            ("I want ", "руддщ", ToEn, 0.0),
+            ("const ", "ghbdtn", ToRu, 0.0),
+        ] {
+            assert_eq!(
+                corrected_word(ctx, word, dir, prior),
+                correction::correction_context(word, dir, ctx, prior),
+                "{word:?} {ctx:?}"
+            );
+        }
+        // Width preservation still filters any replacement.
+        assert_eq!(corrected_word("Я хочу сказать ", "ghbdtn", ToRu, 0.0).as_deref(), Some("привет"));
+        assert_eq!(corrected_word("", "deps", ToRu, 0.0), None);
+    }
+
     #[test]
     fn output_utf16_length_equals_count() {
         use correction::Direction::*;

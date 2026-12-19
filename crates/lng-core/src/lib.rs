@@ -18,10 +18,13 @@ pub mod typo;
 pub mod v81;
 
 pub use decision::{
-    decide, decide_context, decide_prefix, decide_with_info, Action, Decision, DecisionFeatures,
-    Trigger,
+    decide, decide_context, decide_context_personal, decide_prefix, decide_prefix_personal,
+    decide_with_info, Action, Decision, DecisionFeatures, Trigger,
 };
-pub use engine::{correction, correction_context, decide_with_context, Run, Session};
+pub use engine::{
+    correction, correction_context, correction_context_personal, decide_with_context, Run,
+    Session,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {

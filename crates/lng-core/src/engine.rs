@@ -6,6 +6,7 @@ use crate::decision::{self, Action, Decision, DecisionFeatures, Trigger};
 use crate::guard;
 use crate::kazakh;
 use crate::layout::{self, Mapping};
+use crate::personal::{KEEP_LOG10_CAP, PREFER_LOG10_CAP};
 use crate::score::{self, Analysis};
 use crate::tables;
 use crate::translit;
@@ -97,6 +98,77 @@ const PUNCT_SHORT_STRONG_FLOOR: f64 = -5.8;
 const LAYOUT_ALONE_ALT_AVG: f64 = -2.3;
 const LAYOUT_ALONE_SRC_AVG: f64 = -3.0;
 const LAYOUT_ALONE_DIFF: f64 = 1.4;
+/// Personalization is layered after every hard guard. A negative (Keep) delta
+/// may suppress a marginal conversion only when the adjusted whole-word
+/// margin falls below this defensible floor; clear high-margin conversions
+/// remain untouched.
+const PERSONAL_KEEP_MIN_MARGIN: f64 = 1.5;
+
+/// Mode used by the engine to consult optional active personalization bias.
+/// Legacy entry points use `Disabled` so they never invoke a callback and keep
+/// their original arithmetic byte-for-byte.
+#[derive(Clone, Copy)]
+enum PersonalMode<'a> {
+    Disabled,
+    Bias(&'a dyn Fn(&str) -> Option<f64>),
+}
+
+impl PersonalMode<'_> {
+    fn is_disabled(self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    fn clamp_delta(raw: Option<f64>) -> f64 {
+        match raw {
+            Some(delta) if delta.is_finite() => {
+                delta.clamp(KEEP_LOG10_CAP, PREFER_LOG10_CAP)
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn delta(self, candidate: &str) -> f64 {
+        match self {
+            Self::Disabled => 0.0,
+            Self::Bias(bias) => Self::clamp_delta(bias(candidate)),
+        }
+    }
+}
+
+/// Ask personalization about a mapping's proposed output. The common
+/// suffix-free case borrows the already-built cased target, so a callback
+/// returning `None` performs no extra output allocation.
+fn personal_candidate_delta(personal: PersonalMode<'_>, m: &Mapping) -> f64 {
+    match personal {
+        PersonalMode::Disabled => 0.0,
+        PersonalMode::Bias(bias) => {
+            if m.suffix.is_empty() {
+                PersonalMode::clamp_delta(bias(&m.cased_alt))
+            } else {
+                let candidate = m.cased_alt.clone() + &m.suffix;
+                PersonalMode::clamp_delta(bias(&candidate))
+            }
+        }
+    }
+}
+
+/// Records whether a negative personal bias suppressed an otherwise accepted
+/// marginal candidate so the final Keep decision can explain the influence.
+#[derive(Default)]
+struct PersonalTrace {
+    suppressed: Option<f64>,
+}
+
+impl PersonalTrace {
+    fn suppress(&mut self, delta: f64) {
+        if delta < 0.0 {
+            self.suppressed = Some(match self.suppressed {
+                Some(current) => current.min(delta),
+                None => delta,
+            });
+        }
+    }
+}
 fn has_structural_punct(raw: &str) -> bool {
     let chars: Vec<char> = raw.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
@@ -475,6 +547,7 @@ fn decision_features(
     current_support: f64,
     margin: f64,
     typo_corrected: bool,
+    personal_bias: f64,
 ) -> DecisionFeatures {
     DecisionFeatures {
         support: support as f32,
@@ -485,9 +558,11 @@ fn decision_features(
         length: n,
         source: dir.source(),
         target: dir.target(),
+        personal_bias_applied: personal_bias as f32,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn accepted(
     output: String,
     rank: (u8, u8, i64, i64, i64),
@@ -499,12 +574,19 @@ fn accepted(
     current_support: f64,
     margin: f64,
     typo_corrected: bool,
+    personal_bias: f64,
 ) -> Accepted {
     Accepted {
         output,
         rank,
         reason,
-        confidence: decision::replace_confidence(support, current_support, margin, typo_corrected),
+        confidence: decision::replace_confidence_biased(
+            support,
+            current_support,
+            margin,
+            typo_corrected,
+            personal_bias,
+        ),
         features: decision_features(
             dir,
             n,
@@ -513,6 +595,7 @@ fn accepted(
             current_support,
             margin,
             typo_corrected,
+            personal_bias,
         ),
     }
 }
@@ -625,6 +708,7 @@ fn maybe_typo(
         current_support,
         gain,
         true,
+        0.0,
     ))
 }
 
@@ -704,12 +788,51 @@ fn translit_blocked(m: &Mapping, dir: Direction) -> bool {
     false
 }
 
+/// Apply bounded personalization to a typo candidate that already passed
+/// every hard typo/safety guard. Negative (Keep) bias can suppress only a
+/// marginal typo gain; positive (Prefer) bias adjusts bounded confidence and
+/// the final rank margin component.
+fn personalize_typo(
+    mut typo: Accepted,
+    personal: PersonalMode<'_>,
+    trace: &mut PersonalTrace,
+) -> Option<Accepted> {
+    if personal.is_disabled() {
+        return Some(typo);
+    }
+    let delta = personal.delta(&typo.output);
+    if delta == 0.0 {
+        return Some(typo);
+    }
+    let margin = f64::from(typo.features.margin);
+    if delta < 0.0 {
+        if margin + delta < PERSONAL_KEEP_MIN_MARGIN {
+            trace.suppress(delta);
+            return None;
+        }
+        // Clear typo gain: negative Keep has no effect on an unmarginal edit.
+        return Some(typo);
+    }
+    typo.features.personal_bias_applied = delta as f32;
+    typo.confidence = decision::replace_confidence_biased(
+        f64::from(typo.features.support),
+        f64::from(typo.features.current_support),
+        margin,
+        true,
+        delta,
+    );
+    typo.rank.4 = margin_bucket(margin + delta);
+    Some(typo)
+}
+
 fn evaluate(
     m: &Mapping,
     dir: Direction,
     info: &ContextInfo,
     session_prior: f32,
     tech_cue: bool,
+    personal: PersonalMode<'_>,
+    trace: &mut PersonalTrace,
 ) -> Option<Accepted> {
     let (raw, raw_steps): (Analysis, usize) = source_analysis(&m.raw, dir.source(), m.punct_keys);
     let alt: Analysis = analyze_target(dir.target(), &m.alt);
@@ -926,6 +1049,9 @@ fn evaluate(
                 return None;
             }
         }
+        let mut personal_delta = 0.0;
+        let mut personal_queried = false;
+        let mut personal_rescued = false;
         if raw.known {
             // Ambiguous collision: both forms are valid words. Strong current
             // target-language context overrides asymmetric source protection;
@@ -947,18 +1073,39 @@ fn evaluate(
                     && info.current_confidence >= COLLISION_STRONG_MIN_CONFIDENCE
                     && current_support >= COLLISION_STRONG_TARGET_CTX;
                 let enough_ctx = strong_current_ctx || support >= COLLISION_TARGET_CTX;
-                let freq_ok = alt.score >= raw.score - COLLISION_FREQ_DEFICIT || strong_current_ctx;
                 let raw_common = raw.score >= COLLISION_COMMON_SOURCE_SCORE;
                 let source_protected =
                     raw.score >= alt.score || (dir == Direction::ToEn && raw_common && n <= 3);
                 if !strong_current_ctx && source_protected {
                     return None;
                 }
-                if !(enough_ctx && freq_ok) {
-                    return None;
-                }
                 if dir == Direction::ToEn && n <= 2 && alt.score < -4.5 && !strong_current_ctx {
                     return None;
+                }
+                // Personal bias applies only after the hard collision guards
+                // above, and only to the frequency margin of an accepted
+                // precursor (never to source protection or context absence).
+                // Positive Prefer may rescue a marginal collision; negative
+                // Keep never weakens legacy acceptance here (the bounded
+                // margin floor below decides whether a legacy conversion is
+                // marginal enough to veto).
+                let legacy_freq_ok = alt.score >= raw.score - COLLISION_FREQ_DEFICIT
+                    || strong_current_ctx;
+                let mut eff_freq_ok = legacy_freq_ok;
+                if !personal.is_disabled() {
+                    personal_delta = personal_candidate_delta(personal, m);
+                    personal_queried = true;
+                    if personal_delta > 0.0 {
+                        eff_freq_ok = (alt.score + personal_delta)
+                            >= raw.score - COLLISION_FREQ_DEFICIT
+                            || strong_current_ctx;
+                    }
+                }
+                if !(enough_ctx && eff_freq_ok) {
+                    return None;
+                }
+                if personal_delta > 0.0 && eff_freq_ok && !legacy_freq_ok {
+                    personal_rescued = true;
                 }
             }
         } else {
@@ -1025,22 +1172,53 @@ fn evaluate(
             if !punct_exact {
                 if n == 1 {
                     return None;
-                } else if n == 2 {
-                    let ctx_ok = support >= LEN2_TARGET_CTX && margin >= 0.5;
-                    let no_ctx = info.confidence < 0.4 && margin >= LEN2_NO_CTX_MARGIN;
-                    let implausible = margin >= 3.5 && support >= -0.35;
-                    let ctx_override = strong_target && margin >= -2.5;
-                    if !(ctx_ok || no_ctx || implausible || ctx_override) {
+                }
+                // Target known words below the floor are usually rare corpus
+                // entries or slang; keep them if strong context/margin supports it.
+                if alt.score < UNKNOWN_ALT_FLOOR && support < 0.45 {
+                    return None;
+                }
+                if !personal.is_disabled() {
+                    personal_delta = personal_candidate_delta(personal, m);
+                    personal_queried = true;
+                }
+                // Only positive Prefer may relax a legacy-rejected marginal
+                // threshold. Negative Keep never rejects at these gates; a
+                // legacy conversion is suppressed below only when its adjusted
+                // margin falls under PERSONAL_KEEP_MIN_MARGIN.
+                let eff_margin = if personal_delta > 0.0 {
+                    margin + personal_delta
+                } else {
+                    margin
+                };
+                if n == 2 {
+                    let passes = |candidate_margin: f64| {
+                        let ctx_ok = support >= LEN2_TARGET_CTX && candidate_margin >= 0.5;
+                        let no_ctx =
+                            info.confidence < 0.4 && candidate_margin >= LEN2_NO_CTX_MARGIN;
+                        let implausible = candidate_margin >= 3.5 && support >= -0.35;
+                        let ctx_override = strong_target && candidate_margin >= -2.5;
+                        ctx_ok || no_ctx || implausible || ctx_override
+                    };
+                    if !passes(eff_margin) {
                         return None;
                     }
+                    if personal_delta > 0.0 && !passes(margin) {
+                        personal_rescued = true;
+                    }
                 } else if n == 3 {
-                    let ok = (margin >= LEN3_MARGIN && support >= -0.15)
-                        || (margin >= LEN3_STRONG_MARGIN && support >= -0.6)
-                        || (margin >= 8.0 && support >= -0.9)
-                        || (support >= LEN3_CTX_SUPPORT && margin >= LEN3_CTX_MARGIN)
-                        || (strong_target && margin >= -2.5);
-                    if !ok {
+                    let passes = |candidate_margin: f64| {
+                        (candidate_margin >= LEN3_MARGIN && support >= -0.15)
+                            || (candidate_margin >= LEN3_STRONG_MARGIN && support >= -0.6)
+                            || (candidate_margin >= 8.0 && support >= -0.9)
+                            || (support >= LEN3_CTX_SUPPORT && candidate_margin >= LEN3_CTX_MARGIN)
+                            || (strong_target && candidate_margin >= -2.5)
+                    };
+                    if !passes(eff_margin) {
                         return None;
+                    }
+                    if personal_delta > 0.0 && !passes(margin) {
+                        personal_rescued = true;
                     }
                 } else {
                     let need = match n {
@@ -1048,19 +1226,34 @@ fn evaluate(
                         5 => KNOWN_MARGIN_5,
                         _ => KNOWN_MARGIN_6,
                     };
-                    if margin < need && !(strong_target && margin >= -2.5) {
+                    let passes = |candidate_margin: f64| {
+                        (candidate_margin >= need || (strong_target && candidate_margin >= -2.5))
+                            && !(support < -0.55 && candidate_margin < need + 2.0)
+                    };
+                    if !passes(eff_margin) {
                         return None;
                     }
-                    if support < -0.55 && margin < need + 2.0 {
-                        return None;
+                    if personal_delta > 0.0 && !passes(margin) {
+                        personal_rescued = true;
                     }
                 }
-                // Target known words below the floor are usually rare corpus
-                // entries or slang; keep them if strong context/margin supports it.
-                if alt.score < UNKNOWN_ALT_FLOOR && support < 0.45 {
-                    return None;
-                }
+            } else if !personal.is_disabled() {
+                personal_delta = personal_candidate_delta(personal, m);
+                personal_queried = true;
             }
+        }
+        if !personal_queried && !personal.is_disabled() {
+            personal_delta = personal_candidate_delta(personal, m);
+        }
+        // Negative (Keep) bias can veto only a marginal accepted conversion
+        // whose adjusted margin falls below the bounded floor. High-margin
+        // conversions are unchanged legacy decisions (bias ignored entirely).
+        if personal_delta < 0.0 {
+            if margin + personal_delta < PERSONAL_KEEP_MIN_MARGIN {
+                trace.suppress(personal_delta);
+                return None;
+            }
+            personal_delta = 0.0;
         }
         let tier = if alt.exact { 4 } else { 3 };
         let mut quality = if alt.known {
@@ -1081,14 +1274,19 @@ fn evaluate(
         let suffix_chars = m.suffix.chars().count();
         let suffix_class =
             u8::from(!(suffix_chars >= 2 && m.suffix.chars().any(|c| matches!(c, '.' | ','))));
+        let rank_margin = if personal_delta == 0.0 {
+            margin
+        } else {
+            margin + personal_delta
+        };
         let rank = (
             tier,
             suffix_class,
             quality,
             -(suffix_chars as i64),
-            margin_bucket(margin),
+            margin_bucket(rank_margin),
         );
-        let literal = accepted(
+        let mut literal = accepted(
             m.cased_alt.clone() + &m.suffix,
             rank,
             if m.punct_keys {
@@ -1105,10 +1303,14 @@ fn evaluate(
             current_support,
             margin,
             false,
+            personal_delta,
         );
+        if personal_rescued {
+            literal.reason = "personal_prefer_rescued";
+        }
         if let Some(typo) = typo_candidate {
             if typo.rank > literal.rank {
-                return Some(typo);
+                return personalize_typo(typo, personal, trace);
             }
         }
         return Some(literal);
@@ -1141,7 +1343,7 @@ fn evaluate(
     // a clear known-target correction wins, but only under strong current
     // target-language evidence verified inside `maybe_typo`.
     if let Some(typo) = typo_candidate {
-        return Some(typo);
+        return personalize_typo(typo, personal, trace);
     }
     // Short Cyrillic unknowns that still look moderately plausible under the
     // Russian trigram model look like abbreviations (e.g. Огрн/Инн/огрн) and
@@ -1163,6 +1365,14 @@ fn evaluate(
     let alt_avg = alt_model / alt_steps;
     let raw_avg = raw_model / raw_steps;
     let diff_avg = alt_avg - raw_avg;
+    if raw_avg > UNKNOWN_SRC_AVG_CEIL {
+        return None;
+    }
+    // Unknown-target trigram/floor acceptance is intentionally closed to
+    // personalization: a positive delta must never rescue a nonword that
+    // failed legacy structural/layout/trigram/unknown-target floors, and a
+    // negative delta must not suppress an accepted layout-alone conversion.
+    // Callback is not consulted on this branch.
     let certain_layout_alone = !m.punct_keys
         && raw_avg <= LAYOUT_ALONE_SRC_AVG
         && alt_avg >= LAYOUT_ALONE_ALT_AVG
@@ -1182,10 +1392,7 @@ fn evaluate(
         }
         // Deeply implausible source gibberish with a much better target and
         // strong current target-language context may be a rare/unknown word.
-        if alt_avg < UNKNOWN_LOWER_DEEP_AVG_FLOOR
-            && diff_avg >= 1.0
-            && raw_avg <= -3.0
-        {
+        if alt_avg < UNKNOWN_LOWER_DEEP_AVG_FLOOR && diff_avg >= 1.0 && raw_avg <= -3.0 {
             floor = floor.min(-3.4);
         }
     }
@@ -1193,9 +1400,6 @@ fn evaluate(
         floor = floor.min(LAYOUT_ALONE_ALT_AVG);
     }
     if alt_avg < floor {
-        return None;
-    }
-    if raw_avg > UNKNOWN_SRC_AVG_CEIL {
         return None;
     }
     let need_avg = match n {
@@ -1248,6 +1452,7 @@ fn evaluate(
         current_support,
         margin,
         false,
+        0.0,
     ))
 }
 
@@ -1299,10 +1504,20 @@ fn best_mapped(
     info: &ContextInfo,
     session_prior: f32,
     tech_cue: bool,
+    personal: PersonalMode<'_>,
+    trace: &mut PersonalTrace,
 ) -> Option<Accepted> {
     let mut best: Option<Accepted> = None;
     for m in token_candidates(token, dir) {
-        if let Some(a) = evaluate(&m, dir, info, session_prior, tech_cue) {
+        if let Some(a) = evaluate(
+            &m,
+            dir,
+            info,
+            session_prior,
+            tech_cue,
+            personal,
+            trace,
+        ) {
             if best.as_ref().is_none_or(|b| a.rank > b.rank) {
                 best = Some(a);
             }
@@ -1318,6 +1533,7 @@ fn decide_parts(
     info: &ContextInfo,
     session_prior: f32,
     trigger: Trigger,
+    personal: PersonalMode<'_>,
 ) -> Decision {
     let support = effective_support(info, session_prior, dir);
     let current_support = current_evidence_support(info, dir);
@@ -1330,6 +1546,7 @@ fn decide_parts(
         length: token.chars().count(),
         source: dir.source(),
         target: dir.target(),
+        personal_bias_applied: 0.0,
     };
     let keep = |reason: &'static str, guarded: bool, features: DecisionFeatures| Decision {
         action: Action::Keep,
@@ -1388,7 +1605,16 @@ fn decide_parts(
     }
     let tech_cue =
         context_before.is_some_and(guard::technical_domain_cue) || info.technical_domain_cue;
-    match best_mapped(token, dir, info, session_prior, tech_cue) {
+    let mut trace = PersonalTrace::default();
+    match best_mapped(
+        token,
+        dir,
+        info,
+        session_prior,
+        tech_cue,
+        personal,
+        &mut trace,
+    ) {
         Some(a) => Decision {
             action: Action::Replace,
             output: a.output,
@@ -1397,7 +1623,22 @@ fn decide_parts(
             reason: a.reason,
             features: a.features,
         },
-        None => keep("no_confident_correction", false, base_features),
+        None => {
+            if let Some(delta) = trace.suppressed {
+                let mut features = base_features;
+                features.personal_bias_applied = delta as f32;
+                Decision {
+                    action: Action::Keep,
+                    output: token.to_string(),
+                    confidence: decision::keep_confidence_biased(false, support, delta),
+                    trigger,
+                    reason: "personal_keep_preference",
+                    features,
+                }
+            } else {
+                keep("no_confident_correction", false, base_features)
+            }
+        }
     }
 }
 
@@ -1415,6 +1656,26 @@ pub(crate) fn decide_context_impl(
         &info,
         session_prior,
         Trigger::Boundary,
+        PersonalMode::Disabled,
+    )
+}
+
+pub(crate) fn decide_context_personal_impl(
+    token: &str,
+    dir: Direction,
+    context_before: &str,
+    session_prior: f32,
+    bias: &dyn Fn(&str) -> Option<f64>,
+) -> Decision {
+    let info = context::analyze_context(context_before);
+    decide_parts(
+        token,
+        dir,
+        Some(context_before),
+        &info,
+        session_prior,
+        Trigger::Boundary,
+        PersonalMode::Bias(bias),
     )
 }
 
@@ -1424,7 +1685,15 @@ pub(crate) fn decide_with_info_impl(
     info: &ContextInfo,
     session_prior: f32,
 ) -> Decision {
-    decide_parts(token, dir, None, info, session_prior, Trigger::Boundary)
+    decide_parts(
+        token,
+        dir,
+        None,
+        info,
+        session_prior,
+        Trigger::Boundary,
+        PersonalMode::Disabled,
+    )
 }
 
 /// Decide whether `token` (the typed word, optionally carrying trailing
@@ -1436,6 +1705,25 @@ pub fn correction_context(
     session_prior: f32,
 ) -> Option<String> {
     decide_context_impl(token, dir, context_before, session_prior)
+        .replacement()
+        .map(str::to_string)
+}
+
+/// Convenience adapter around [`crate::decide_context_personal`] returning only
+/// the replacement output. The callback is consulted only for candidates that
+/// passed every hard guard; `None` from the callback leaves decisions
+/// byte-identical to [`correction_context`].
+pub fn correction_context_personal<F>(
+    token: &str,
+    dir: Direction,
+    context_before: &str,
+    session_prior: f32,
+    bias: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<f64>,
+{
+    decide_context_personal_impl(token, dir, context_before, session_prior, &bias)
         .replacement()
         .map(str::to_string)
 }

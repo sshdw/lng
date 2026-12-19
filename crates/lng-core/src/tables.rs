@@ -126,6 +126,72 @@ impl TrigramModel {
         }
     }
 
+    /// Minimum conditional trigram log10 probability over all transitions
+    /// (including start/end sentinels). Useful for rejecting mapped pseudo-words
+    /// with an impossible local trigram even when the average looks plausible.
+    pub fn min_step_logp(&self, word: &str) -> Option<f64> {
+        let r = self.radix;
+        let table = &self.data[5..];
+        let mut prev2 = 0usize;
+        let mut prev1 = 0usize;
+        let mut any = false;
+        let mut min = f64::INFINITY;
+        let mut step = |cur: usize, min: &mut f64| -> Option<()> {
+            let k = (prev2 * r + prev1) * r + cur;
+            let q = *table.get(k)?;
+            let lp = TRI_LOGP_MIN + f64::from(q) * (-TRI_LOGP_MIN) / 255.0;
+            if lp < *min {
+                *min = lp;
+            }
+            prev2 = prev1;
+            prev1 = cur;
+            Some(())
+        };
+        for c in word.chars() {
+            let idx = self.index(c)?;
+            any = true;
+            step(idx, &mut min)?;
+        }
+        if !any {
+            return None;
+        }
+        step(0, &mut min)?;
+        Some(min)
+    }
+
+    /// Minimum conditional trigram log10 probability over boundary trigrams:
+    /// the first two generated steps (start, start→c1, c1→c2) and the last
+    /// two steps (c_{n-2}→c_{n-1}→c_n, c_{n-1}→c_n→end).
+    pub fn min_boundary_step_logp(&self, word: &str) -> Option<f64> {
+        let r = self.radix;
+        let table = &self.data[5..];
+        let mut prev2 = 0usize;
+        let mut prev1 = 0usize;
+        let mut steps = Vec::new();
+        for c in word.chars() {
+            let cur = self.index(c)?;
+            let k = (prev2 * r + prev1) * r + cur;
+            let q = *table.get(k)?;
+            steps.push(TRI_LOGP_MIN + f64::from(q) * (-TRI_LOGP_MIN) / 255.0);
+            prev2 = prev1;
+            prev1 = cur;
+        }
+        if steps.is_empty() {
+            return None;
+        }
+        let k = (prev2 * r + prev1) * r;
+        let q = *table.get(k)?;
+        steps.push(TRI_LOGP_MIN + f64::from(q) * (-TRI_LOGP_MIN) / 255.0);
+        let n = steps.len();
+        let mut min = steps[0];
+        if n >= 2 {
+            min = min.min(steps[1]);
+            min = min.min(steps[n - 1]);
+            min = min.min(steps[n - 2]);
+        }
+        Some(min)
+    }
+
     /// Sum of conditional trigram log10 probabilities for [0,0,chars...,0].
     /// Returns None when the word contains a character outside the alphabet.
     pub fn score(&self, word: &str) -> Option<f64> {

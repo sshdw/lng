@@ -122,3 +122,10 @@ time; no third-party Python packages are required and the tools are not part
 of the running application. tests/make-trigrams.mjs is a legacy build-time
 research script for the v8.1 CC0 tables. The Windows application needs no
 Python, Node, Qt or web runtime.
+
+tools/render_preview/** is an internal offline preview harness: it compiles this
+repository's own src/glass.rs and src/backdrop.rs (and extracts the repository's
+own v8.1 src/glass.rs from git history for comparison) against a minimal stub
+of Windows API imports, using Python 3 standard library only. It adds no
+third-party code, data or assets. The generated PNGs in v9-evidence/ are
+synthetic offline renders, not Windows desktop captures.

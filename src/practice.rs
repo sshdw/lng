@@ -96,6 +96,12 @@ fn replacement(token: &str, corrected: &str) -> Option<[u16; 36]> {
     out[len] = b' ' as u16;
     Some(out)
 }
+/// A token is a word only if it contains at least one alphabetic character;
+/// standalone punctuation, ellipsis, brackets, quotes, or digits are ignored.
+fn token_from_suffix(s: &str) -> Option<&str> {
+    let token = s.strip_suffix(' ')?;
+    token.chars().any(char::is_alphabetic).then_some(token)
+}
 fn boundary(h: HWND, start: usize, end: usize) -> Option<String> {
     if start > 0
         && !suffix(h, start - 1, start)?
@@ -110,7 +116,7 @@ fn boundary(h: HWND, start: usize, end: usize) -> Option<String> {
         }
     }
     let s = suffix(h, start, end)?;
-    s.strip_suffix(' ').map(str::to_owned)
+    token_from_suffix(&s).map(str::to_owned)
 }
 // This HWND is our own plain, unmasked RichEdit. All range operations
 // execute synchronously on its owner thread, outside window callbacks.
@@ -309,6 +315,20 @@ pub fn open() -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn token_extraction_rejects_pure_punctuation() {
+        for text in ["... ", ". ", ", ", "; ", "[] ", "\"' ", "123 ", "__ "] {
+            assert_eq!(token_from_suffix(text), None, "{text:?}");
+        }
+        for text in ["ghbdtn ", "[ghbdtn] ", "\"ghbdtn ", "ghbdtn; ", "cgfcb,j ", "k.,k. "] {
+            assert!(token_from_suffix(text).is_some(), "{text:?}");
+        }
+        assert_eq!(token_from_suffix("ghbdtn"), None);
+        assert_eq!(token_from_suffix("[ghbdtn] "), Some("[ghbdtn]"));
+        assert_eq!(token_from_suffix("cgfcb,j "), Some("cgfcb,j"));
+        assert_eq!(token_from_suffix("k.,k. "), Some("k.,k."));
+        assert_eq!(token_from_suffix("[jhjij "), Some("[jhjij"));
+    }
     #[test]
     fn replacement_fits_buffer_and_preserves_width() {
         let out = replacement("ghbdtn", "привет").unwrap();

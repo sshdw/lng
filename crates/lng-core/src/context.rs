@@ -12,11 +12,33 @@ use crate::Lang;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ContextInfo {
     /// -1.0 = clearly English, +1.0 = clearly Russian, 0.0 = unknown.
+    /// Includes reduced-weight previous-sentence fallback when the current
+    /// sentence fragment has no words yet.
     pub bias: f32,
     /// Weighted amount of language evidence observed.
     pub confidence: f32,
     /// True when a sentence boundary precedes the current sentence.
     pub sentence_reset: bool,
+    /// Evidence from the current sentence only (no previous-sentence fallback
+    /// and no session prior).
+    pub current_bias: f32,
+    pub current_confidence: f32,
+    pub current_words: bool,
+}
+
+/// Tighter threshold for treating an unknown Latin word's physical Russian
+/// flip as Russian context evidence. Wrong-layout prose words like "ghbdtn"
+/// (привет, -4.08) and "rfr" (как, -2.20) pass; rare accidental flips and
+/// acronyms do not.
+const RU_FLIP_FREQUENT_MIN_SCORE: f64 = -5.2;
+
+/// One token extracted from context. `capitalized` lets Latin proper nouns
+/// and unlexiconed loanwords be downweighted instead of dominating a
+/// Cyrillic-dominant sentence.
+#[derive(Clone, Debug)]
+struct ContextWord {
+    text: String,
+    capitalized: bool,
 }
 
 fn flip_word(word: &str, dir: crate::Direction) -> Option<String> {
@@ -31,7 +53,7 @@ fn model_avg(model: Option<f64>, chars: usize) -> Option<f64> {
     model.map(|m| m / (chars as f64 + 1.0))
 }
 
-fn word_evidence(word: &str) -> Option<(f32, f32)> {
+fn word_evidence(word: &str, capitalized: bool) -> Option<(f32, f32)> {
     let chars = word.chars().count();
     if chars == 0 || chars > 32 {
         return None;
@@ -47,6 +69,11 @@ fn word_evidence(word: &str) -> Option<(f32, f32)> {
         3 => 0.8,
         _ => 1.0,
     };
+    // Isolated Latin letters are not language evidence (e.g. "c" must not
+    // score as Russian just because c→с is a known Russian preposition).
+    if has_latin && chars == 1 {
+        return Some((0.0, 0.05));
+    }
     if has_cyr {
         let ru = score::analyze(Lang::Ru, word);
         let flipped = flip_word(word, crate::Direction::ToEn);
@@ -76,8 +103,23 @@ fn word_evidence(word: &str) -> Option<(f32, f32)> {
         let e = (diff / 1.2).clamp(-1.0, 1.0) as f32;
         return Some((e * 0.85, weight));
     }
-    // Latin word
+    // Latin word: known contractions/words keep their lexicon evidence.
     let en = score::analyze(Lang::En, word);
+    if !en.known && word.contains('\'') {
+        if let Some(stem) = word.strip_suffix("'s") {
+            if !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphabetic()) {
+                if score::analyze(Lang::En, stem).known {
+                    return Some((-1.0, weight));
+                }
+                // Unknown possessive name (Kato's, Satoyama's): skip rather
+                // than flipping it into pseudo-Russian.
+                return None;
+            }
+        }
+        // Unlexiconed apostrophe word (not a known contraction): do not let
+        // its Cyrillic flip become positive Russian evidence.
+        return None;
+    }
     let flipped = flip_word(word, crate::Direction::ToRu);
     let ru_alt = flipped.as_deref().map(|f| score::analyze(Lang::Ru, f));
     let ru_flipped_known = ru_alt.as_ref().is_some_and(|a| a.known);
@@ -95,17 +137,34 @@ fn word_evidence(word: &str) -> Option<(f32, f32)> {
         }
         return Some((-1.0, weight));
     }
-    if ru_flipped_known {
-        let alt = ru_alt.unwrap();
-        if alt.score > -6.5 {
-            return Some((0.9, weight));
-        }
-    }
+    // Unlexiconed capitalized Latin names/loanwords are neutral unless their
+    // physical flip is a reasonably frequent known Russian word or clearly
+    // better under the Russian trigram model (which indicates wrong-layout
+    // Russian prose at sentence start, e.g. "Reybrj" -> "Кунико").
     let en_avg = model_avg(en.model, chars).unwrap_or(-5.0);
     let ru_avg = ru_alt
         .as_ref()
         .and_then(|a| model_avg(a.model, chars))
         .unwrap_or(-5.0);
+    if capitalized {
+        if ru_flipped_known {
+            let alt = ru_alt.unwrap();
+            if alt.score >= RU_FLIP_FREQUENT_MIN_SCORE {
+                return Some((0.9, weight));
+            }
+            return Some((0.0, weight * 0.4));
+        }
+        if ru_avg - en_avg >= 1.0 {
+            return Some((0.9, weight));
+        }
+        return Some((0.0, weight * 0.4));
+    }
+    if ru_flipped_known {
+        let alt = ru_alt.unwrap();
+        if alt.score >= RU_FLIP_FREQUENT_MIN_SCORE {
+            return Some((0.9, weight));
+        }
+    }
     if en_avg <= -4.5 && ru_avg <= -4.5 {
         return None;
     }
@@ -134,39 +193,112 @@ fn has_internal_key(chunk: &str) -> bool {
     false
 }
 
-fn context_words(fragment: &str) -> Vec<String> {
+fn is_url_or_path_chunk(chunk: &str) -> bool {
+    let low = chunk.to_lowercase();
+    if low.contains("://")
+        || low.contains('@')
+        || low.contains('/')
+        || low.contains('\\')
+        || low.contains('_')
+        || low.starts_with("www.")
+    {
+        return true;
+    }
+    // Any internal dot with alphanumeric on both sides looks like a domain,
+    // file extension or decimal number, not prose or a wrong-layout word.
+    let chars: Vec<char> = low.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i] == '.'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_alphanumeric()
+            && chars[i + 1].is_alphanumeric()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_possessive_latin(low: &str) -> bool {
+    low.strip_suffix("'s")
+        .is_some_and(|stem| !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+fn context_words(fragment: &str) -> Vec<ContextWord> {
     let mut out = Vec::new();
     for chunk in fragment.split_whitespace() {
+        // Strong URL/email/path markers skip the whole chunk before any
+        // splitting or layout analysis.
+        let raw_low = chunk.to_lowercase();
+        if raw_low.contains("://")
+            || raw_low.contains('@')
+            || raw_low.contains('/')
+            || raw_low.contains('\\')
+            || raw_low.contains('_')
+            || raw_low.starts_with("www.")
+        {
+            continue;
+        }
         let trimmed =
             chunk.trim_matches(|c: char| !(c.is_alphabetic() || CONTEXT_KEY_CHARS.contains(c)));
         if trimmed.is_empty() {
+            continue;
+        }
+        // Skip pure numbers / numeric punctuation chunks.
+        if !trimmed.chars().any(|c| c.is_alphabetic()) {
             continue;
         }
         let low = trimmed.to_lowercase();
         let has_key = low.chars().any(|c| CONTEXT_KEY_CHARS.contains(c));
         let has_latin = low.chars().any(|c| c.is_ascii_alphabetic());
         if has_key && has_latin {
-            let mapped: Option<String> = low
-                .chars()
-                .map(|c| layout::map_char(c, crate::Direction::ToRu))
-                .collect();
-            if let Some(m) = mapped {
-                let m = m.to_lowercase();
-                if m.chars().all(|c| c.is_alphabetic()) {
-                    let a = score::analyze(Lang::Ru, &m);
-                    let chars = m.chars().count();
-                    let avg = model_avg(a.model, chars);
-                    if a.known || (has_internal_key(&low) && avg.is_some_and(|v| v >= -1.75)) {
-                        out.push(m);
-                        continue;
+            // Known English contractions/possessives are kept for the English
+            // word classifier instead of being physically remapped.
+            let en_known = score::analyze(Lang::En, &low).known;
+            if !en_known && !is_possessive_latin(&low) {
+                let mapped: Option<String> = low
+                    .chars()
+                    .map(|c| layout::map_char(c, crate::Direction::ToRu))
+                    .collect();
+                if let Some(m) = mapped {
+                    let m = m.to_lowercase();
+                    if m.chars().all(|c| c.is_alphabetic()) {
+                        let a = score::analyze(Lang::Ru, &m);
+                        let chars = m.chars().count();
+                        let avg = model_avg(a.model, chars);
+                        let url_like = is_url_or_path_chunk(trimmed);
+                        if a.known
+                            || (!url_like
+                                && has_internal_key(&low)
+                                && avg.is_some_and(|v| v >= -1.75))
+                        {
+                            out.push(ContextWord {
+                                text: m,
+                                capitalized: false,
+                            });
+                            continue;
+                        }
                     }
                 }
             }
         }
-        for w in low.split(|c: char| !(c.is_alphabetic() || c == '\'')) {
-            if !w.is_empty() {
-                out.push(w.to_string());
+        // Domain/file chunks (internal dot followed by alphanumeric) are not
+        // language evidence; trailing sentence punctuation like "word." is
+        // still split normally below.
+        if is_url_or_path_chunk(trimmed) {
+            continue;
+        }
+        for w in trimmed.split(|c: char| !(c.is_alphabetic() || c == '\'')) {
+            if w.is_empty() {
+                continue;
             }
+            let lower = w.to_lowercase();
+            let capitalized = w.chars().next().is_some_and(|c| c.is_uppercase());
+            out.push(ContextWord {
+                text: lower,
+                capitalized,
+            });
         }
     }
     out
@@ -189,6 +321,12 @@ fn last_sentence_boundary(s: &str) -> usize {
         let prev_alpha = idx > 0 && chars[idx - 1].1.is_alphabetic();
         let next_alpha = idx + 1 < chars.len() && chars[idx + 1].1.is_alphabetic();
         if prev_alpha && next_alpha {
+            continue;
+        }
+        // Decimal numbers (3.14) are not sentence boundaries.
+        let prev_digit = idx > 0 && chars[idx - 1].1.is_ascii_digit();
+        let next_digit = idx + 1 < chars.len() && chars[idx + 1].1.is_ascii_digit();
+        if prev_digit && next_digit {
             continue;
         }
         // Look at the whitespace-delimited chunk containing this dot.
@@ -235,14 +373,21 @@ fn last_sentence_boundary(s: &str) -> usize {
 
 /// Inspect text already present before the caret.
 pub fn analyze_context(context: &str) -> ContextInfo {
+    // Normalize curly apostrophes without retaining raw text.
+    let normalized = context.replace(['’', '‘'], "'");
+    let context = normalized.as_str();
     // Use the sentence fragment after the last sentence boundary. If it has
     // no complete word yet, fall back to the preceding fragment.
     let tail_start = last_sentence_boundary(context);
     let tail = &context[tail_start..];
-    let mut words: Vec<String> = context_words(tail);
+    let current = context_words(tail);
+    let current_has_words = !current.is_empty();
+    let (cur_num, cur_den) = word_stats(&current, 1.0);
+
     let mut sentence_reset = tail_start > 0;
     let mut used_prev = false;
-    if words.is_empty() && tail_start > 0 {
+    let mut prev_words: Vec<ContextWord> = Vec::new();
+    if current.is_empty() && tail_start > 0 {
         // Token is the first word of a new sentence: look at the previous
         // sentence at reduced weight. Strip the trailing boundary/whitespace
         // characters (including CRLF) before locating that sentence's start.
@@ -251,28 +396,52 @@ pub fn analyze_context(context: &str) -> ContextInfo {
             c.is_whitespace() || matches!(c, '.' | '!' | '?' | '"' | '\'' | '»' | '”' | ')' | ']')
         });
         let prev_tail_start = last_sentence_boundary(prev_text);
-        words = context_words(&prev_text[prev_tail_start..]);
+        prev_words = context_words(&prev_text[prev_tail_start..]);
         sentence_reset = true;
         used_prev = true;
     }
-    // Walk newest first.
-    let mut num = 0.0f32;
-    let mut den = 0.0f32;
-    for (i, w) in words.iter().rev().take(12).enumerate() {
-        let weight = 0.72f32.powi(i as i32) * if used_prev { 0.5 } else { 1.0 };
-        if let Some((ev, ww)) = word_evidence(w) {
-            num += ev * weight * ww;
-            den += weight * ww;
-        }
-    }
+    let (num, den) = if used_prev {
+        word_stats(&prev_words, 0.5)
+    } else {
+        (cur_num, cur_den)
+    };
+    let cur_bias = if cur_den > 0.0001 {
+        (cur_num / cur_den).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let cur_conf = cur_den.min(4.0);
     if den <= 0.0001 {
-        return ContextInfo::default();
+        return ContextInfo {
+            bias: 0.0,
+            confidence: 0.0,
+            sentence_reset,
+            current_bias: cur_bias,
+            current_confidence: cur_conf,
+            current_words: current_has_words,
+        };
     }
     ContextInfo {
         bias: (num / den).clamp(-1.0, 1.0),
         confidence: den.min(4.0),
         sentence_reset,
+        current_bias: cur_bias,
+        current_confidence: cur_conf,
+        current_words: current_has_words,
     }
+}
+
+fn word_stats(words: &[ContextWord], scale: f32) -> (f32, f32) {
+    let mut num = 0.0f32;
+    let mut den = 0.0f32;
+    for (i, w) in words.iter().rev().take(12).enumerate() {
+        let weight = 0.72f32.powi(i as i32) * scale;
+        if let Some((ev, ww)) = word_evidence(&w.text, w.capitalized) {
+            num += ev * weight * ww;
+            den += weight * ww;
+        }
+    }
+    (num, den)
 }
 
 #[cfg(test)]
@@ -326,5 +495,19 @@ mod tests {
         // Internal punctuation keys still map wrong-layout words as a chunk.
         assert!(analyze_context("hf,jnf. ").bias > 0.3);
         assert!(analyze_context("gjcnfhf.cm ").bias > 0.3);
+    }
+
+    #[test]
+    fn h1_url_and_possessive_context() {
+        let url = analyze_context("Открой https://example.com/page ");
+        assert!(url.bias > 0.3, "bias={}", url.bias);
+        let kato = analyze_context("Kato's ");
+        assert!(kato.bias <= 0.0, "bias={}", kato.bias);
+        let satoyama = analyze_context("Satoyama's ");
+        assert!(satoyama.bias <= 0.0, "bias={}", satoyama.bias);
+        let single = analyze_context("c ");
+        assert!(single.bias <= 0.0, "bias={}", single.bias);
+        let curly = analyze_context("I don’t know ");
+        assert!(curly.bias < -0.5, "bias={}", curly.bias);
     }
 }

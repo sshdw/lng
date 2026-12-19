@@ -138,7 +138,9 @@ mod tests {
         s.observe("Я постараюсь не мешать тебе ", "не");
         let p = s.prior();
         assert!(p > 0.3 && p <= 1.0, "prior={p}");
-        assert_eq!(correction_context("vs", ToRu, "", p).as_deref(), Some("мы"));
+        // Only a numeric prior is retained, and it cannot by itself override
+        // absent current-sentence context for an ambiguous short word.
+        assert_eq!(correction_context("vs", ToRu, "", p), None);
     }
     #[test]
     fn protects_valid_words() {

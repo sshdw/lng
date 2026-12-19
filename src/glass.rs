@@ -272,22 +272,14 @@ impl Lens {
         let sigma_capsule_lobe = sig(1.1, 0.90);
         let energy = 1. + 0.35 * velocity.abs().min(1.);
         let backdrop = backdrop.filter(|_| !p.solid && p.refract);
-        // Adaptive terms fade with the frame's retention so that at expiry
-        // (retention 0) the output is identical to the live fallback.
-        let (mean_luma, busy, retention) = match backdrop {
-            Some(frame) => {
-                let r = unit(frame.retention());
-                let st = frame.stats();
-                (
-                    0.5 + (st.mean_luma - 0.5) * r,
-                    busy_level(st.busy) * r,
-                    r,
-                )
-            }
-            None => (0.5, 0.0, 0.0),
-        };
-        let shadow_base = shadow_base(p.dark, busy);
-        let tint_busy = busy;
+        // Per-sample retention fades both transmission and adaptive terms to
+        // the neutral live fallback (retention 0 is byte-identical to None).
+        let stats = backdrop
+            .map(|frame| frame.stats())
+            .unwrap_or(crate::backdrop::FrameStats::NEUTRAL);
+        let base_luma = stats.mean_luma;
+        let base_busy = busy_level(stats.busy);
+        let frame_retention = backdrop.map(|f| unit(f.retention())).unwrap_or(0.);
         let uv = [scale / self.w as f32, scale / self.h as f32];
         for (row, line) in pixels.chunks_exact_mut(4 * self.w).enumerate() {
             let y = (row as f32 + 0.5 - self.pad as f32) * inv - 16.;
@@ -299,13 +291,16 @@ impl Lens {
                 let d = (ox * ox + y * y).sqrt();
                 let edge = 16. - d;
                 let shadow_dist = (ox * ox + (y - 2.) * (y - 2.)).sqrt() - 16.;
-                let shadow = if p.contrast || row + 1 == self.h {
-                    0.
-                } else {
-                    shadow_base * bell(shadow_dist.max(0.) / 5.65)
+                let shadow_for = |busy: f32| {
+                    if p.contrast || row + 1 == self.h {
+                        0.
+                    } else {
+                        shadow_base(p.dark, busy) * bell(shadow_dist.max(0.) / 5.65)
+                    }
                 };
                 let coverage = unit(edge * scale + 0.5);
                 if coverage <= 0. {
+                    let shadow = shadow_for(base_busy * frame_retention);
                     let alpha_byte = (shadow * 255. + 0.5).clamp(0., 255.) as u8;
                     px.copy_from_slice(&[0, 0, 0, alpha_byte]);
                     continue;
@@ -315,8 +310,8 @@ impl Lens {
                 let inner = (dx * dx + y * y).sqrt();
                 let sd = radius - inner;
                 let on = unit(sd * scale + 0.5);
-                let (mut color, mut alpha) = if p.solid {
-                    (p.shell, 1.)
+                let (mut color, mut alpha, busy_px) = if p.solid {
+                    (p.shell, 1., 0.)
                 } else {
                     // Rounded bevel displaces the desktop along the surface
                     // normal. A shallow counter-bend creates an inner caustic.
@@ -324,33 +319,42 @@ impl Lens {
                     let normal = (ox * 0.62 + y * 0.78) / d.max(0.001);
                     let lobe = normal.abs().powi(5);
                     let lens_y = y - bend * y / d.max(0.001);
-                    let tint = material_tint(edge, p.dark, tint_busy);
+                    let mut sample = None;
+                    if let Some(frame) = backdrop {
+                        let slope = bend / d.max(0.001);
+                        // Second refracting surface follows the moving selection.
+                        let power = on * (4.0 + self.motion.press) * unit(1. - sd / 5.).powi(2)
+                            / inner.max(0.001);
+                        let sx = x * 0.974 - slope * ox - power * dx;
+                        let sy = y * 0.95 - (slope + power) * y;
+                        sample = frame.sample_retained(0.5 + uv[0] * sx, 0.5 + uv[1] * sy);
+                    }
+                    // Per-column TTL/retention: expired columns return None and
+                    // fall back to neutral live material; fading columns scale
+                    // transmission and adaptive tint/shadow/rim continuously.
+                    let (light, sample_coverage, retention) = match sample {
+                        Some((light, coverage, retention)) => {
+                            (light, coverage, unit(retention))
+                        }
+                        None => ([0.; 3], 0., 0.),
+                    };
+                    let mean_luma = 0.5 + (base_luma - 0.5) * retention;
+                    let busy_px = base_busy * retention;
+                    let tint = material_tint(edge, p.dark, busy_px);
                     let mut alpha = tint;
                     let mut c = p.shell;
-                    if let Some(frame) = backdrop {
-                        if retention > 0. {
-                            let slope = bend / d.max(0.001);
-                            // Second refracting surface follows the moving selection.
-                            let power = on * (4.0 + self.motion.press) * unit(1. - sd / 5.).powi(2)
-                                / inner.max(0.001);
-                            let sx = x * 0.974 - slope * ox - power * dx;
-                            let sy = y * 0.95 - (slope + power) * y;
-                            if let Some((light, coverage)) =
-                                frame.sample(0.5 + uv[0] * sx, 0.5 + uv[1] * sy)
-                            {
-                                // Baked light replaces the live background share: the
-                                // premultiplied material stays shell*tint + light*transmitted
-                                // with alpha = tint + transmitted. When the sample matches the
-                                // desktop this composites identically to the live fallback
-                                // (alpha = tint) and fades continuously with retention.
-                                let transmitted = (1. - tint)
-                                    * transmission_scale(tint_busy, retention)
-                                    * coverage;
-                                if transmitted > 0. {
-                                    alpha += transmitted;
-                                    c = mix(p.shell, light, transmitted / alpha);
-                                }
-                            }
+                    if retention > 0. && sample_coverage > 0. {
+                        // Baked light replaces the live background share: the
+                        // premultiplied material stays shell*tint + light*transmitted
+                        // with alpha = tint + transmitted. When the sample matches the
+                        // desktop this composites identically to the live fallback
+                        // (alpha = tint) and fades continuously with retention.
+                        let transmitted = (1. - tint)
+                            * transmission_scale(busy_px, retention)
+                            * sample_coverage;
+                        if transmitted > 0. {
+                            alpha += transmitted;
+                            c = mix(p.shell, light, transmitted / alpha);
                         }
                     }
                     c = mix(c, WHITE, 0.095 * unit(-lens_y / 15.));
@@ -379,8 +383,9 @@ impl Lens {
                     (c, alpha) = over(c, alpha, WHITE, rim);
                     // The glint now adds premultiplied white instead of alpha alone.
                     (c, alpha) = over(c, alpha, WHITE, 0.15 * glint);
-                    (c, alpha)
+                    (c, alpha, busy_px)
                 };
+                let shadow = shadow_for(busy_px);
                 if on > 0. {
                     let mut c = gradient;
                     if !p.solid {

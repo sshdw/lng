@@ -75,7 +75,7 @@ pub const WM_APP_BACKDROP_DIRTY: u32 =
 const WM_PREVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 7;
 const WM_MOUSELEAVE_LOCAL: u32 = 0x02A3;
 const TIMER_DRAG: usize = 1; // pill HWND only; independent of tray timers
-const TIMER_BACKDROP: usize = 2; // pill HWND only, one-shot TTL expiry wake
+const TIMER_BACKDROP: usize = 2; // pill HWND only, one-shot backdrop fade/expiry wake
 const DRAG_POLL_MS: u32 = 16;
 const DRAG_CUTOFF_MS: u64 = 12_000;
 const SHOW_MS: u64 = 165;
@@ -338,6 +338,7 @@ fn on_backdrop_tick() {
             return;
         }
         if presenter.backdrop.expire(now) {
+            // Column expiry, fade-strength change, or whole-frame expiry.
             presenter.last_frame = None;
             if !presenter.redraw(now) {
                 // Never leave expired pixels frozen on screen.
@@ -1656,11 +1657,28 @@ impl Presenter {
         }
     }
 
-    /// One-shot TTL wake on the pill HWND, armed only while a backdrop frame
-    /// is alive and the pill is on screen. No timer runs in the live fallback.
+    /// One-shot TTL/fade wake on the pill HWND, armed only while a backdrop
+    /// frame is alive and the pill is on screen. While the animation timer is
+    /// already redrawing every 16 ms, only the exact column-expiry boundary
+    /// needs a separate wake; otherwise the stationary fade schedule (one
+    /// wake at fade start, ~32 ms fade ticks, final expiry) drives redraws.
     fn sync_backdrop_timer(&mut self, now: u64) {
+        // Defensive: if a sync runs after an expired/fading frame was missed,
+        // drop/recompose it now instead of arming nothing while stale pixels
+        // stay on screen. At the same `now` this is a no-op after a redraw.
+        if !self.on_screen {
+            self.backdrop.clear();
+        } else if self.backdrop.expire(now) {
+            self.last_frame = None;
+            if !self.redraw(now) {
+                self.hide_now();
+                return;
+            }
+        }
         let want = if self.on_screen {
-            self.backdrop.next_deadline()
+            let wake = self.backdrop.next_wake(now);
+            let expiry = self.backdrop.next_expiry_wake(now);
+            backdrop_timer_target(self.on_screen, self.timer_on, wake, expiry)
         } else {
             None
         };
@@ -1673,12 +1691,34 @@ impl Presenter {
         };
         let hwnd = pill_hwnd();
         if hwnd.0.is_null() {
+            self.on_backdrop_timer_failure();
             return;
         }
         let ms = backdrop_timer_ms(deadline, now);
         let id = unsafe { SetTimer(Some(hwnd), TIMER_BACKDROP, ms, None) };
         if id != 0 {
             self.backdrop_deadline = Some(deadline);
+        } else {
+            // Never leave a captured frame that has no future wake: drop it
+            // and switch to live fallback immediately (no polling/retry loop).
+            self.on_backdrop_timer_failure();
+        }
+    }
+
+    /// Timer infrastructure failed (SetTimer returned 0 or the pill HWND was
+    /// unavailable): invalidate the captured frame and recompose live once;
+    /// hide if even that redraw fails.
+    fn on_backdrop_timer_failure(&mut self) {
+        self.backdrop_deadline = None;
+        let had = self.backdrop.invalidate();
+        if had {
+            self.last_frame = None;
+            if self.on_screen {
+                let now = ticks();
+                if !self.redraw(now) {
+                    self.hide_now();
+                }
+            }
         }
     }
 
@@ -1717,6 +1757,24 @@ impl Presenter {
 
 fn backdrop_timer_ms(deadline: u64, now: u64) -> u32 {
     deadline.saturating_sub(now).clamp(1, u32::MAX as u64) as u32
+}
+
+/// Shared scheduling policy: hidden pills never arm a wake; with the
+/// animation timer running the exact expiry wake is kept (fade frames come
+/// from the 16 ms animation redraws); when settled the fade schedule is used.
+fn backdrop_timer_target(
+    on_screen: bool,
+    anim_timer_on: bool,
+    next_wake: Option<u64>,
+    next_expiry: Option<u64>,
+) -> Option<u64> {
+    if !on_screen {
+        None
+    } else if anim_timer_on {
+        next_expiry
+    } else {
+        next_wake
+    }
 }
 
 fn same_submission(
@@ -3209,6 +3267,42 @@ mod tests {
     }
 
     #[test]
+    fn backdrop_timer_failure_drops_frame_and_hides_if_redraw_fails() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        struct Com;
+        impl Drop for Com {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() }
+            }
+        }
+        let _com = Com;
+        let mut p = Presenter::open();
+        p.backdrop.synthetic(160, 64, true);
+        p.last_frame = Some((CapsulePose::default(), Motion::default()));
+        p.backdrop_deadline = Some(1_480);
+        p.on_screen = false;
+        p.on_backdrop_timer_failure();
+        assert!(p.backdrop.frame().is_none());
+        assert!(p.backdrop_deadline.is_none());
+        assert!(p.last_frame.is_none());
+
+        // With a visible pill whose live redraw fails, hide instead of
+        // freezing the dropped frame's pixels on screen.
+        p.backdrop.synthetic(160, 64, true);
+        p.backdrop_deadline = Some(1_480);
+        p.on_screen = true;
+        p.placed_owner = None;
+        p.on_backdrop_timer_failure();
+        assert!(p.backdrop.frame().is_none());
+        assert!(p.backdrop_deadline.is_none());
+        assert!(!p.on_screen);
+        assert!(p.placed_owner.is_none());
+    }
+
+    #[test]
     fn optical_shadow_fades_to_zero_at_bitmap_edges() {
         let mut v=vec![0;160*64*4];
         Lens{w:160,h:64,pad:16,height:32,center:37.,width:36.,cap_h:26.,
@@ -3227,6 +3321,16 @@ mod tests {
         assert_eq!(backdrop_timer_ms(u64::MAX, 0), u32::MAX);
         assert_eq!(TIMER_BACKDROP, 2);
         assert_ne!(TIMER_BACKDROP, TIMER_DRAG);
+        assert_eq!(crate::backdrop::FRAME_FADE_TICK_MS, 32);
+        // Hidden pills never arm the backdrop timer.
+        assert_eq!(backdrop_timer_target(false, false, Some(1_384), Some(1_480)), None);
+        // While animating, fade frames come from 16 ms animation redraws and
+        // only the exact expiry boundary needs a backdrop wake.
+        assert_eq!(backdrop_timer_target(true, true, Some(1_384), Some(1_480)), Some(1_480));
+        // Settled: use the fade/expiry schedule.
+        assert_eq!(backdrop_timer_target(true, false, Some(1_384), Some(1_480)), Some(1_384));
+        assert_eq!(backdrop_timer_target(true, false, None, None), None);
+        assert_eq!(backdrop_timer_target(true, true, None, None), None);
     }
 
     #[test]

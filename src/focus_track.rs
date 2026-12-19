@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows::core::{IUnknown, Interface, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -35,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ES_PASSWORD, ES_READONLY, GA_ROOT, GUI_CARETBLINKING, GUI_INMENUMODE, GUI_INMOVESIZE,
     GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GWL_STYLE, OBJID_CARET, OBJID_CLIENT, OBJID_WINDOW,
     EVENT_OBJECT_INVOKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_CONTENTSCROLLED, EVENT_SYSTEM_SCROLLINGEND,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_CONTENTSCROLLED, EVENT_SYSTEM_SCROLLINGEND,
     EVENT_SYSTEM_SCROLLINGSTART, MSG, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_QUIT,
 };
@@ -61,6 +62,8 @@ pub(crate) fn post_correction(serial: usize) {
 }
 const QUEUE_CAP: usize = 128;
 const HIDE_DELAY_MS: u64 = 80;
+const UIA_STARTUP_TIMEOUT: Duration = Duration::from_millis(1000);
+const UIA_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1000);
 const V_NEG: u8 = 0;
 const V_POS: u8 = 1;
 const V_MAYBE: u8 = 2;
@@ -153,7 +156,8 @@ static SLOT: Mutex<Slot> = Mutex::new(Slot {
     busy: false,
     again: None,
 });
-static JOIN: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static JOIN: Mutex<Option<(JoinHandle<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
+static LAYOUT_POLLING: AtomicBool = AtomicBool::new(false);
 static HOOK_FG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static HOOK_INVOKED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static HOOK_OBJ: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -187,6 +191,7 @@ pub unsafe fn shutdown() {
     if STOPPED.swap(true, Ordering::AcqRel) {
         return;
     }
+    LAYOUT_POLLING.store(false, Ordering::Release);
     switch_layout::stop_watching();
     kill_hide_timer();
     remove_hooks();
@@ -284,12 +289,59 @@ pub fn on_hide_timer() {
     }
     kill_hide_timer();
     if !TEXT_KNOWN.load(Ordering::Acquire) {
+        update_layout_polling(false);
         present::hide();
     }
 }
 
 fn hide_due(deadline: u64, now: u64) -> bool {
     deadline != 0 && now >= deadline
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollingChange {
+    None,
+    Start,
+    Stop,
+}
+
+fn polling_change(watching: bool, authorized: bool) -> PollingChange {
+    match (watching, authorized) {
+        (false, true) => PollingChange::Start,
+        (true, false) => PollingChange::Stop,
+        _ => PollingChange::None,
+    }
+}
+
+/// The 24 ms layout poll is authorized text-focus work, not observation: it
+/// must stop as soon as the pill is hidden/unauthorized and start again on
+/// reveal. Keeping its state here avoids resetting an already-running timer
+/// on every caret refinement.
+fn update_layout_polling(authorized: bool) {
+    loop {
+        let watching = LAYOUT_POLLING.load(Ordering::Acquire);
+        match polling_change(watching, authorized) {
+            PollingChange::None => return,
+            PollingChange::Start => {
+                if LAYOUT_POLLING
+                    .compare_exchange(watching, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    switch_layout::start_watching();
+                    return;
+                }
+            }
+            PollingChange::Stop => {
+                if LAYOUT_POLLING
+                    .compare_exchange(watching, false, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    switch_layout::stop_watching();
+                    return;
+                }
+            }
+        }
+    }
 }
 
 pub fn has_text_focus() -> bool {
@@ -309,7 +361,7 @@ fn keep_witness(known: Option<Witness>, current: Option<Witness>) -> bool {
 fn drop_witness() {
     RECOVERY_SINCE.store(0, Ordering::Release);
     if let Ok(mut witness) = WITNESS.lock() { *witness = None; }
-    switch_layout::stop_watching();
+    update_layout_polling(false);
 }
 
 pub(crate) fn observation_owner() -> Option<switch_layout::FocusOwner> {
@@ -425,6 +477,7 @@ fn on_focus(hwnd: isize, foreground: bool, time: u32) -> bool {
     RECOVERY_SINCE.store(0, Ordering::Release);
     let generation = GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     TEXT_KNOWN.store(false, Ordering::Release);
+    update_layout_polling(false);
     FOCUS_HWND.store(input.0 as isize, Ordering::Release);
     switch_layout::remember_target(root);
     if observation_owner().is_none() { drop_witness(); }
@@ -670,7 +723,7 @@ fn reveal(
         }
         LABELS_FOR.store(generation, Ordering::Release);
     }
-    if newly_authorized { switch_layout::start_watching(); }
+    update_layout_polling(true);
     present::show_at(anchor, false);
     true
 }
@@ -738,6 +791,7 @@ fn external_reveal_allowed(current: Option<HWND>, input: HWND, is_password: Opti
 fn arm_hide(may_observe_same_input: bool) {
     present::cancel_interaction();
     TEXT_KNOWN.store(false, Ordering::Release);
+    update_layout_polling(false);
     if !may_observe_same_input || observation_owner().is_none() { drop_witness(); }
     let tray = tray_hwnd();
     if tray.0.is_null() || HIDE_DEADLINE.load(Ordering::Acquire) != 0 {
@@ -1061,6 +1115,43 @@ fn is_scroll_invalidation(event: u32) -> bool {
         || event == EVENT_OBJECT_CONTENTSCROLLED
 }
 
+/// Window-level moves/show/hide of the active foreground root change the
+/// pixels behind the pill. Caret/child/object churn must not trigger a
+/// recomposition on every keystroke, so only `OBJID_WINDOW` events on the
+/// target root (or a window rooted at it) qualify.
+fn should_invalidate_backdrop(
+    event: u32,
+    id_object: i32,
+    hwnd: isize,
+    hwnd_root: isize,
+    target_root: isize,
+    text_known: bool,
+) -> bool {
+    if !text_known || target_root == 0 || hwnd == 0 {
+        return false;
+    }
+    if event != EVENT_OBJECT_LOCATIONCHANGE
+        && event != EVENT_OBJECT_SHOW
+        && event != EVENT_OBJECT_HIDE
+    {
+        return false;
+    }
+    if id_object != OBJID_WINDOW.0 {
+        return false;
+    }
+    hwnd == target_root || hwnd_root == target_root
+}
+
+fn mark_backdrop_invalidated() {
+    let Ok(mut queue) = EVENTS.lock() else {
+        return;
+    };
+    queue.invalidate_backdrop = true;
+    queue.wake = true;
+    drop(queue);
+    post_wake();
+}
+
 fn install_hooks() {
     let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     store_hook(
@@ -1155,16 +1246,9 @@ unsafe extern "system" fn hook_proc(
             || raw == FOCUS_HWND.load(Ordering::Acquire)
             || (!target.0.is_null()
                 && (raw == target.0 as isize || ancestor_root(hwnd) == target));
-        if !relevant {
-            return;
+        if relevant {
+            mark_backdrop_invalidated();
         }
-        let Ok(mut queue) = EVENTS.lock() else {
-            return;
-        };
-        queue.invalidate_backdrop = true;
-        queue.wake = true;
-        drop(queue);
-        post_wake();
         return;
     }
     if raw == 0 {
@@ -1172,11 +1256,48 @@ unsafe extern "system" fn hook_proc(
     }
     let kept = event == EVENT_OBJECT_INVOKED || event == EVENT_OBJECT_FOCUS
         || event == EVENT_OBJECT_LOCATIONCHANGE
+        || event == EVENT_OBJECT_SHOW
         || event == EVENT_SYSTEM_FOREGROUND
         || event == EVENT_OBJECT_HIDE
         || event == EVENT_OBJECT_DESTROY;
     if !kept {
         return;
+    }
+    let text_known = TEXT_KNOWN.load(Ordering::Acquire);
+    let target = switch_layout::target_hwnd();
+    let target_raw = target.0 as isize;
+    let window_event = event == EVENT_OBJECT_LOCATIONCHANGE
+        || event == EVENT_OBJECT_SHOW
+        || event == EVENT_OBJECT_HIDE;
+    let invalidate_window = if window_event && text_known && target_raw != 0
+        && id_object == OBJID_WINDOW.0
+    {
+        let hwnd_root = if raw == target_raw {
+            raw
+        } else {
+            ancestor_root(hwnd).0 as isize
+        };
+        should_invalidate_backdrop(
+            event,
+            id_object,
+            raw,
+            hwnd_root,
+            target_raw,
+            text_known,
+        )
+    } else {
+        false
+    };
+    if event == EVENT_OBJECT_SHOW {
+        if invalidate_window {
+            mark_backdrop_invalidated();
+        }
+        return;
+    }
+    if event == EVENT_OBJECT_LOCATIONCHANGE && invalidate_window {
+        // Post the backdrop invalidation before the caret tracking below can
+        // reject this window-level event as a non-caret movement.
+        mark_backdrop_invalidated();
     }
     let Ok(mut queue) = EVENTS.lock() else {
         return;
@@ -1186,7 +1307,7 @@ unsafe extern "system" fn hook_proc(
             return;
         }
         let focus = FOCUS_HWND.load(Ordering::Acquire);
-        let text = TEXT_KNOWN.load(Ordering::Acquire);
+        let text = text_known;
         let moved = Moved { hwnd: raw, id_object, time };
         if text {
             let witness = WITNESS.lock().ok().and_then(|w| *w);
@@ -1225,6 +1346,9 @@ unsafe extern "system" fn hook_proc(
         };
         if queue.items.len() == QUEUE_CAP {
             queue.items.pop_front();
+        }
+        if invalidate_window {
+            queue.invalidate_backdrop = true;
         }
         queue.items.push_back(Queued {
             kind,
@@ -1311,26 +1435,40 @@ fn wake_uia() {
 }
 
 fn spawn_uia() {
-    let (tx, rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
     let handle = match std::thread::Builder::new()
         .name("lng-uia".to_string())
-        .spawn(move || uia_thread(tx))
+        .spawn(move || uia_thread(ready_tx, done_tx))
     {
         Ok(handle) => handle,
         Err(_) => return,
     };
-    if rx.recv().is_err() {
-        let _ = handle.join();
+    // Store the handle before waiting so a slow COM startup can still be
+    // joined with a bound during shutdown.
+    if let Ok(mut slot) = JOIN.lock() {
+        *slot = Some((handle, done_rx));
+    } else {
         return;
     }
-    if let Ok(mut slot) = JOIN.lock() {
-        *slot = Some(handle);
+    let _ = ready_rx.recv_timeout(UIA_STARTUP_TIMEOUT);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownOutcome {
+    Completed,
+    Detached,
+}
+
+fn shutdown_outcome(wait: Result<(), mpsc::RecvTimeoutError>) -> ShutdownOutcome {
+    match wait {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => ShutdownOutcome::Completed,
+        Err(mpsc::RecvTimeoutError::Timeout) => ShutdownOutcome::Detached,
     }
 }
 
 fn join_uia() {
-    let handle = JOIN.lock().ok().and_then(|mut slot| slot.take());
-    let Some(handle) = handle else {
+    let Some((handle, done)) = JOIN.lock().ok().and_then(|mut slot| slot.take()) else {
         return;
     };
     let thread = UIA_TID.load(Ordering::Acquire);
@@ -1339,11 +1477,31 @@ fn join_uia() {
             let _ = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
     }
-    let _ = handle.join();
+    let outcome = shutdown_outcome(done.recv_timeout(UIA_SHUTDOWN_TIMEOUT));
     UIA_TID.store(0, Ordering::Release);
+    match outcome {
+        ShutdownOutcome::Completed => {
+            let _ = handle.join();
+        }
+        ShutdownOutcome::Detached => {
+            // A hung provider call can block the UIA/COM thread indefinitely.
+            // Detach instead of blocking exit; the thread owns only local COM
+            // state plus process-lifetime statics and is terminated by process
+            // exit if it never returns. A late completion still releases COM
+            // and exits through the normal path.
+            drop(handle);
+        }
+    }
 }
 
-fn uia_thread(ready: mpsc::Sender<()>) {
+fn uia_thread(ready: mpsc::Sender<()>, done: mpsc::Sender<()>) {
+    struct DoneGuard(mpsc::Sender<()>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let _done = DoneGuard(done);
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
     unsafe {
         let mut msg = MSG::default();
@@ -1352,6 +1510,10 @@ fn uia_thread(ready: mpsc::Sender<()>) {
     UIA_TID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     let _ = ready.send(());
     if !com {
+        return;
+    }
+    if STOPPED.load(Ordering::Acquire) {
+        unsafe { CoUninitialize() };
         return;
     }
     let auto = unsafe {
@@ -1365,6 +1527,9 @@ unsafe fn message_loop(auto: Option<IUIAutomation>) {
     unsafe {
         let mut msg = MSG::default();
         loop {
+            if STOPPED.load(Ordering::Acquire) {
+                break;
+            }
             let status = GetMessageW(&mut msg, None, 0, 0).0;
             if status == 0 || status < 0 {
                 break;
@@ -2092,5 +2257,72 @@ mod tests {
         assert_eq!(element_state_verdict(Some(true), Some(true), Some(true)), V_NEG);
         assert_eq!(element_state_verdict(None, Some(true), Some(false)), V_MAYBE);
         assert_eq!(element_state_verdict(Some(true), Some(true), None), V_MAYBE);
+    }
+
+    #[test]
+    fn window_level_events_invalidate_only_the_active_root() {
+        use super::*;
+        let target = 100isize;
+        assert!(should_invalidate_backdrop(
+            EVENT_OBJECT_LOCATIONCHANGE, OBJID_WINDOW.0, 100, 100, target, true
+        ));
+        assert!(should_invalidate_backdrop(
+            EVENT_OBJECT_LOCATIONCHANGE, OBJID_WINDOW.0, 101, 100, target, true
+        ));
+        assert!(should_invalidate_backdrop(
+            EVENT_OBJECT_SHOW, OBJID_WINDOW.0, 100, 100, target, true
+        ));
+        assert!(should_invalidate_backdrop(
+            EVENT_OBJECT_HIDE, OBJID_WINDOW.0, 100, 100, target, true
+        ));
+        // Caret/child/virtual events must not recompose the backdrop while typing.
+        assert!(!should_invalidate_backdrop(
+            EVENT_OBJECT_LOCATIONCHANGE, OBJID_CARET.0, 100, 100, target, true
+        ));
+        assert!(!should_invalidate_backdrop(
+            EVENT_OBJECT_LOCATIONCHANGE, OBJID_CLIENT.0, 100, 100, target, true
+        ));
+        assert!(!should_invalidate_backdrop(
+            EVENT_OBJECT_SHOW, OBJID_CLIENT.0, 100, 100, target, true
+        ));
+        // Foreign windows and inactive/hidden states do not invalidate.
+        assert!(!should_invalidate_backdrop(
+            EVENT_OBJECT_LOCATIONCHANGE, OBJID_WINDOW.0, 200, 200, target, true
+        ));
+        assert!(!should_invalidate_backdrop(
+            EVENT_OBJECT_LOCATIONCHANGE, OBJID_WINDOW.0, 100, 100, target, false
+        ));
+        assert!(!should_invalidate_backdrop(
+            EVENT_OBJECT_FOCUS, OBJID_WINDOW.0, 100, 100, target, true
+        ));
+        assert!(!should_invalidate_backdrop(
+            EVENT_OBJECT_SHOW, OBJID_WINDOW.0, 0, 0, target, true
+        ));
+        assert!(!should_invalidate_backdrop(
+            EVENT_OBJECT_SHOW, OBJID_WINDOW.0, 100, 100, 0, true
+        ));
+    }
+
+    #[test]
+    fn layout_polling_follows_authorization_edges() {
+        use super::*;
+        assert_eq!(polling_change(false, false), PollingChange::None);
+        assert_eq!(polling_change(false, true), PollingChange::Start);
+        assert_eq!(polling_change(true, true), PollingChange::None);
+        assert_eq!(polling_change(true, false), PollingChange::Stop);
+    }
+
+    #[test]
+    fn bounded_uia_shutdown_joins_completion_and_detaches_on_timeout() {
+        use super::*;
+        assert_eq!(shutdown_outcome(Ok(())), ShutdownOutcome::Completed);
+        assert_eq!(
+            shutdown_outcome(Err(mpsc::RecvTimeoutError::Disconnected)),
+            ShutdownOutcome::Completed
+        );
+        assert_eq!(
+            shutdown_outcome(Err(mpsc::RecvTimeoutError::Timeout)),
+            ShutdownOutcome::Detached
+        );
     }
 }

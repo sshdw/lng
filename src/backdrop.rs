@@ -2,10 +2,11 @@
 //! new location that doesn't intersect it. For continuous typing, slide the
 //! map and sample just an exposed strip ahead of its advancing edge.
 //!
-//! Captured pixels are perishable: a frame is only used while it is young
-//! (`FRAME_TTL_MS`). It fades its baked contribution out during the final
-//! `FRAME_FADE_MS` and is dropped at the deadline, after which the presenter
-//! composes live translucent material instead of keeping stale colors.
+//! Captured pixels are perishable: every map column carries its own capture
+//! time. A column fades its baked contribution during the final
+//! `FRAME_FADE_MS` and is rejected at `FRAME_TTL_MS`, after which that region
+//! uses live translucent material instead of stale colors. Stationary frames
+//! are driven through the fade by a low-frequency one-shot timer schedule.
 use crate::switch_layout::{active_owner, FocusOwner};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::*;
@@ -13,13 +14,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowDisplayAffinity, GetWindowRect, IsWindowVisible,
 };
 
-/// Maximum age of a captured frame. The presenter arms one one-shot wake at
-/// `captured_at + FRAME_TTL_MS` to replace it with live material.
+/// Maximum age of any captured map column. Older columns are never sampled
+/// as baked backdrop; a frame is dropped once every column has expired.
 pub const FRAME_TTL_MS: u64 = 480;
-/// During the final part of the lifetime the baked transmission fades to zero
-/// so the hand-off to live material is seamless even when frames are already
-/// being redrawn (motion, hover, animation).
+/// During the final part of each column's lifetime its baked transmission
+/// fades linearly to zero so the hand-off to live material is continuous.
 pub const FRAME_FADE_MS: u64 = 96;
+/// Cadence of fade redraws while a stationary frame is in its final fade
+/// window (at most a few bounded wakeups; no timer remains after expiry).
+pub const FRAME_FADE_TICK_MS: u64 = 32;
 /// Edge fade width of the map in 96-DPI logical units.
 pub const FADE_LOGICAL: f32 = 3.0;
 /// Hard cell budget for the color map (1 MiB BGRA).
@@ -60,10 +63,16 @@ pub struct Frame {
     cell: i32,
     // BGRX, already downsampled by GDI. No raw desktop screenshot.
     colors: Vec<[u8; 4]>,
+    // Capture timestamp for each cell column; shifted together with colors.
+    col_times: Vec<u64>,
     offset: [f32; 2],
+    // Most recent capture time (initial frame or latest strip).
     captured_at: u64,
+    // Timestamp used when evaluating per-column ages during sampling.
+    sample_now: u64,
     px_per_unit: f32,
-    // Baked transmission strength; 1 while fresh, ramps to 0 at expiry.
+    // Manual/global retention multiplier (1.0 in production; tests may scale
+    // it to simulate fade strength); per-column fade derives from col_times.
     retention: f32,
     stats: FrameStats,
 }
@@ -180,6 +189,12 @@ pub(crate) fn capture_rect_legal(rect: RECT, visible_pill: Option<RECT>, monitor
     !visible_pill.is_some_and(|pill| overlaps(rect, pill))
 }
 
+/// Fail closed when the display-affinity query fails; protected/excluded
+/// windows (non-zero affinity) are never captured either.
+pub(crate) fn display_affinity_allows(api_ok: bool, affinity: u32) -> bool {
+    api_ok && affinity == 0
+}
+
 impl Backdrop {
     pub fn frame(&self) -> Option<&Frame> {
         self.frame.as_ref()
@@ -214,23 +229,60 @@ impl Backdrop {
         self.drop_frame()
     }
 
-    /// Drop the frame once it reaches its TTL. Returns true when it expired.
+    /// Advance the frame clock to `now`. Returns true when any column expired
+    /// or changed retention since the previous sample time (so the presenter
+    /// must recompose) or when the whole frame was dropped. A frame stays
+    /// alive while at least one column is younger than `FRAME_TTL_MS`; older
+    /// columns are rejected individually by sampling.
     pub fn expire(&mut self, now: u64) -> bool {
-        let stale = self
-            .frame
-            .as_ref()
-            .is_some_and(|f| now.saturating_sub(f.captured_at) >= FRAME_TTL_MS);
-        if stale {
+        let Some(frame) = self.frame.as_ref() else {
+            return false;
+        };
+        if !frame.has_live_columns(now) {
             self.drop_frame();
+            return true;
         }
-        stale
+        self.frame.as_mut().expect("frame present").advance(now)
     }
 
-    /// Next TTL expiry deadline, when a frame is alive.
+    /// Horizon at which the newest captured column (and therefore the whole
+    /// frame) expires. The presenter schedules sooner fade/expiry wakes with
+    /// [`Backdrop::next_wake`] / [`Backdrop::next_expiry_wake`].
+    #[allow(dead_code)]
     pub fn next_deadline(&self) -> Option<u64> {
-        self.frame
+        self.frame.as_ref().map(|f| f.latest_expiry())
+    }
+
+    /// Next time a stationary/fade refresh should run: the next fade-start,
+    /// bounded fade tick, or column expiry. An already-expired or malformed
+    /// (zero-column) frame is dropped immediately and returns `None` (never a
+    /// self-renewing "wake now" deadline), so a direct caller cannot arm a
+    /// tight 1 ms timer loop.
+    pub fn next_wake(&mut self, now: u64) -> Option<u64> {
+        if self
+            .frame
             .as_ref()
-            .map(|f| f.captured_at.saturating_add(FRAME_TTL_MS))
+            .is_some_and(|frame| !frame.has_live_columns(now))
+        {
+            self.drop_frame();
+            return None;
+        }
+        self.frame.as_ref()?.next_wake(now)
+    }
+
+    /// Next hard column-expiry time, used while another animation timer is
+    /// already producing fade frames. Expired/malformed frames are dropped and
+    /// return `None` for the same reason as [`Backdrop::next_wake`].
+    pub fn next_expiry_wake(&mut self, now: u64) -> Option<u64> {
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| !frame.has_live_columns(now))
+        {
+            self.drop_frame();
+            return None;
+        }
+        self.frame.as_ref()?.next_expiry(now)
     }
 
     /// True when the presenter needs to recompose its cached surface.
@@ -282,64 +334,53 @@ impl Backdrop {
             }
             let step = {
                 let frame = self.frame.as_mut().expect("frame present");
-                let age = now.saturating_sub(frame.captured_at);
-                if age >= FRAME_TTL_MS {
-                    Step::Replace
-                } else {
-                    let retention = frame_retention(age);
-                    let mut retention_changed = false;
-                    if (frame.retention - retention).abs() > 1e-6 {
-                        frame.retention = retention;
-                        retention_changed = true;
-                    }
-                    let before = frame.offset[0];
-                    match frame.reposition(area) {
-                        Some(false) => Step::Keep {
-                            changed: retention_changed,
-                            refreshed: false,
-                        },
-                        Some(true) => {
-                            // Moved inside the map: refresh the newly exposed
-                            // leading strip only if it is legal to capture.
-                            let mut refreshed = false;
-                            let mut invalid = false;
-                            if let Some(strip_area) = frame.leading_strip(before) {
-                                let width = strip_area.right - strip_area.left;
-                                let cell = frame.cell.max(1);
-                                let cols = (width / cell) as usize;
-                                let spec = Grid {
-                                    cols,
-                                    rows: frame.rows,
-                                    cell,
-                                };
-                                if width == cols as i32 * cell && cols > 0 && cols < frame.cols {
-                                    if let Some(strip) = sample_uncovered(
-                                        pill,
-                                        owner,
-                                        strip_area,
-                                        spec,
-                                        now,
-                                        px_per_unit,
-                                    ) {
-                                        if frame.extend(area, strip, now) {
-                                            refreshed = true;
-                                        } else {
-                                            invalid = true;
-                                        }
+                let before = frame.offset[0];
+                match frame.reposition(area) {
+                    Some(false) => Step::Keep {
+                        changed: false,
+                        refreshed: false,
+                    },
+                    Some(true) => {
+                        // Moved inside the map: refresh the newly exposed
+                        // leading strip only if it is legal to capture.
+                        let mut refreshed = false;
+                        let mut invalid = false;
+                        if let Some(strip_area) = frame.leading_strip(before) {
+                            let width = strip_area.right - strip_area.left;
+                            let cell = frame.cell.max(1);
+                            let cols = (width / cell) as usize;
+                            let spec = Grid {
+                                cols,
+                                rows: frame.rows,
+                                cell,
+                            };
+                            if width == cols as i32 * cell && cols > 0 && cols < frame.cols {
+                                if let Some(strip) = sample_uncovered(
+                                    pill,
+                                    owner,
+                                    strip_area,
+                                    spec,
+                                    now,
+                                    px_per_unit,
+                                ) {
+                                    if frame.extend(area, strip, now) {
+                                        refreshed = true;
+                                    } else {
+                                        invalid = true;
                                     }
                                 }
                             }
-                            if invalid {
-                                Step::Replace
-                            } else {
-                                Step::Keep {
-                                    changed: true,
-                                    refreshed,
-                                }
+                        }
+                        if invalid {
+                            Step::Replace
+                        } else {
+                            Step::Keep {
+                                changed: true,
+                                refreshed,
                             }
                         }
-                        None => Step::Replace,
                     }
+                    None => Step::Replace,
                 }
             };
             match step {
@@ -398,7 +439,14 @@ fn sample_uncovered(
             return None;
         }
         let mut affinity = 0;
-        if GetWindowDisplayAffinity(owner.window(), &mut affinity).is_ok() && affinity != 0 {
+        // Fail closed: capture only when display-affinity succeeds and reports
+        // that the owner is capturable (affinity 0). Windows 10/11 support this
+        // API; an unavailable or protected target is not sampled.
+        let allowed = display_affinity_allows(
+            GetWindowDisplayAffinity(owner.window(), &mut affinity).is_ok(),
+            affinity,
+        );
+        if !allowed {
             return None;
         }
         let screen = GetDC(None);
@@ -414,12 +462,84 @@ fn sample_uncovered(
 }
 
 impl Frame {
+    /// Maximum current per-column retention (times the manual scale). Kept as
+    /// a frame-level summary; `Lens::draw` uses each sample's own retention.
     pub fn retention(&self) -> f32 {
-        self.retention
+        let max = self
+            .col_times
+            .iter()
+            .map(|&t| frame_retention(self.sample_now.saturating_sub(t)))
+            .fold(0.0f32, f32::max);
+        (max * self.retention).clamp(0., 1.)
     }
 
     pub fn stats(&self) -> FrameStats {
         self.stats
+    }
+
+    #[allow(dead_code)]
+    fn latest_expiry(&self) -> u64 {
+        self.col_times
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.captured_at)
+            .saturating_add(FRAME_TTL_MS)
+    }
+
+    fn has_live_columns(&self, now: u64) -> bool {
+        if self.cols == 0 || self.rows == 0 || self.col_times.len() != self.cols {
+            return false;
+        }
+        self.col_times
+            .iter()
+            .any(|&t| now.saturating_sub(t) < FRAME_TTL_MS)
+    }
+
+    /// Advance the sampling clock and report whether any column's effective
+    /// retention changed since the previous sample time.
+    fn advance(&mut self, now: u64) -> bool {
+        let prev = self.sample_now;
+        self.sample_now = now;
+        self.col_times.iter().any(|&t| {
+            (self.column_retention_at(t, prev) - self.column_retention_at(t, now)).abs() > 1e-6
+        })
+    }
+
+    /// Next redraw time: next fade start for fresh columns, bounded cadence
+    /// while any column is fading, or an exact expiry boundary. Returns None
+    /// when every column has expired.
+    fn next_wake(&self, now: u64) -> Option<u64> {
+        let mut next: Option<u64> = None;
+        let mut fading = false;
+        for &t in &self.col_times {
+            let age = now.saturating_sub(t);
+            if age >= FRAME_TTL_MS {
+                continue;
+            }
+            let fade_start = t.saturating_add(FRAME_TTL_MS - FRAME_FADE_MS);
+            let expiry = t.saturating_add(FRAME_TTL_MS);
+            if now >= fade_start {
+                fading = true;
+                next = Some(next.map_or(expiry, |n| n.min(expiry)));
+            } else {
+                next = Some(next.map_or(fade_start, |n| n.min(fade_start)));
+            }
+        }
+        if fading {
+            let tick = now.saturating_add(FRAME_FADE_TICK_MS);
+            next = Some(next.map_or(tick, |n| n.min(tick)));
+        }
+        next
+    }
+
+    /// Earliest hard expiry among still-live columns.
+    fn next_expiry(&self, now: u64) -> Option<u64> {
+        self.col_times
+            .iter()
+            .filter(|&&t| now.saturating_sub(t) < FRAME_TTL_MS)
+            .map(|&t| t.saturating_add(FRAME_TTL_MS))
+            .min()
     }
 
     /// Fill the next few cells ahead of the moving edge in a single read.
@@ -462,6 +582,7 @@ impl Frame {
             || width != n as i32 * cell
             || strip.colors.len() != n * strip.rows
             || self.colors.len() != self.cols * self.rows
+            || self.col_times.len() != self.cols
         {
             return false;
         }
@@ -489,8 +610,17 @@ impl Frame {
                 row[..n].copy_from_slice(edge);
             }
         }
+        // Old columns keep their original capture time so they can never be
+        // renewed by leading-strip refreshes; only the new columns get `now`.
+        if moving_right {
+            self.col_times.copy_within(n.., 0);
+            self.col_times[self.cols - n..].fill(now);
+        } else {
+            self.col_times.copy_within(..self.cols - n, n);
+            self.col_times[..n].fill(now);
+        }
         self.captured_at = now;
-        self.retention = 1.0;
+        self.sample_now = now;
         self.stats = frame_stats(&self.colors, self.cols, self.rows);
         self.reposition(viewport).is_some()
     }
@@ -515,10 +645,11 @@ impl Frame {
         Some(changed)
     }
 
-    /// Normalized, center-of-pixel coordinates, independent of render DPI.
-    /// Fade into live alpha near uncovered edges instead of smearing the map.
-    #[inline]
-    pub fn sample(&self, u: f32, v: f32) -> Option<([f32; 3], f32)> {
+    fn column_retention_at(&self, column_time: u64, now: u64) -> f32 {
+        self.retention * frame_retention(now.saturating_sub(column_time))
+    }
+
+    fn sample_coords(&self, u: f32, v: f32) -> Option<(usize, usize, f32, f32, f32)> {
         if !u.is_finite() || !v.is_finite() || self.cols < 2 || self.rows < 2 {
             return None;
         }
@@ -538,6 +669,11 @@ impl Frame {
         }
         let dx = x - col as f32;
         let dy = y - row as f32;
+        let fade_cells = (FADE_LOGICAL * self.px_per_unit / self.cell.max(1) as f32).max(1.0);
+        Some((col, row, dx, dy, (distance / fade_cells).min(1.)))
+    }
+
+    fn sample_color(&self, col: usize, row: usize, dx: f32, dy: f32) -> [f32; 3] {
         let i = row * self.cols + col;
         let [a, b, c, d] = [
             self.colors[i],
@@ -545,13 +681,47 @@ impl Frame {
             self.colors[i + self.cols],
             self.colors[i + self.cols + 1],
         ];
-        let color = [2, 1, 0].map(|k| {
+        [2, 1, 0].map(|k| {
             let top = a[k] as f32 + dx * (b[k] as f32 - a[k] as f32);
             let bottom = c[k] as f32 + dx * (d[k] as f32 - c[k] as f32);
             top + dy * (bottom - top)
-        });
-        let fade_cells = (FADE_LOGICAL * self.px_per_unit / self.cell.max(1) as f32).max(1.0);
-        Some((color, (distance / fade_cells).min(1.)))
+        })
+    }
+
+    /// Normalized, center-of-pixel coordinates, independent of render DPI.
+    /// Spatial fade into live alpha near uncovered edges; does not apply TTL
+    /// or retention (kept for v8.1/legacy sampling and geometry tests).
+    #[allow(dead_code)]
+    #[inline]
+    pub fn sample(&self, u: f32, v: f32) -> Option<([f32; 3], f32)> {
+        let (col, row, dx, dy, coverage) = self.sample_coords(u, v)?;
+        Some((self.sample_color(col, row, dx, dy), coverage))
+    }
+
+    /// Sample at an explicit time with per-column TTL/retention:
+    /// `(color, spatial_coverage, retention)`. Any sample touching a column
+    /// whose age is >= `FRAME_TTL_MS` is rejected so stale pixels fall back
+    /// to live translucent material; columns in their final fade window
+    /// return a retention in `(0, 1)`.
+    #[inline]
+    pub fn sample_at(&self, u: f32, v: f32, now: u64) -> Option<([f32; 3], f32, f32)> {
+        let (col, row, dx, dy, coverage) = self.sample_coords(u, v)?;
+        let r0 = self.column_retention_at(self.col_times[col], now);
+        let r1 = self.column_retention_at(self.col_times[col + 1], now);
+        if r0 <= 0. || r1 <= 0. {
+            return None;
+        }
+        let retention = r0 + dx * (r1 - r0);
+        if retention <= 0. {
+            return None;
+        }
+        Some((self.sample_color(col, row, dx, dy), coverage, retention))
+    }
+
+    /// Time-aware sampling at the frame's current `sample_now` clock.
+    #[inline]
+    pub fn sample_retained(&self, u: f32, v: f32) -> Option<([f32; 3], f32, f32)> {
+        self.sample_at(u, v, self.sample_now)
     }
 }
 
@@ -632,8 +802,10 @@ unsafe fn read_map(
                     rows,
                     cell,
                     colors,
+                    col_times: vec![now; cols],
                     offset: [0., 0.],
                     captured_at: now,
+                    sample_now: now,
                     px_per_unit,
                     retention: 1.0,
                     stats,
@@ -695,8 +867,10 @@ pub(crate) fn synthetic_frame_at(
         rows: spec.rows,
         cell: spec.cell,
         colors,
+        col_times: vec![captured_at; spec.cols],
         offset: [0., 0.],
         captured_at,
+        sample_now: captured_at,
         px_per_unit,
         retention: 1.0,
         stats,
@@ -767,8 +941,10 @@ mod tests {
             rows,
             cell,
             colors: vec![[10, 20, 30, 0]; cols * rows],
+            col_times: vec![0; cols],
             offset: [0., 0.],
             captured_at: 0,
+            sample_now: 0,
             px_per_unit,
             retention: 1.0,
             stats: FrameStats::NEUTRAL,
@@ -895,9 +1071,16 @@ mod tests {
         let mut frame = synthetic_frame_at(160, 64, true, 1000, 1.0);
         frame.retention = 1.0;
         backdrop.frame = Some(frame);
-        assert_eq!(backdrop.next_deadline(), Some(1000 + FRAME_TTL_MS));
-        assert!(!backdrop.expire(1000 + FRAME_TTL_MS - 1));
+        assert!(backdrop.next_deadline() == Some(1000 + FRAME_TTL_MS));
+        assert_eq!(backdrop.next_wake(1000), Some(1384));
+        assert_eq!(backdrop.next_expiry_wake(1000), Some(1480));
+        assert_eq!(backdrop.next_wake(1416), Some(1448));
+        assert_eq!(backdrop.next_wake(1448), Some(1480));
+        assert!(!backdrop.expire(1200));
         assert!(backdrop.frame().is_some());
+        assert!(backdrop.expire(1400));
+        assert!(backdrop.frame().is_some());
+        assert!(!backdrop.expire(1400));
         let generation = backdrop.generation();
         assert!(backdrop.invalidate());
         assert!(backdrop.frame().is_none());
@@ -908,6 +1091,8 @@ mod tests {
 
         let mut expired = Backdrop::default();
         expired.frame = Some(synthetic_frame_at(160, 64, false, 1000, 1.0));
+        assert!(expired.expire(1400)); // fade strength changed, frame still live
+        assert!(expired.frame().is_some());
         assert!(expired.expire(1000 + FRAME_TTL_MS));
         assert!(expired.frame().is_none());
         assert!(expired.next_deadline().is_none());
@@ -1055,8 +1240,10 @@ mod tests {
                         rows,
                         cell: 1,
                         colors: vec![[5, 10, 20, 0]; cols * rows],
+                        col_times: vec![0; cols],
                         offset: [0., 0.],
                         captured_at: 0,
+                        sample_now: 0,
                         px_per_unit: 1.0,
                         retention: 1.0,
                         stats: FrameStats::NEUTRAL,
@@ -1086,20 +1273,123 @@ mod tests {
             rows: 4,
             cell: 2,
             colors: vec![[1, 2, 3, 0]; 8],
+            col_times: vec![0; 2],
             offset: [0., 0.],
             captured_at: 0,
+            sample_now: 0,
             px_per_unit: 2.0,
             retention: 1.0,
             stats: FrameStats::NEUTRAL,
         };
-        assert!(frame.extend(region(2, 0, 16, 8).unwrap(), strip, 500));
+        assert!(frame.extend(region(2, 0, 16, 8).unwrap(), strip, 300));
         assert_eq!(frame.area.left, 4);
         assert_eq!(frame.area.right - frame.area.left, 16);
-        assert_eq!(frame.captured_at, 500);
+        assert_eq!(frame.captured_at, 300);
         assert_eq!(frame.colors.len(), 32);
         // The new 2-cell strip occupies the trailing (rightmost) columns.
         assert_eq!(frame.colors[0], [10, 20, 30, 0]);
         assert_eq!(frame.colors[frame.cols - 1], [1, 2, 3, 0]);
+        // Old columns keep their original capture time; only the new strip
+        // columns are refreshed to `now`. Old cells can no longer live longer
+        // than the TTL because a strip refreshes the whole frame.
+        assert_eq!(&frame.col_times[..6], &[0; 6]);
+        assert_eq!(&frame.col_times[6..], &[300, 300]);
+        assert_eq!(frame.latest_expiry(), 300 + FRAME_TTL_MS);
+        let old_u = 0.25; // columns 0-1 (captured at t=0)
+        let fresh_u = 1.0; // columns 6-7 (captured at t=300)
+        let old_ret = frame.sample_at(old_u, 0.5, 440).unwrap().2;
+        assert!((old_ret - 40.0 / 96.0).abs() < 1e-4, "old column fade {old_ret}");
+        assert_eq!(frame.sample_at(fresh_u, 0.5, 440).map(|(_, _, r)| r), Some(1.0));
+        assert!(frame.sample_at(old_u, 0.5, 479).is_some());
+        assert_eq!(frame.sample_at(old_u, 0.5, 480), None);
+        assert_eq!(frame.sample_at(fresh_u, 0.5, 300).map(|(_, _, r)| r), Some(1.0));
+        assert!(frame.sample_at(fresh_u, 0.5, 779).is_some());
+        assert_eq!(frame.sample_at(fresh_u, 0.5, 780), None);
+    }
+
+    #[test]
+    fn stationary_fade_schedule_is_bounded_and_stops_after_expiry() {
+        let mut backdrop = Backdrop::default();
+        backdrop.frame = Some(synthetic_frame_at(160, 64, true, 1000, 1.0));
+        let mut now = 1000;
+        let mut wakes = Vec::new();
+        loop {
+            let Some(wake) = backdrop.next_wake(now) else {
+                break;
+            };
+            wakes.push(wake);
+            assert!(wake >= now);
+            now = wake;
+            if now == 1000 + FRAME_TTL_MS - FRAME_FADE_MS {
+                assert!(!backdrop.expire(now), "fade start is still retention 1");
+            } else {
+                assert!(backdrop.expire(now));
+            }
+            if backdrop.frame().is_none() {
+                break;
+            }
+            assert!(wakes.len() <= 8, "fade schedule must stay bounded");
+        }
+        assert_eq!(
+            wakes,
+            vec![
+                1000 + FRAME_TTL_MS - FRAME_FADE_MS,
+                1000 + FRAME_TTL_MS - FRAME_FADE_MS + FRAME_FADE_TICK_MS,
+                1000 + FRAME_TTL_MS - FRAME_FADE_MS + 2 * FRAME_FADE_TICK_MS,
+                1000 + FRAME_TTL_MS,
+            ]
+        );
+        assert!(backdrop.frame().is_none());
+        assert_eq!(backdrop.next_wake(now), None);
+        assert_eq!(backdrop.next_expiry_wake(now), None);
+    }
+
+    #[test]
+    fn expired_frame_wake_queries_drop_and_never_loop() {
+        // Live frames always schedule a strictly future wake (never `now`),
+        // including at fade-start and inside the fade window.
+        let mut live = Backdrop::default();
+        live.frame = Some(synthetic_frame_at(160, 64, true, 1000, 1.0));
+        let fade_start = 1000 + FRAME_TTL_MS - FRAME_FADE_MS;
+        assert!(live.next_wake(1000).unwrap() > 1000);
+        assert!(live.next_expiry_wake(1000).unwrap() > 1000);
+        assert!(live.next_wake(fade_start).unwrap() > fade_start);
+        assert!(live.next_expiry_wake(fade_start).unwrap() > fade_start);
+
+        let mut backdrop = Backdrop::default();
+        backdrop.frame = Some(synthetic_frame_at(160, 64, true, 1000, 1.0));
+        assert_eq!(backdrop.next_wake(1000 + FRAME_TTL_MS), None);
+        assert!(backdrop.frame().is_none());
+        assert_eq!(backdrop.next_wake(1000 + FRAME_TTL_MS), None);
+
+        let mut expiry = Backdrop::default();
+        expiry.frame = Some(synthetic_frame_at(160, 64, true, 1000, 1.0));
+        assert_eq!(expiry.next_expiry_wake(1000 + FRAME_TTL_MS), None);
+        assert!(expiry.frame().is_none());
+
+        let mut malformed = Backdrop::default();
+        let mut frame = synthetic_frame_at(160, 64, true, 1000, 1.0);
+        frame.cols = 0;
+        frame.col_times.clear();
+        frame.colors.clear();
+        malformed.frame = Some(frame);
+        assert_eq!(malformed.next_wake(1000), None);
+        assert!(malformed.frame().is_none());
+
+        let mut mismatched = Backdrop::default();
+        let mut frame = synthetic_frame_at(160, 64, true, 1000, 1.0);
+        frame.col_times.pop();
+        mismatched.frame = Some(frame);
+        assert_eq!(mismatched.next_expiry_wake(1000), None);
+        assert!(mismatched.frame().is_none());
+    }
+
+    #[test]
+    fn display_affinity_capture_permission_fails_closed() {
+        assert!(display_affinity_allows(true, 0));
+        assert!(!display_affinity_allows(true, 1));
+        assert!(!display_affinity_allows(false, 0));
+        assert!(!display_affinity_allows(false, 1));
     }
 
     #[test]

@@ -242,6 +242,8 @@ mod tests {
         assert_eq!(m.case, CaseMode::CapsPrefix);
         assert!(map_token("СВы", Direction::ToRu, false).is_none());
         assert!(map_token("СвЫ", Direction::ToEn, false).is_none());
+        assert!(map_core(&"a".repeat(32), Direction::ToRu).is_some());
+        assert!(map_core(&"a".repeat(33), Direction::ToRu).is_none());
     }
 
     #[test]

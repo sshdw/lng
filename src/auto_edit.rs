@@ -1,9 +1,11 @@
-//! Cross-app replacement is opt-in. The callback does not translate keys or
-//! store characters. It only counts a typing run and schedules a space check.
-//! Pause/Break queues a manual check for the word immediately before the caret.
-//! Only the UI Automation worker can inspect an actual word and its bounded
-//! context, after verifying the editor. Requests are invalidated by further
-//! typing or focus changes.
+//! Cross-app replacement is opt-in. The callbacks do not translate keys,
+//! store characters, or read mouse coordinates. The keyboard hook counts a
+//! typing run (with an idle timeout) and schedules a Space check; Pause/Break
+//! queues a manual check for the word immediately before the caret. A minimal
+//! mouse hook resets the run and serial on button/wheel events so a click or
+//! caret move cannot leave a stale count. Only the UI Automation worker can
+//! inspect an actual word and its bounded context, after verifying the editor.
+//! Requests are invalidated by further typing, mouse input, or focus changes.
 use crate::{correction, focus_track as focus, glass};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -40,6 +42,20 @@ const MOD_CTRL: u8 = 1;
 const MOD_ALT: u8 = 2;
 const MOD_SHIFT: u8 = 4;
 const MOD_WIN: u8 = 8;
+/// A gap between counted keys longer than this starts a new typing run.
+/// Tradeoff: generous enough for normal typing pauses, short enough that a
+/// stale count cannot survive a click, caret move, or context switch.
+const RUN_IDLE_GAP_MS: u64 = 1_500;
+/// A Space this long after the last counted key is ignored as a stale run.
+const SPACE_MAX_AGE_MS: u64 = 2_000;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetTickCount64() -> u64;
+}
+fn now_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
 
 #[derive(Clone, Copy)]
 struct Check {
@@ -59,8 +75,10 @@ static PENDING: Mutex<Option<Check>> = Mutex::new(None);
 /// Numeric typing-session prior only. Context text is never retained.
 static SESSION: Mutex<Option<correction::Session>> = Mutex::new(None);
 thread_local! {
-    static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
+    static KEY_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
+    static MOUSE_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static LENGTH: Cell<u8> = const { Cell::new(0) };
+    static LAST_KEY_MS: Cell<u64> = const { Cell::new(0) };
     static MODS: Cell<u8> = const { Cell::new(0) };
 }
 
@@ -129,13 +147,50 @@ fn observe(context_before: &str, output_token: &str) {
     }
 }
 
-pub fn cancel() {
+fn run_should_reset(last_key_ms: u64, now_ms: u64, gap_ms: u64) -> bool {
+    last_key_ms == 0 || now_ms.saturating_sub(last_key_ms) > gap_ms
+}
+fn space_run_fresh(last_key_ms: u64, now_ms: u64) -> bool {
+    last_key_ms != 0 && now_ms.saturating_sub(last_key_ms) <= SPACE_MAX_AGE_MS
+}
+fn next_run_count(count: u8, last_key_ms: u64, now_ms: u64) -> u8 {
+    let base = if run_should_reset(last_key_ms, now_ms, RUN_IDLE_GAP_MS) {
+        0
+    } else {
+        count
+    };
+    base.saturating_add(1)
+}
+fn mouse_resets_run(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+    )
+}
+/// Lock-free hook-thread run reset; serial invalidation drops any pending
+/// correction without touching the UIA worker or a mutex on the hook path.
+fn reset_run() {
     LENGTH.set(0);
+    LAST_KEY_MS.set(0);
     bump_serial();
 }
+
+pub fn cancel() {
+    reset_run();
+}
+/// Enabling installs (or replaces) both the keyboard and mouse low-level hooks;
+/// disabling removes both and clears the numeric session prior.
 pub fn enable(on: bool) {
     cancel();
-    LENGTH.set(0);
     MODS.set(0);
     if !on {
         if let Ok(mut g) = SESSION.lock() {
@@ -143,16 +198,29 @@ pub fn enable(on: bool) {
         }
     }
     unsafe {
-        if let Some(h) = HOOK.take() {
+        if let Some(h) = KEY_HOOK.take() {
+            let _ = UnhookWindowsHookEx(h);
+        }
+        if let Some(h) = MOUSE_HOOK.take() {
             let _ = UnhookWindowsHookEx(h);
         }
         if on {
             let inst = GetModuleHandleW(PCWSTR::null())
                 .ok()
                 .map(|v| HINSTANCE(v.0));
-            HOOK.set(SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), inst, 0).ok());
+            KEY_HOOK.set(SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), inst, 0).ok());
+            MOUSE_HOOK.set(SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), inst, 0).ok());
         }
     }
+}
+
+/// Any mouse button or wheel event ends the current typing run. The callback
+/// stores no coordinates, never swallows input, and returns immediately.
+unsafe extern "system" fn on_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == 0 && mouse_resets_run(wp.0 as u32) {
+        reset_run();
+    }
+    CallNextHookEx(None, code, wp, lp)
 }
 
 unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -183,36 +251,58 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // update it. Arrows, Enter/Tab/Esc/Delete, IME keys and modifier
         // combos leave the run reset to zero and cannot fire on a later Space.
         let count = LENGTH.take();
+        let last_key_ms = LAST_KEY_MS.get();
         match vk {
             0x20 => {
-                // Space: check words of 1..=33 typed characters.
-                if !combo && (1..=MAX_TOKEN as u8).contains(&count) {
+                // Space: check words of 1..=33 typed characters that were not
+                // left stale by a long pause.
+                LAST_KEY_MS.set(0);
+                let now = now_ms();
+                if !combo
+                    && (1..=MAX_TOKEN as u8).contains(&count)
+                    && space_run_fresh(last_key_ms, now)
+                {
                     queue(serial, count as i32, false);
                 }
             }
             0x13 => {
                 // VK_PAUSE: opt-in manual check; no modifiers may be held.
+                LAST_KEY_MS.set(0);
                 if mods == 0 {
                     queue(serial, 0, true);
                 }
             }
             0x41..=0x5a | 0x30..=0x39 | 0xba..=0xc0 | 0xdb..=0xde => {
                 if !combo {
-                    LENGTH.set(count.saturating_add(1));
+                    let now = now_ms();
+                    LENGTH.set(next_run_count(count, last_key_ms, now));
+                    LAST_KEY_MS.set(now);
+                } else {
+                    LAST_KEY_MS.set(0);
                 }
             }
             0x10 | 0xa0 | 0xa1 => {
-                // Shift preserves the run count.
+                // Shift preserves the run count and its last-key timestamp.
                 if !combo {
                     LENGTH.set(count);
+                } else {
+                    LAST_KEY_MS.set(0);
                 }
             }
             8 => {
                 if !combo {
-                    LENGTH.set(count.saturating_sub(1));
+                    let next = count.saturating_sub(1);
+                    LENGTH.set(next);
+                    if next == 0 {
+                        LAST_KEY_MS.set(0);
+                    }
+                } else {
+                    LAST_KEY_MS.set(0);
                 }
             }
-            _ => {}
+            _ => {
+                LAST_KEY_MS.set(0);
+            }
         }
     }
     CallNextHookEx(None, code, wp, lp)
@@ -291,12 +381,21 @@ fn matching(a: &IUIAutomation, e: &IUIAutomationElement) -> bool {
     }
 }
 
+/// A candidate word must contain at least one alphabetic character. Pure
+/// punctuation, ellipsis, bracket, quote, or digit runs are never words.
+fn token_has_letter(token: &str) -> bool {
+    token.chars().any(char::is_alphabetic)
+}
+
 fn corrected_word(
     context_before: &str,
     word: &str,
     dir: correction::Direction,
     prior: f32,
 ) -> Option<String> {
+    if !token_has_letter(word) {
+        return None;
+    }
     let width = word.encode_utf16().count();
     let out = correction::correction_context(word, dir, context_before, prior)?;
     (out.encode_utf16().count() == width).then_some(out)
@@ -319,7 +418,7 @@ fn split_auto(text: &str, count: i32) -> Option<(&str, &str)> {
     let word_index = chars.len() - count;
     let word_byte = chars[word_index].0;
     let word = &body[word_byte..];
-    if word.chars().any(char::is_whitespace) {
+    if word.chars().any(char::is_whitespace) || !token_has_letter(word) {
         return None;
     }
     if word_index > 0 {
@@ -347,7 +446,10 @@ fn split_manual(text: &str) -> Option<(&str, &str)> {
     }
     let word = &text[word_start..];
     let n = word.chars().count();
-    if !(1..=MAX_TOKEN).contains(&n) || word.encode_utf16().count() > MAX_TOKEN {
+    if !(1..=MAX_TOKEN).contains(&n)
+        || word.encode_utf16().count() > MAX_TOKEN
+        || !token_has_letter(word)
+    {
         return None;
     }
     Some((&text[..word_start], word))
@@ -756,6 +858,135 @@ mod tests {
         );
         assert_eq!(manual_candidate("руддщ", ToEn, 0.0).as_deref(), Some("hello"));
         assert_eq!(manual_candidate("ghbdtn ", ToRu, 0.0), None);
+    }
+    #[test]
+    fn token_extraction_rejects_pure_punctuation_and_brackets() {
+        use correction::Direction::*;
+        for (text, count) in [
+            ("... ", 3),
+            (". ", 1),
+            (", ", 1),
+            ("; ", 1),
+            ("[ ", 1),
+            ("] ", 1),
+            ("\" ", 1),
+            ("' ", 1),
+            ("~ ", 1),
+            ("[] ", 2),
+            ("123 ", 3),
+            ("__ ", 2),
+        ] {
+            assert_eq!(split_auto(text, count), None, "{text:?}");
+            assert_eq!(candidate(text, count, ToRu, 0.0), None, "{text:?}");
+        }
+        for text in ["...", ".", ",", ";", "[]", "\"'", "~", "123", "__"] {
+            assert_eq!(split_manual(text), None, "{text:?}");
+            assert_eq!(manual_candidate(text, ToRu, 0.0), None, "{text:?}");
+        }
+        assert!(token_has_letter("ghbdtn"));
+        assert!(token_has_letter("[ghbdtn]"));
+        assert!(!token_has_letter("..."));
+        assert!(!token_has_letter("[]"));
+        assert!(!token_has_letter("\"'"));
+    }
+    #[test]
+    fn punctuation_key_words_extract_whole_and_correct() {
+        use correction::Direction::*;
+        for (text, count) in [
+            ("[ghbdtn] ", 8),
+            ("\"ghbdtn ", 7),
+            ("ghbdtn; ", 7),
+        ] {
+            let (context, word) = split_auto(text, count).unwrap();
+            assert_eq!(context, "");
+            assert_eq!(format!("{word} "), text);
+        }
+        assert_eq!(split_manual("[ghbdtn]"), Some(("", "[ghbdtn]")));
+        assert_eq!(split_manual("\"ghbdtn"), Some(("", "\"ghbdtn")));
+        assert_eq!(split_manual("ghbdtn;"), Some(("", "ghbdtn;")));
+        // Positive punctuation-key corrections remain intact.
+        assert_eq!(
+            candidate("cgfcb,j ", 7, ToRu, 0.0).as_deref(),
+            Some("спасибо ")
+        );
+        assert_eq!(
+            candidate("k.,k. ", 5, ToRu, 0.0).as_deref(),
+            Some("люблю ")
+        );
+        assert_eq!(
+            candidate("[jhjij ", 6, ToRu, 0.0).as_deref(),
+            Some("хорошо ")
+        );
+        assert_eq!(
+            candidate("ghbdtn, ", 7, ToRu, 0.0).as_deref(),
+            Some("привет, ")
+        );
+        assert_eq!(
+            candidate("Ghbdtn! ", 7, ToRu, 0.0).as_deref(),
+            Some("Привет! ")
+        );
+        assert_eq!(
+            manual_candidate("cgfcb,j", ToRu, 0.0).as_deref(),
+            Some("спасибо")
+        );
+        assert_eq!(
+            manual_candidate("k.,k.", ToRu, 0.0).as_deref(),
+            Some("люблю")
+        );
+        // Unmatched punctuation-key wrappers must not turn into letters. The
+        // engine rejects the unknown punctuation-key target; extraction passes
+        // the full token through unchanged.
+        for (text, count) in [
+            ("[ghbdtn] ", 8),
+            ("\"ghbdtn ", 7),
+            ("ghbdtn; ", 7),
+        ] {
+            assert_eq!(candidate(text, count, ToRu, 0.0), None, "{text:?}");
+        }
+        for text in ["[ghbdtn]", "\"ghbdtn", "ghbdtn;"] {
+            assert_eq!(manual_candidate(text, ToRu, 0.0), None, "{text:?}");
+        }
+    }
+    #[test]
+    fn run_idle_timeout_and_space_age() {
+        assert!(run_should_reset(0, 1_000, RUN_IDLE_GAP_MS));
+        assert!(!run_should_reset(1_000, 2_500, RUN_IDLE_GAP_MS));
+        assert!(run_should_reset(1_000, 2_501, RUN_IDLE_GAP_MS));
+        assert!(!run_should_reset(5_000, 4_000, RUN_IDLE_GAP_MS));
+        assert_eq!(next_run_count(4, 1_000, 2_500), 5);
+        assert_eq!(next_run_count(4, 1_000, 2_501), 1);
+        assert_eq!(next_run_count(33, 1_000, 2_501), 1);
+        assert_eq!(next_run_count(0, 0, 1_000), 1);
+        assert!(space_run_fresh(1_000, 3_000));
+        assert!(!space_run_fresh(1_000, 3_001));
+        assert!(!space_run_fresh(0, 1_000));
+        assert!(space_run_fresh(5_000, 4_000));
+        assert!(SPACE_MAX_AGE_MS > RUN_IDLE_GAP_MS);
+    }
+    #[test]
+    fn mouse_events_reset_the_run() {
+        for msg in [
+            WM_LBUTTONDOWN,
+            WM_LBUTTONUP,
+            WM_RBUTTONDOWN,
+            WM_RBUTTONUP,
+            WM_MBUTTONDOWN,
+            WM_MBUTTONUP,
+            WM_XBUTTONDOWN,
+            WM_XBUTTONUP,
+            WM_MOUSEWHEEL,
+            WM_MOUSEHWHEEL,
+        ] {
+            assert!(mouse_resets_run(msg), "{msg:#x}");
+        }
+        assert!(!mouse_resets_run(WM_MOUSEMOVE));
+        assert!(!mouse_resets_run(WM_KEYDOWN));
+        assert!(!mouse_resets_run(0));
+        LENGTH.set(7);
+        LAST_KEY_MS.set(1234);
+        reset_run();
+        assert_eq!(LENGTH.get(), 0);
+        assert_eq!(LAST_KEY_MS.get(), 0);
     }
     #[test]
     fn require_exact_run_and_boundary() {

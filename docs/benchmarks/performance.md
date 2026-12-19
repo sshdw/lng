@@ -1,12 +1,15 @@
 # LNG v9 — Performance and Memory Audit
 
 Author: Agent I (Performance & Memory), 2026-12-18.
+
+> **Supersession note (2026-12-19):** This file is a historical pre-review snapshot measured against commit `b686302` (pre-hardening, 32 core tests, sequential-primary 99.88% dev metric). Final round-3 results are in [`evaluation.md`](evaluation.md): frozen core passes **60/60** unit tests; `lng-eval` over the 88,000-row main DEV suite (5 runs) measured **25.82 µs/row minimum**, **35.02 µs/row median** and 38.81 µs/row mean on the shared host; embedded tables remain **1,180,251 bytes** across the same four files. The core/allocation measurements and optimization recommendations below remain historical Linux core observations and future-work guidance; native Windows runtime measurements (private working set, capture/compose timing, end-to-end input latency) remain planned in §9 and were not performed on Linux.
+
 Scope: read-only audit of the frozen v9 snapshot plus independent Linux measurements of
 `crates/lng-core`; only this report was added to the repository.
 No Windows measurements were fabricated: every Windows-side statement below is either
 static code analysis or an explicitly labelled v8.1 baseline / measurement plan.
 
-Snapshot audited: commit `b686302d3d9b03c79d12f47974c3da95c6208058`
+Historical snapshot audited (pre-round-1/2/3 hardening): commit `b686302d3d9b03c79d12f47974c3da95c6208058`
 ("Freeze LNG v9 engine, bump package to 9.0.0 and add final evaluation outputs").
 All core source/table hashes recorded during measurement matched that commit
 (`engine.rs` `89f8439b…`, `context.rs` `f73b7992…`, `score.rs` `e3ffa95d…`,
@@ -74,14 +77,14 @@ All core source/table hashes recorded during measurement matched that commit
 | Toolchain | rustc 1.99.0 (`b940084d7`), cargo 1.99.0 (`5f94df478`) |
 | Crate | `lng-core` 9.0.0, no third-party dependencies, release bin `lng-eval` |
 | Build profile | Workspace `[profile.release]`: `opt-level="s"`, `lto=true`, `codegen-units=1`, `panic="abort"`, `strip=true` (inherited because `lng-core` is a workspace member) |
-| Evaluator binary | `/tmp/opencode/target-i/release/lng-eval`, 1,643,240 bytes, sha256 `202e93f76faa616faf9dc43374ea21460f38d9c7c198b788ef089a2fc3a29e40` |
-| Probe binary | `/tmp/opencode/target-i-probe/release/lng-probe` (same release profile), sha256 `f303a9f1f60cd6fde282c4356185c09aecdde21a977c366178a4b9b283102b77` |
-| Main dev dataset | `/tmp/opencode/work/data/eval/eval_dev.tsv`, 88,000 data rows, sha256 `456d85c16ed18c0c62a1b5ec19b224388319445f28c6945d8fa68d430dc34214` |
+| Evaluator binary | release `lng-eval` from a temporary scratch target directory, 1,643,240 bytes, sha256 `202e93f76faa616faf9dc43374ea21460f38d9c7c198b788ef089a2fc3a29e40` |
+| Probe binary | standalone probe build from a temporary scratch target directory (same release profile), sha256 `f303a9f1f60cd6fde282c4356185c09aecdde21a977c366178a4b9b283102b77` |
+| Main dev dataset | `eval_dev.tsv` from the external evaluation data directory, 88,000 data rows, sha256 `456d85c16ed18c0c62a1b5ec19b224388319445f28c6945d8fa68d430dc34214` |
 
 Build command used:
 
 ```bash
-CARGO_TARGET_DIR=/tmp/opencode/target-i cargo build --locked \
+CARGO_TARGET_DIR=target-i cargo build --locked \
   --manifest-path crates/lng-core/Cargo.toml --release --bin lng-eval
 ```
 
@@ -101,7 +104,7 @@ UIA/GDI work) and cannot be measured on this host.
 
 ### 2.3 Probe design (in-process, no file I/O)
 
-The temporary harness (`/tmp/opencode/agent-i/probe`, not committed) links the repo
+The temporary harness (outside the repository, not committed) links the repo
 `lng-core` crate with the same release profile and:
 
 1. Loads `eval_dev.tsv` once into memory (`token`, `context_before`, `dir`).
@@ -118,8 +121,8 @@ The temporary harness (`/tmp/opencode/agent-i/probe`, not committed) links the r
    ASCII characters (`translit.rs`), automatic context ≤160 characters (`auto_edit`
    `CONTEXT_CHARS`), practice 120 characters, plugin 240 bytes.
 
-Reproduction artifacts (logs, probe source, hashes) are in `/tmp/opencode/agent-i/`
-(`probe_final.out`, `eval_dev_v9.out`, `core_snapshot.sha256`).
+Reproduction artifacts (logs, probe source, hashes) were kept in a temporary
+scratch directory outside the repository (not committed).
 
 ---
 

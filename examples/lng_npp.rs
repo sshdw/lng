@@ -124,6 +124,10 @@ fn trim_utf8_start(buf: &[u8]) -> &[u8] {
     }
     &buf[first..]
 }
+fn token_from_bytes(bytes: &[u8]) -> Option<&str> {
+    let token = std::str::from_utf8(bytes).ok()?;
+    token.chars().any(char::is_alphabetic).then_some(token)
+}
 fn context_before(byte: &impl Fn(usize) -> u8, start: usize) -> String {
     let from = start.saturating_sub(CONTEXT_BYTES);
     if from == start {
@@ -271,19 +275,19 @@ fn correct(h: Host, win: HWND, ch: i32) {
     for (i, b) in slice.iter_mut().enumerate() {
         *b = byte(start + i)
     }
-    let Ok(token) = std::str::from_utf8(slice) else {
+    let Some(token) = token_from_bytes(slice) else {
         return;
     };
     let ctx = context_before(&byte, start);
     let prior = SESSION.with_borrow(|s| s.prior());
     let corrected = correction::correction_context(token, direction, &ctx, prior);
-    SESSION.with_borrow_mut(|s| s.observe(&ctx, corrected.as_deref().unwrap_or(token)));
-    let Some(mut fixed) = corrected else {
+    let Some(corrected) = corrected else {
         return;
     };
-    if fixed.chars().count() != token.chars().count() {
+    if corrected.chars().count() != token.chars().count() {
         return;
     }
+    let mut fixed = corrected.clone();
     fixed.push(' ');
     if !focused()
         || !enabled()
@@ -306,6 +310,10 @@ fn correct(h: Host, win: HWND, ch: i32) {
     sci(2686, old.0.max(0) as usize, old.1);
     get(2079);
     if changed && focused() && get(2357) == doc && unsafe { GetKeyboardLayout(0) } == layout {
+        // Update the numeric session prior only after the replacement has
+        // actually been applied and verified; declined/failed attempts do not
+        // bias it, and the observed token is the resulting word (no space).
+        SESSION.with_borrow_mut(|s| s.observe(&ctx, &corrected));
         unsafe {
             let _ = PostMessageW(
                 Some(h.root),
@@ -367,5 +375,22 @@ mod tests {
         assert_eq!(MAX_TOKEN_BYTES, 33 * 2);
         assert!(32 * 2 + 1 <= MAX_TOKEN_BYTES + 1);
         assert_eq!(33 * 2 + 1, MAX_TOKEN_BYTES + 1);
+    }
+
+    #[test]
+    fn token_extraction_rejects_pure_punctuation_and_quotes() {
+        let bad: [&[u8]; 10] = [
+            b"...", b".", b",", b";", b"[]", b"\"'", b"~", b"123", b"__", b"\xff",
+        ];
+        for input in bad {
+            assert_eq!(token_from_bytes(input), None, "{input:?}");
+        }
+        assert_eq!(token_from_bytes(b"[ghbdtn]"), Some("[ghbdtn]"));
+        assert_eq!(token_from_bytes(b"\"ghbdtn"), Some("\"ghbdtn"));
+        assert_eq!(token_from_bytes(b"ghbdtn;"), Some("ghbdtn;"));
+        assert_eq!(token_from_bytes(b"cgfcb,j"), Some("cgfcb,j"));
+        assert_eq!(token_from_bytes(b"k.,k."), Some("k.,k."));
+        assert_eq!(token_from_bytes(b"[jhjij"), Some("[jhjij"));
+        assert_eq!(token_from_bytes(b"ghbdtn"), Some("ghbdtn"));
     }
 }

@@ -42,6 +42,8 @@ jobs:
         run: cargo test --locked --release --bin lng
       - name: Test portable core
         run: cargo test --locked --release -p lng-core
+      - name: Test Notepad++ plugin example
+        run: cargo test --locked --release --example lng_npp
       - name: Check the portable archive
         run: ./scripts/package.ps1
       - name: Upload Windows release candidate artifacts

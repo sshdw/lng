@@ -252,13 +252,13 @@ also recorded there.
 - **FP**: valid row changed to anything else.
 
 Evaluator session modes: by default `lng-eval` keeps one `Session` across the
-whole input file and calls `observe()` after every row (sequential mode, used
-for historical comparability). `--fresh-session` resets `Session::default()`
-before every row, giving a per-row independent decision; both modes are
-reported in the final benchmark (`docs/benchmarks/evaluation.md`). Sequential
-mode is order-sensitive for very short/isolated tokens because a category
-grouped file gives them a carry-over language prior; fresh mode is the
-conservative lower bound.
+whole input file and calls `observe()` after every row (sequential mode).
+`--fresh-session` resets `Session::default()` before every row, giving a
+per-row independent decision. The final benchmark (`docs/benchmarks/evaluation.md`)
+uses **fresh-session as the primary metric** because v8.1 has no session prior
+(state-matched comparison); sequential mode is reported as a sustained-session
+ablation. Sequential mode is order-sensitive for very short/isolated tokens
+because a category-grouped file gives them a carry-over language prior.
 
 Metrics printed by `lng-eval`:
 
@@ -315,284 +315,28 @@ The v8.1 baseline was evaluated on `special_dev.tsv` (output saved as
   `valid_unknown_*`) in this dev run except the two `ghbdtn` code/shell rows;
   this is the baseline context for v9 protection claims, not a v9 result.
 
-## 6. Pre-freeze independent DEV audit (historical, superseded by Section 9)
+## 6. Pre-review audit history (resolved)
 
-> **Historical note.** This section records the DEV-only audit performed before
-> the final engine freeze and sealed run. The engine and special suite were
-> subsequently finalized (32 core tests, final dev results and sealed outputs);
-> authoritative final numbers, sealed false positives, and frozen hashes are in
-> Section 9 and `docs/benchmarks/evaluation.md`. The figures below are retained
-> for audit provenance only.
+Early special-suite audits fixed fixture defects that remain fixed in the
+current datasets: Unicode/Kazakh tokenization (no shredded fragments; 463
+intact `valid_kazakh` rows per split), code/shell-only `ghbdtn` fixtures,
+current-lexicon filtering of unknown (135 EN / 177 RU words) and
+transliteration (289 tokens) pools, and deduplication against informal rows
+(85 dev / 102 sealed rows excluded; 0 exact content overlap).
 
-This section records the independent verification of the v9 engine on the
-regenerated DEV special suite, alongside the earlier DEV audit. **No sealed
-file was evaluated in this run** (`special_sealed.tsv` was read only for
-exclusion/dedup and file-level count/hash checks). The core agent updated
-`crates/lng-core/src/engine.rs` during this work (mtime 20:15 UTC); the special
-results below use a fresh locked build from current source, evaluator SHA-256
-`35ea5e3798d92101818c5ad21c0ac04cb59ca92fa89fcef9b2925d315641ebc7`
-(rebuilt at 20:21 UTC after `engine.rs` was updated at 20:15; the fixed-special
-report is byte-identical across that rebuild). Earlier main/informal DEV
-results in this section were produced with the prior build
-(`e89bd563094e387fed2291710a05c762d7f7f55fb5b5d292ba9974add98299b4`); a quick
-spot check on the current build shows main DEV overall unchanged
-(99.87% / 99.92% / 0 FP) and informal DEV at 99.32% / 99.77% / 0 FP (5 wrong),
-so main/informal outputs should be refreshed once the engine is frozen.
-
-### Build and test status
-
-- `cargo build --locked --manifest-path crates/lng-core/Cargo.toml --release --bin lng-eval`
-  succeeded on the first attempt (no Cargo.lock race).
-- `cargo test --locked --manifest-path crates/lng-core/Cargo.toml --release`
-  passed earlier: 22 passed, 0 failed.
-- Rust/Cargo 1.99.0; Linux 7.0.0-1013-oracle aarch64; 2 vCPUs (Neoverse-N1).
-- Current embedded tables: `en.lex` 414,377 bytes (46,041 entries), `ru.lex`
-  706,877 bytes (78,541 entries), `en.tri` 19,688 bytes, `ru.tri` 39,309
-  bytes; total **1,180,251 bytes**. `build_stats.txt` source hashes match the
-  raw full Tatoeba EN/RU exports; table build is train-split only.
-
-### Verified v9 DEV results
-
-Full outputs with `--errors 25`: `v9-dev-main.txt`, `v9-dev-informal.txt` (prior
-build), and refreshed `v9-dev-special.txt` (current build + fixed suite).
-`v81-special-dev.txt` was refreshed for the fixed suite.
-
-| Suite | Rows | Targets | Valid | Correct | Missed | Wrong | FP | Recall | Precision | FP rate |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `eval_dev.tsv` (main, prior build) | 88,000 | 48,000 | 40,000 | 47,936 | 26 | 38 | 0 | 99.87% | 99.92% | 0.000% |
-| `special_dev.tsv` (fixed, current build) | 12,601 | 4,331 | 8,270 | 4,303 | 22 | 6 | 40 | **99.35%** | **98.94%** | **0.484%** |
-| `informal_dev.tsv` (prior build) | 4,425 | 2,207 | 2,218 | 2,194 | 10 | 3 | 0 | 99.41% | 99.86% | 0.000% |
-
-Comparison with v8.1 DEV baselines (recall / precision / FP rate):
-
-- Main: 42.69 / 99.36 / 0.000 → **99.87 / 99.92 / 0.000**.
-- Special (fixed): 48.72 / 99.39 / 0.024 → **99.35 / 98.94 / 0.484**.
-- Informal: 53.15 / 99.32 / 0.000 → **99.41 / 99.86 / 0.000** (prior build).
-
-Agent B's reported main-dev figures (99.87 / 99.92 / 0 FP) reproduce exactly:
-recall = 47,936 / 48,000 = 99.8667%; precision = 47,936 / 47,974 = 99.9208%;
-FP = 0 / 40,000. Full main-dev category/length/direction/flag tables are in
-`v9-dev-main.txt` (the current build's quick overall spot check is identical).
-
-Special dev (fixed suite) by category (targets / valid / recall / precision /
-FP rate):
-
-| Category | Targets | Valid | Recall | Precision | FP rate |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| capitalization_punctuation | 1,515 | 1,515 | 99.74% | 99.74% | 0.000% |
-| common_phrases | 559 | 1,924 | 100.00% | 100.00% | 0.000% |
-| consecutive_runs | 747 | 0 | 100.00% | 100.00% | — |
-| mixed_language | 92 | 640 | 97.83% | 95.74% | 0.469% |
-| rapid_typing | 160 | 160 | 99.38% | 100.00% | 0.000% |
-| short_context | 262 | 262 | 99.62% | 99.62% | 0.000% |
-| short_isolated | 682 | 682 | 100.00% | 99.85% | 0.147% |
-| valid_kazakh | 0 | 463 | — | — | 1.296% |
-| valid_technical_en | 0 | 1,282 | — | — | 0.936% |
-| valid_technical_ru | 0 | 306 | — | — | 5.882% |
-| valid_transliteration | 0 | 565 | — | — | 0.000% |
-| valid_unknown_en | 0 | 204 | — | — | 0.000% |
-| valid_unknown_ru | 0 | 267 | — | — | 0.000% |
-| wrong_unknown_en_to_ru | 178 | 0 | 97.75% | 100.00% | — |
-| wrong_unknown_ru_to_en | 136 | 0 | 88.24% | 100.00% | — |
-
-Special dev directions: ToEn 2,350 targets / 3,329 valid → recall 99.23%,
-precision 98.98%, FP rate 0.721% (24 FP, 18 missed); ToRu 1,981 targets / 4,941
-valid → recall 99.50%, precision 98.90%, FP rate 0.324% (16 FP, 4 missed, 6
-wrong). Any-length buckets (targets / valid / recall / precision / FP rate /
-missed / wrong / FP):
-`1`: 78 / 204 / 100.00% / 98.73% / 0.490% / 0 / 0 / 1;
-`2`: 215 / 542 / 99.53% / 93.04% / 2.952% / 1 / 0 / 16;
-`3`: 492 / 1,206 / 100.00% / 98.20% / 0.746% / 0 / 0 / 9;
-`4`: 965 / 1,481 / 99.27% / 98.66% / 0.810% / 6 / 1 / 12;
-`5`: 853 / 1,401 / 99.53% / 99.76% / 0.000% / 2 / 2 / 0;
-`6-10`: 1,593 / 2,935 / 99.18% / 99.75% / 0.068% / 11 / 2 / 2;
-`11+`: 135 / 501 / 97.78% / 99.25% / 0.000% / 2 / 1 / 0.
-Full ToRu/ToEn length and flag tables are in `v9-dev-special.txt`.
-
-Informal dev (prior build, unchanged dataset): directions ToEn 1,014 targets /
-1,186 valid → 99.90% recall, 100.00% precision; ToRu 1,193 targets / 1,032 valid
-→ 98.99% recall, 99.75% precision (3 wrong). All guard/valid categories have
-0 FPs; full category/length/flag tables are in `v9-dev-informal.txt` (refresh
-after engine freeze).
-
-### Independent metric recount
-
-A stdlib Python script read the raw TSVs to count targets/valid rows and
-classified non-correct rows from complete `--errors 100000` dumps. For the
-fixed special suite, independent recount exactly matched `lng-eval`:
-recall 99.3535% (4,303/4,331), precision 98.9423% (4,303/4,349), FP rate
-0.4837% (40/8,270). A temporary independent Rust harness (outside the repo,
-calling `lng_core::correction_context` with the same `Session` logic) produced
-identical sequential counts on special dev, and the first 1,000-row subset
-recount passed.
-
-### Session-prior order dependence (important caveat)
-
-`lng-eval` keeps one `Session` for the entire file and calls
-`session.observe` after every row. v9 blends session prior into context support
-when context confidence is low, so category-grouped row order gives short words
-a carry-over prior. Fresh-`Session`-per-row results (temporary harness, no
-engine change):
-
-| Suite | Sequential recall / precision / FP rate | Fresh-per-row recall / precision / FP rate |
-| --- | --- | --- |
-| Main dev (prior build) | 99.87 / 99.92 / 0.000 | 97.26 / 99.92 / 0.000 (1,279 missed, 37 wrong) |
-| Special dev (fixed, current build) | 99.35 / 98.94 / 0.484 | **98.11 / 99.02 / 0.435** (76 missed, 6 wrong, 36 FP) |
-| Informal dev (prior build) | 99.41 / 99.86 / 0.000 | 96.74 / 99.86 / 0.000 (69 missed, 3 wrong) |
-
-The one `short_isolated` FP (`a` → `ф`) and all three `mixed_language` FP rows
-(`CD` → `СВ`) appear only in sequential mode; fresh special FPs drop from 40 to
-36. Official numbers remain the evaluator's sequential output for consistency
-with v8.1 and Agent B's reported result, but the evaluator's global `Session`
-is an order-sensitive state, not a per-row independent measurement.
-
-### Changed valid rows (false positives) — fixed special dev
-
-Main dev and informal dev have **0 changed valid rows** in both modes. All 40
-fixed-special-dev changed valid rows:
-
-| Category | Token → got | Rows | Contexts |
-| --- | --- | ---: | --- |
-| `valid_technical_en` | `ghbdtn` → `привет` | 2 | `$ `, `const ` only (code/shell; `flip_like_identifier`) |
-| `valid_technical_en` | `jq` → `ой` | 4 | `$ `, `Мы используем`, `Открой`, `Запусти` |
-| `valid_technical_en` | `CSV` → `СЫМ` | 3 | Russian prose contexts only |
-| `valid_technical_en` | `EOF` → `УЩА` | 3 | Russian prose contexts only |
-| `valid_technical_ru` | `ОГРН` → `JUHY` | 6 | all 6 EN/RU contexts |
-| `valid_technical_ru` | `ТУ` → `NE` | 3 | EN contexts only |
-| `valid_technical_ru` | `ОГЭ` → `JU"` | 3 | EN contexts only |
-| `valid_technical_ru` | `ПК` → `GR` | 3 | EN contexts only |
-| `valid_technical_ru` | `ПО` → `GJ` | 3 | EN contexts only |
-| `valid_kazakh` | `ауыл` → `fesk` | 3 | Kazakh/Russian carriers |
-| `valid_kazakh` | `туыс` → `nesc` | 3 | Kazakh/Russian carriers |
-| `mixed_language` | `CD` → `СВ` | 3 | `CI/CD` tokenized as `CI`/`CD`; sequential only |
-| `short_isolated` | `a` → `ф` | 1 | empty context; sequential only |
-
-No valid main rows, transliterations, unknown words, URLs, emails, paths,
-usernames, or product names were changed. No Kazakh fragment rows exist in
-either regenerated split.
-
-**Fixture fairness / remaining gaps:**
-
-- **`ghbdtn`** now appears only in explicit code/shell contexts (`const
-  ghbdtn = null;`, `$ ghbdtn --help`; sealed has `let Ghbdtn_var = ...` and
-  `> Ghbdtn_var && echo done`), all flagged `flip_like_identifier`. These two
-  rows per split are fair hard identifier/command protection tests; the earlier
-  ordinary-prose carriers were removed. Excluding the 2 dev rows changes
-  `valid_technical_en` FP rate from 0.936% to **0.781%** (10/1,280) and total
-  special FP rate from 0.484% to **0.460%** (38/8,268; fresh-session 34/8,268
-  = 0.411%). v8.1 also flips both remaining `ghbdtn` rows.
-- **Genuine remaining protection FPs for the core agent to fix**: commands/
-  acronyms `jq` (4 rows), `CSV` (3), `EOF` (3) in `valid_technical_en`; Russian
-  acronyms `ОГРН` (6, including clear Russian contexts), `ТУ`/`ОГЭ`/`ПК`/`ПО`
-  (3 each, English contexts) in `valid_technical_ru` (5.882% FP rate, the worst
-  special category); shared-Cyrillic Kazakh words `ауыл` and `туыс` (3 each)
-  flipped to nonsensical Latin (`fesk`, `nesc`).
-- **Fixed audit artifacts**: the 95 Kazakh shredded fragments are gone after
-  extending `TOKEN_RE`/`KAZAKH_SPECIAL`/`kz_ok` to include `ә, ғ, қ, ң, ө, ұ,
-  ү, һ, і` and requiring intact words length >= 2; `valid_kazakh` now has 463
-  rows per split (381 word rows + 82 intact sentence-word rows). `ghbdtn`
-  prose carriers are gone. Unknown pools are filtered to 135 EN / 177 RU words
-  absent from current lexicons; transliteration to 289 tokens; no known-word
-  leaks remain (builder asserts). Exact overlaps with informal dev/sealed rows
-  are excluded.
-- **Session artifacts**: `a` and the three `CD` rows still appear only in
-  sequential mode; fresh-per-row passes them.
-
-### Wrong changes and missed targets
-
-Every wrong change across main dev (38 rows / 28 unique triples), fixed
-special dev (6 rows) and informal dev (3 rows / 2 unique) is a final-character
-punctuation-key ambiguity: `ю` vs trailing `.` or `б` vs trailing `,`.
-
-- Main distribution (38 rows): 20 letter `ю` treated as trailing period
-  (`kblbhe.oe.` expected `лидирующую` → `лидирующу.`; `gjvjom.` `помощью` →
-  `помощь.`; `yt.` `нею` → `не.`; `K.c.` `Люсю` → `Люс.`), 15 trailing period
-  treated as `ю` (`hf,jnf.` `работа.` → `работаю`; `ctvm.` `семь.` → `семью`;
-  `buhf.` `игра.` → `играю`; `yjxm.` `ночь.` → `ночью`), 3 comma/`б` treated
-  as trailing comma (`xnj,`/`Xnj,` `чтоб`/`Чтоб` → `что,`/`Что,`). All 38
-  tokens end in `.` (35) or `,` (3).
-- Fixed special (6): `yjxm.` `ночь.`→`ночью`; `vtxnf.`/`Vtxnf.`
-  `мечта.`/`Мечта.`→`мечтаю`/`Мечтаю`; `hf,jnf.`/`Hf,jnf.`
-  `работа.`/`Работа.`→`работаю`/`Работаю`; `rjyabuehfwb.` `конфигурацию`→
-  `конфигураци.`.
-- Informal (3): `afhvk.` `фармлю`→`фармл.`; `htdm.` `ревью`→`ревь.` (2).
-
-Missed targets in fixed special dev (22): 20 unseen-word recovery misses —
-4 in `wrong_unknown_en_to_ru` (`Актау`, `кедр` ×2 contexts) and 16 in
-`wrong_unknown_ru_to_en` (`duckdb`, `qemu`, `vmware`, `axolotl`,
-`ichthyology`, `mypy`, `msgpack`, `zeromq` ×2 contexts) — plus mixed-case
-`ПшеРги`→`GitHub` and `цу`→`we` in `Note: ` context. Under fresh-session mode
-the 54 additional misses are short-word targets (short_isolated 16,
-consecutive_runs 14, common_phrases 10, rapid_typing 9, capitalization 6;
-mixed_language 1 overlaps), yielding 98.11% fresh special recall. Main missed
-(26) and informal missed (10) remain short/rare/acronym/name forms as detailed
-in the prior audit.
-
-### Leakage and duplicate audit (updated)
-
-- **Unknown-pool filtering fixed**: builder loads current `en.lex`/`ru.lex`
-  (repo-relative default `<repo>/crates/lng-core/src/data`, override
-  `--lex-dir`) and removes any unknown word present in the lexicon before
-  splitting. Post-filter pools: 135 EN / 177 RU words (from 220 / 202
-  candidate tokens). Current special dev unknown rows have 0 known overlaps and
-  0 valid FPs; unseen-word recovery is 97.75% (178 targets, 4 missed) for
-  `wrong_unknown_en_to_ru` and 88.24% (136 targets, 16 missed) for
-  `wrong_unknown_ru_to_en`. The old 84/221 EN and 25/202 RU contamination is
-  gone from the regenerated files.
-- **Transliteration filtering**: 289 tokens retained (5 known-English tokens
-  `eta`, `obed`, `ona`, `oni`, `pes` dropped); 0 valid-transliteration FPs.
-- **Informal vocabulary overlap** (unchanged dataset): 69.9% of informal valid
-  rows and 69.6% of target rows use expected words in the training slang lists;
-  93.2% / 91.7% are in current engine lexicons. Informal results are
-  in-vocabulary informal stress results, not unseen-slang generalization.
-- **Cross-suite duplicates fixed**: special dev and sealed have 0 duplicate row
-  keys and 0 cross-split content-key intersection. Exact content overlap with
-  both `informal_dev.tsv` and `informal_sealed.tsv` is **0** (builder excluded
-  85 dev / 102 sealed rows). Main/special/informal row-key overlap remains 0.
-  Tatoeba train-vs-dev exact sentence text overlap remains 0 for EN (204,296
-  dev sentences) and RU (124,603); main dev still has 12 duplicate row keys and
-  1,153 duplicate context triples from Tatoeba/truncation repetition; informal
-  has 4 duplicate full-line contexts.
-- **Sealed policy**: no sealed suite was evaluated; `special_sealed.tsv` was
-  only written/read for duplicate and count checks.
-
-### Core decision latency (evaluator wall-clock, prior build)
-
-Using release `lng-eval` over all 88,000 `eval_dev.tsv` rows (stdout
-discarded, 5 runs, includes TSV parsing/formatting): 1.7953, 1.7951, 1.8862,
-1.7292, 1.7190 s. Min **1.719 s** (19.53 µs/row, 51,194 rows/s); median
-**1.795 s** (**20.40 µs/row**, 49,022 rows/s); mean 1.785 s (20.28 µs/row).
-Environment: Linux aarch64, 2 vCPU Neoverse-N1, 11 GiB RAM, rustc/cargo
-1.99.0, release profile (`opt-level="s"`, `lto=true`, `codegen-units=1`,
-`panic="abort"`, `strip=true`). Portable core + evaluator I/O latency, not
-end-to-end Windows replacement latency.
-
-### v9 DEV artifact hashes and commands
-
-| Artifact | SHA-256 |
-| --- | --- |
-| `docs/benchmarks/v9-dev-special.txt` (fixed suite, current build) | `df4f5069e2c30a71ca1ed4646994ea4d0fb4e83e74f42ec1f9a4275d97aea212` |
-| `docs/benchmarks/v81-special-dev.txt` (fixed suite) | `a38e3476ec8d8fad73750bac320668317517260e1c670eb478b83557e780feeb` |
-| `docs/benchmarks/v9-dev-main.txt` (prior build) | `d7bb5ccc609d48cb17baaa52aef94c0733e7e13398220263be8a4d0472b9d76d` |
-| `docs/benchmarks/v9-dev-informal.txt` (prior build) | `689bd6eab92c539fd1d42b939f2665234ef21fb5e64ca04c1f8964715e77f9a6` |
-| current `lng-eval` binary | `35ea5e3798d92101818c5ad21c0ac04cb59ca92fa89fcef9b2925d315641ebc7` |
-
-```bash
-# Run from the repository root. Use repo-relative/arg-required paths.
-EVAL_DIR="${EVAL_DIR:-../data/eval}"
-TARGET_DIR="${TARGET_DIR:-target-eval}"
-CARGO_TARGET_DIR="$TARGET_DIR" cargo build --locked \
-  --manifest-path crates/lng-core/Cargo.toml --release --bin lng-eval
-cargo test --locked --manifest-path crates/lng-core/Cargo.toml --release
-
-python3 tools/build_special_datasets.py \
-  --out "$EVAL_DIR" --seed 20261218
-
-"$TARGET_DIR/release/lng-eval" --engine v81 --split dev \
-  "$EVAL_DIR/special_dev.tsv" > docs/benchmarks/v81-special-dev.txt
-"$TARGET_DIR/release/lng-eval" --engine v9 --split dev --errors 25 \
-  "$EVAL_DIR/special_dev.tsv" > docs/benchmarks/v9-dev-special.txt
-```
+The independent adversarial review (`docs/review/independent-review.md`)
+subsequently reported C1/C2/H1–H6/M1/M3/L1. The pre-review frozen v9 build
+(commit `d7646d7` era) was evaluated blind on DEV and SEALED; its blind SEALED
+outputs remain preserved unchanged as `final-sealed-*.txt` / `-fresh.txt`
+(pre-review sealed: main 99.86%, special 99.72%, informal 99.42% sequential
+recall, with 8 sealed FPs: 2 main `valid_ru` and 6 special `valid_technical_ru`).
+Round-1 hardening (0 FPs; 98.49/98.18/94.88 fresh sealed recall; preserved in
+`post-hardening-sealed-*.txt`) was followed by independent review round 2
+(`docs/review/independent-review-round2.md`), which found N1–N6 residual
+issues fixed in round 2 (`final-hardened2-sealed-*.txt`), and independent
+review round 3 (`docs/review/independent-review-round3.md`), which found
+R3-1..R3-5 micro-fixes applied in the final round-3 candidate. Those earlier
+numbers are historical; the final round-3 candidate is summarized in Section 9.
 
 ## 7. Known limitations
 
@@ -683,9 +427,10 @@ python3 tools/build_special_datasets.py \
 Build the portable evaluator:
 
 ```bash
-TARGET_DIR="${TARGET_DIR:-target-eval}"
+TARGET_DIR="${TARGET_DIR:-target-final4}"
 CARGO_TARGET_DIR="$TARGET_DIR" cargo build --locked \
   --manifest-path crates/lng-core/Cargo.toml --release --bin lng-eval
+cargo test --locked --manifest-path crates/lng-core/Cargo.toml --release
 ```
 
 Run baseline/dev evaluation:
@@ -698,19 +443,26 @@ Run baseline/dev evaluation:
   "$EVAL_DIR/eval_dev.tsv"
 ```
 
-Final independent evaluation after code freeze (dev, sealed, informal, special;
-run with both engines as appropriate and do not tune on sealed):
+Final hardened evaluation (fresh-session is primary; sequential is the ablation;
+the SEALED round-3 run is non-blind, while `final-sealed-*` preserve the
+blind pre-review run and `post-hardening-sealed-*` / `final-hardened2-sealed-*`
+preserve rounds 1 and 2):
 
 ```bash
-"$TARGET_DIR/release/lng-eval" --engine v9 --split dev \
-  "$EVAL_DIR/eval_dev.tsv" \
-  "$EVAL_DIR/informal_dev.tsv" \
-  "$EVAL_DIR/special_dev.tsv"
-
-"$TARGET_DIR/release/lng-eval" --engine v9 --split sealed \
-  "$EVAL_DIR/eval_sealed.tsv" \
-  "$EVAL_DIR/informal_sealed.tsv" \
-  "$EVAL_DIR/special_sealed.tsv"
+for item in main:eval_dev.tsv special:special_dev.tsv informal:informal_dev.tsv; do
+  name=${item%%:*}; file=${item#*:}
+  "$TARGET_DIR/release/lng-eval" --engine v9 --split dev --errors 50 "$EVAL_DIR/$file" \
+    > "docs/benchmarks/v9-dev-$name.txt"
+  "$TARGET_DIR/release/lng-eval" --engine v9 --split dev --fresh-session --errors 50 "$EVAL_DIR/$file" \
+    > "docs/benchmarks/v9-dev-$name-fresh.txt"
+done
+for item in main:eval_sealed.tsv special:special_sealed.tsv informal:informal_sealed.tsv; do
+  name=${item%%:*}; file=${item#*:}
+  "$TARGET_DIR/release/lng-eval" --engine v9 --split sealed --errors 50 "$EVAL_DIR/$file" \
+    > "docs/benchmarks/final-round3-sealed-$name.txt"
+  "$TARGET_DIR/release/lng-eval" --engine v9 --split sealed --fresh-session --errors 50 "$EVAL_DIR/$file" \
+    > "docs/benchmarks/final-round3-sealed-$name-fresh.txt"
+done
 ```
 
 ### Dataset hashes (SHA-256)
@@ -735,56 +487,66 @@ Line counts: `eval_dev.tsv` 88,001 lines, `eval_sealed.tsv` 88,001 lines,
 `informal_dev.tsv` 4,426 lines, `informal_sealed.tsv` 4,499 lines (all include
 one `#` header line).
 
-## 9. Frozen final evaluation reference (2026-12-18)
+## 9. Final round-3 hardened candidate evaluation reference (2026-12-19)
 
 Authoritative final results and analysis are in
-[`evaluation.md`](evaluation.md). Frozen artifacts:
+[`evaluation.md`](evaluation.md); probe details are in
+[`review-fixes-verification.md`](review-fixes-verification.md). Frozen
+artifacts:
 
-- Engine: `lng-core` 9.0.0 frozen commit `b686302` (core file manifest SHA-256
-  `480170e1d10ee90d0b6c72fd6578a6ef65fba38f2fa74279c5c179a644d3510a`,
-  byte-identical before build, before sealed evaluation, and after all runs).
-  HEAD moved from `3832b1e` to `b686302` (Release Steward freeze/version bump)
-  and then `b1086cc` (Release Steward report/verification commit) during/after
-  the run; `crates/lng-core` did not change.
-- Final evaluator: clean locked release build in `target-final/`
-  (`cargo build --locked --release --bin lng-eval`), SHA-256
-  `202e93f76faa616faf9dc43374ea21460f38d9c7c198b788ef089a2fc3a29e40`;
-  `cargo test --locked --release` passed 32/32.
-- Final v9 overview (sequential primary / `--fresh-session` ablation):
+- Final round-3 hardened candidate: working tree HEAD `d7646d7` plus round-1,
+  round-2, and round-3 post-review fixes; `crates/lng-core` file manifest
+  SHA-256 `7f24eae0f52f365bf8091c192619012a6b376f57af0b61ed52795687f8ef6b4c`
+  (19 files), unchanged before build and after all evaluation.
+- Clean locked evaluator build in `target-final4/`
+  (`cargo build --locked --release --bin lng-eval`): SHA-256
+  `dc7be40dac573c006e49c291c47ebf55c8c22437a5e487156749f5bcbdc5fc2c`
+  (1,643,240 bytes); `cargo test --locked --release` passed **60/60** core tests.
+- Independent review probe verification: **387/389 PASS** — first-round
+  C1/C2/H1–H4/H6/L1 **152/152** (the `$5` H2 probe now passes), round-2
+  N1/N2/N4/N5/N6 **70/70**, round-3 **165/167** (R3-1 51 + 6 extra variants,
+  R3-2 88, R3-4 3, R3-5 10 all pass; R3-3 7 prompt/REPL variants pass, 2 inline
+  Russian shell-prose probes `ssh`/`cat` remain unguarded safe guard gaps).
+  H5/M1/M3 are Windows/UI/glass items not runtime-verified here.
+- Final round-3 v9 overview (**fresh-session primary** / sequential ablation):
 
-| Split | Suite | Sequential recall / precision / FP rate (M/W/FP) | Fresh recall / precision / FP rate (M/W/FP) |
+| Split | Suite | Sequential R / P / FP% (M/W/FP) | Fresh R / P / FP% (M/W/FP) |
 | --- | --- | --- | --- |
-| dev | main | 99.88% / 99.92% / 0.000% (22/38/0) | 97.34% / 99.92% / 0.000% (1,239/37/0) |
-| dev | special | 99.84% / 99.86% / 0.000% (1/6/0) | 98.68% / 99.86% / 0.000% (51/6/0) |
-| dev | informal | 99.37% / 99.77% / 0.000% (9/5/0) | 96.69% / 99.81% / 0.000% (69/4/0) |
-| sealed | main | 99.86% / 99.91% / 0.005% (28/39/2) | 97.21% / 99.91% / 0.005% (1,301/38/2) |
-| sealed | special | 99.72% / 99.67% / 0.073% (4/8/6) | 98.37% / 99.67% / 0.073% (62/8/6) |
-| sealed | informal | 99.42% / 99.82% / 0.000% (9/4/0) | 97.04% / 99.82% / 0.000% (62/4/0) |
+| dev | main | 96.71% / 99.93% / 0.000% (1547/33/0) | 96.71% / 99.93% / 0.000% (1548/33/0) |
+| dev | special | 97.48% / 99.86% / 0.000% (103/6/0) | 97.48% / 99.86% / 0.000% (103/6/0) |
+| dev | informal | 95.88% / 99.81% / 0.000% (87/4/0) | 95.56% / 99.81% / 0.000% (94/4/0) |
+| sealed | main | 96.58% / 99.93% / 0.000% (1609/32/0) | 96.58% / 99.93% / 0.000% (1609/32/0) |
+| sealed | special | 97.09% / 99.86% / 0.000% (119/6/0) | 97.09% / 99.86% / 0.000% (119/6/0) |
+| sealed | informal | 95.46% / 99.81% / 0.000% (97/4/0) | 94.93% / 99.81% / 0.000% (109/4/0) |
 
-- Frozen SEALED outputs (saved with `--errors 50`):
-  `final-sealed-main.txt` / `-fresh.txt`, `final-sealed-special.txt` /
-  `-fresh.txt`, `final-sealed-informal.txt` / `-fresh.txt`.
-  DEV outputs refreshed: `v9-dev-main*.txt`, `v9-dev-special*.txt`,
-  `v9-dev-informal*.txt` (sequential and `-fresh` counterparts).
-- Sealed false positives (8 total): `valid_ru` `аферу.`→`fathe.` and
-  `Иуды,`→`Bels,` (main); `valid_technical_ru` `ИНН`→`BYY` ×3 and
-  `ОС`→`JC` ×3 in English-context carriers (special); 0 in informal. The
-  special `valid_technical_ru` subcategory FP rate is 1.961% (6/306), above
-  0.1%, while overall suite FP rates are 0.005% / 0.073% / 0.000%. DEV has 0
-  FPs in all suites/modes.
-- Sealed wrong changes (39 main, 8 special, 4 informal) are all trailing
-  punctuation-key / stretch-suffix ambiguity (`.`/`ю`, `,`/`б`, multi-dot),
-  not semantic substitutions. All misses are safe abstentions.
-- Sealed suites were evaluated once, after freeze, with no subsequent engine,
-  threshold, or dataset changes and no tuning from sealed results.
-- Final latency (5 runs over 88,000 main DEV rows): median 3.863 s,
-  43.90 µs/row, 22,780 rows/s (min 3.808 s / 43.27 µs; mean 4.006 s) on
-  Linux aarch64, 2 vCPU Neoverse-N1, rustc 1.99.0, release profile. Embedded
-  tables total 1,180,251 bytes (`en.lex` 414,377; `ru.lex` 706,877; `en.tri`
-  19,688; `ru.tri` 39,309).
-- Final dataset hashes (SHA-256): main dev `456d85c1…dc34214`, main sealed
+- Final hardened outputs: DEV `v9-dev-{main,special,informal}.txt` and
+  `-fresh.txt` (blind, `--errors 50`); SEALED
+  `final-round3-sealed-{main,special,informal}.txt` and `-fresh.txt`
+  (`--errors 50`, run once, **non-blind**). Historical records preserved:
+  blind pre-review `final-sealed-*` / `-fresh.txt`, round-1
+  `post-hardening-sealed-*`, and round-2 `final-hardened2-sealed-*`.
+- Residual hardened sealed FPs: **0** in all suites and modes (all pre-review
+  and earlier-round FPs fixed). Residual wrong changes: DEV main 33, special
+  6, informal 4; SEALED main 32, special 6, informal 4 — all trailing
+  punctuation-key / stretch-suffix ambiguity within the evaluation suites.
+  Misses are safe abstentions (N2/R3 single-letter empty/neutral/prior
+  abstentions, short collisions, conservative all-caps/structural guards, and
+  rare unseen Cyrillic words).
+- Targets: precision ≥99.5% and FP rate <0.1% (0.000%) pass everywhere.
+  Recall ≥95% passes in all DEV suites/modes and sealed main/special/seq
+  informal; sealed informal fresh-session is **94.93%** (0.07 pts short of
+  95%). Two inline Russian shell-prose R3-3 probes remain unguarded.
+- Eligibility wording: accepted candidates are a **32-letter word core plus
+  optional trailing punctuation/Unicode suffix** (e.g., `ghbdtn…`, `ghbdtn—`);
+  L1 probes verify 32-char core accepted, 33-char core rejected, and suffix
+  preservation.
+- Final latency (5 runs over 88,000 main DEV rows): min 2.2725 s (25.82 µs/row,
+  38,725 rows/s), median 3.0816 s (35.02 µs/row, 28,556 rows/s), mean 3.4151 s
+  (38.81 µs/row; noisy shared-host load) on Linux aarch64, 2 vCPU Neoverse-N1,
+  rustc 1.99.0, release profile. Embedded tables total 1,180,251 bytes
+  (`en.lex` 414,377; `ru.lex` 706,877; `en.tri` 19,688; `ru.tri` 39,309).
+- Datasets unchanged: main dev `456d85c1…dc34214`, main sealed
   `f0e6a38f…d9995`, special dev `c9a26490…001c1`, special sealed
   `42bee8a0…112f`, informal dev `f0f7070f…82a9`, informal sealed
-  `6f3b8b31…a1d3` (full hashes in Section 8 and `evaluation.md`); frozen
-  output-file hashes are recorded in `evaluation.md` and the output files.
-
+  `6f3b8b31…a1d3` (full hashes in Section 8 and `evaluation.md`). Output-file
+  hashes are recorded in `evaluation.md`.

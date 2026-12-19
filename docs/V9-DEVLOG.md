@@ -1,185 +1,141 @@
 # LNG v9 development log
 
-Last updated: 2026-12-18 (work in progress; update at each milestone and before release).
+Last updated: 2026-12-19 (final round-3 release-candidate record).
 
 ## Current iteration and status
 
-- Branch: `feature/lng-v9-intelligent-correction`, based on `8988c3a` (`Merge LNG 8.1 for Windows x64 (#1)`).
-- Worktree state: shared work on 2026-12-18. Checkpoint `3832b1e` is on `feature/lng-v9-intelligent-correction` with draft PR #2; follow-up commits add the frozen engine/data, version bump to `9.0.0`, final docs and release-candidate verification. Git references are tracked at the end of this file.
-- Goal: LNG 9.0 Windows x64 release candidate with a portable EN/RU correction engine (`crates/lng-core`), automatic correction improvements (short words, bounded context, curated informal vocabulary, repeated-letter handling, punctuation keys, preservation guards), a manual Pause/Break check, freshness-bounded glass refraction, focus/positioning hardening, evaluation tooling, Linux core CI and Windows packaging.
-- Release-candidate state: engine and tables are frozen; root `Cargo.toml`/`Cargo.lock` are `9.0.0`; frozen dev/sealed evaluation outputs and consolidated `docs/benchmarks/evaluation.md` are committed under `docs/benchmarks/`; Windows and Linux CI are green and the `LNG-v9.0-Windows-x64.zip` artifact/checksums are verified for commit `b686302`; performance audit `docs/benchmarks/performance.md` is committed; interactive Windows verification, independent review, release tag and final release notes remain pending. `V9.md` exists; `scripts/package.ps1` selects `V9.md` for 9.x and keeps `V81.md` for 8.1.
+- Branch: `feature/lng-v9-intelligent-correction`, draft PR #2, base `8988c3a` (`Merge LNG 8.1 for Windows x64 (#1)`).
+- State: **engine, Windows code and data are frozen** at the final round-3 hardening fixes on top of `d7646d7`; root package and `Cargo.lock` are **9.0.0** (`crates/lng-core` 9.0.0, no third-party dependencies).
+- Release candidate: `v9.0.0-rc.1` pre-release tagged at the exact final commit built by CI, with `LNG-v9.0-Windows-x64.zip` and `.sha256` attached. Exact final commit hash, CI run URL, test counts, artifact sizes/hashes and release URL are recorded in the release notes and PR #2 (no post-tag documentation commits). **v8.1 remains the latest stable release** until/unless the RC is promoted.
+- Scope delivered: portable EN/RU correction engine (`crates/lng-core`) with final round-1/2/3 review hardening, Windows automatic correction + manual Pause check + hooks/run freshness, per-column perishable glass, focus/positioning/geometry reliability, plugin tests in CI, synthetic offline glass evidence (`v9-evidence/` + `tools/render_preview/`), independent review reports, final dev/sealed evaluation and release documentation.
+- Explicitly not done before RC: Windows interactive verification (desktop replacement, Pause, glass timers/DPI/multi-monitor, Edge/Notepad++/Qt/practice, undo grouping), native Windows runtime memory/latency measurements, top-level project `LICENSE` decision, promoting the pre-release to stable.
 
-## Baseline measurements (LNG 8.1)
+## Final metrics (verified against `docs/benchmarks/evaluation.md`)
 
-Recorded for the frozen 88,000-row development benchmark (48,000 wrong-layout targets, 40,000 valid words):
+Format: recall / precision / FP rate. **Fresh-session is primary** (resets the transient numeric session prior per row; v8.1 has no session state); sequential is the sustained-session ablation. Final dev is blind; final round-3 sealed is **non-blind** (performed after review inspected earlier aggregates), with no sealed tuning; historical blind pre-review outputs remain in `final-sealed-*.txt` (8 FPs) and round-1/round-2 outputs in `post-hardening-sealed-*` / `final-hardened2-sealed-*`.
 
-| Metric | v8.1 baseline |
-| --- | --- |
-| Overall recall | 43.13% |
-| Precision | 99.36% |
-| False-positive rate | 0% |
-| Per-length recall, lengths 1 / 2 / 3 / 4 / 5 / 6-10 / 11+ | 0% / 0% / 0% / 46.20% / 81.93% / 84.17% / 86.40% |
-| Original development corpus (`tests/corpus.txt`) | 331 / 427 recovered (77.5%), 0 rewrites of correct input |
+| Suite | v8.1 dev | v9 dev fresh | v9 dev seq | v8.1 sealed | v9 sealed round-3 fresh | v9 sealed round-3 seq | Pre-review blind sealed (historical, seq) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Main Tatoeba (88,000 rows) | 42.69% / 99.36% / 0.000% | **96.71% / 99.93% / 0.000%** | 96.71% / 99.93% / 0.000% | 42.80% / 99.39% / 0.000% | **96.58% / 99.93% / 0.000%** | 96.58% / 99.93% / 0.000% | 99.86% / 99.91% / 0.005% (2 FP) |
+| Special authored (12,601 dev / 12,461 sealed) | 48.72% / 99.39% / 0.024% | **97.48% / 99.86% / 0.000%** | 97.48% / 99.86% / 0.000% | 48.74% / 99.48% / 0.000% | **97.09% / 99.86% / 0.000%** | 97.09% / 99.86% / 0.000% | 99.72% / 99.67% / 0.073% (6 FP) |
+| Informal/slang (4,425 dev / 4,498 sealed) | 53.15% / 99.32% / 0.000% | **95.56% / 99.81% / 0.000%** | 95.88% / 99.81% / 0.000% | 55.81% / 98.96% / 0.088% | **94.93% / 99.81% / 0.000%** | 95.46% / 99.81% / 0.000% | 99.42% / 99.82% / 0.000% |
 
-Additional verified v8.1 baseline from `docs/benchmarks/v81-special-dev.txt` (special dev suite, 12,987 rows: 4,474 targets, 8,513 valid): recall 49.78%, precision 99.15%, FP rate 0.094% (8 false positives, 11 wrong rewrites). v8.1 Windows release evidence: 71 release tests passed, interactive host matrix in `v81-evidence/RESULTS.md`.
+- **0 FPs** in all final dev suites/modes and all round-3 sealed suites/modes; precision ≥99.81% everywhere.
+- **Target miss:** sealed informal fresh recall **94.93%** is 0.07 points below the 95% target (sequential 95.46% passes). Recall dropped from earlier rounds because round-2/R3 fixes deliberately added conservative abstentions (single-letter/empty-context, punctuation wrappers, abbreviations) to prevent text corruption.
+- **Wrong changes** in the final suites are trailing punctuation-key/stretch ambiguity (`.`/`ю`, `,`/`б`, multi-dot): DEV main 33 / special 6 / informal 4; SEALED main 32 / special 6 / informal 4. No semantic/capitalization corruption in suite wrong changes.
+- **Probe verification:** **387/389 pass** (first-round 152/152, round-2 70/70, round-3 165/167). The 2 failures are documented safe guard gaps (inline Russian-prose shell arguments `"Мы запустили ssh "` and `"Выполни cat "` still correct `ghbdtn`→`привет`; missed protection, not corruption).
+- **Core tests:** **60/60 pass**. Full per-category/length/flag tables, independent metric recount and failure analysis are in `docs/benchmarks/evaluation.md`; methodology/dataset hashes in `methodology.md`; probe table in `review-fixes-verification.md`.
 
-## Measurements: v8.1 vs v9.0 candidate
+## Review rounds and resolutions
 
-Final v9 dev and sealed numbers below are copied from the frozen-engine evaluation outputs in `docs/benchmarks/` (`v9-dev-*.txt`, `final-sealed-*.txt`); the consolidated report is `docs/benchmarks/evaluation.md` with methodology in `docs/benchmarks/methodology.md`. "Sequential" is the evaluator's shared-session default; "fresh" resets the context session for every row.
+- **Round 1** (`docs/review/independent-review.md`): found C1 sentence-start/session collisions, C2 punctuation-key token corruption, H1 URL/possessive context, H2 shell/domain guards, H3 acronym all-caps rules, H4 unknown fallback overriding source context, H5 stale auto-edit run across mouse/caret, H6 shared-Cyrillic Kazakh/Ukrainian protection, M1 glass TTL/leading-strip/fade/invalidation, M2 benchmark primary-metric/docs, M3 Windows/UIA/plugin CI gaps. Resolutions: deterministic context/session evidence rules, punctuation/wrapper/prompt guards, URL/shell/domain handling, generalized all-caps/acronym and Russian-abbreviation protection, expanded Kazakh/shared-Cyrillic protection, `WH_MOUSE_LL` + idle/Space freshness, per-column glass TTL/fade + invalidation, fresh-session primary reporting, bounded UIA shutdown/detach + layout-poll lifecycle + plugin session update.
+- **Round 2** (`docs/review/independent-review-round2.md`): found N1 punctuation-key residual corruption, N2 isolated single-letter ToRu FPs, N3 recall tradeoffs/over-broad guards, N4 acronym variants, N5 proper-name/technical abbreviation residuals, N6 Windows shell prompts, N7 glass/timer static residuals, N8 docs/CI gaps. Resolutions: exact/wrapper/boundary punctuation checks, single-letter conservative rules requiring current-Russian context, narrower collision/unknown floors, protected Russian abbreviation list, expanded Windows/Unix prompt guards, timer failure fallback + all-expired `next_wake` handling, per-column glass integration; recall tradeoff accepted and documented.
+- **Round 3** (`docs/review/independent-review-round3.md`): verdict **“Ready for v9.0 release candidate with documented limitations”** (not stable sign-off until docs sync and Windows interactive/runtime verification). Found R3-1 wrapper/partial/normalized bypasses, R3-2 lowercase/Title Russian abbreviations, R3-3 prompt/REPL/inline-shell variants, R3-4 doc precision issues, R3-5 empty-context `Иуде`/`Иуду`. Final micro-fixes implemented for R3-1/R3-2/R3-4/R3-5 and 7 prompt/REPL variants; F's 389-probe harness confirms 387/389 with only the 2 inline shell-prose safe gaps. The round-3 reviewer later issued `docs/review/independent-review-round3-addendum.md`, independently verifying the final R3 micro-fix against manifest `7f24eae0…` and 60/60 core tests (all required probes pass; verdict “Ready for v9.0 release candidate with documented limitations” still stands). The addendum notes one pre-existing minor lowercase/Title `пп`/`Пп` English-context variant (`gg`/`Gg`; uppercase `ПП` safe; not a regression) and confirms the 2 inline shell-prose gaps are the only probe failures.
+- **Documentation/release sync**: README/V9/devlog/release checklist updated to final behaviors/metrics; scratch paths removed from research/benchmark/review docs; performance.md labeled historical pre-review snapshot with final round-3 latency note; short-word analysis labeled historical pre-round-1 analysis; synthetic offline previews clearly labeled (not interactive evidence); plugin example tests added to CI; workflow pinned SHAs kept.
 
-| Suite / metric | v8.1 baseline | v9.0 candidate (sequential) | v9.0 candidate (fresh session) |
-| --- | --- | --- | --- |
-| Main dev `eval_dev.tsv` (88,000 rows: 48,000 targets, 40,000 valid) | 42.69% / 99.36% / 0.000% (`docs/benchmarks/methodology.md`) | **99.88% / 99.92% / 0.000%** (22 missed, 38 wrong, 0 FP) | **97.34% / 99.92% / 0.000%** (1,239 missed, 37 wrong, 0 FP) |
-| Main sealed `eval_sealed.tsv` (88,000 rows) | not evaluated for v8.1 | **99.86% / 99.91% / 0.005%** (28 missed, 39 wrong, 2 FP) | **97.21% / 99.91% / 0.005%** (1,301 missed, 38 wrong, 2 FP) |
-| Special dev `special_dev.tsv` (fixed 12,601 rows: 4,331 targets, 8,270 valid) | 48.72% / 99.39% / 0.024% (`v81-special-dev.txt`) | **99.84% / 99.86% / 0.000%** (1 missed, 6 wrong, 0 FP) | **98.68% / 99.86% / 0.000%** (51 missed, 6 wrong, 0 FP) |
-| Special sealed `special_sealed.tsv` (12,461 rows: 4,292 targets, 8,169 valid) | not evaluated for v8.1 | **99.72% / 99.67% / 0.073%** (4 missed, 8 wrong, 6 FP) | **98.37% / 99.67% / 0.073%** (62 missed, 8 wrong, 6 FP) |
-| Informal dev `informal_dev.tsv` (4,425 rows: 2,207 targets, 2,218 valid) | 53.15% / 99.32% / 0.000% (`docs/benchmarks/informal.md`) | **99.37% / 99.77% / 0.000%** (9 missed, 5 wrong, 0 FP) | **96.69% / 99.81% / 0.000%** (69 missed, 4 wrong, 0 FP) |
-| Informal sealed `informal_sealed.tsv` (4,498 rows: 2,227 targets, 2,271 valid) | not evaluated for v8.1 | **99.42% / 99.82% / 0.000%** (9 missed, 4 wrong, 0 FP) | **97.04% / 99.82% / 0.000%** (62 missed, 4 wrong, 0 FP) |
-| Original corpus (`tests/corpus.txt`) | 331 / 427 (77.5%), 0 rewrites | Windows test gate (`total == 427`, `hits >= 420`, 0 rewrites) passed in CI run `50389346930` | n/a |
-| 88k-row dev per-length recall (1/2/3/4/5/6-10/11+) | 0 / 0 / 0 / 46.20 / 81.93 / 84.17 / 86.40% (original baseline capture) | 99.97 / 99.96 / 99.93 / 99.70 / 99.95 / 99.85 / 99.73% | 78.10 / 94.24 / 99.78 / 99.64 / 99.92 / 99.85 / 99.73% |
-| Windows release tests | 71 passed (v8.1) | 129 passed (CI run `50389346930`) | n/a |
-| Linux `lng-core` release tests | n/a (crate did not exist) | 32 passed locally and in Linux CI (run `50389346930`) | n/a |
-| Windows package and SHA-256 | archived in GitHub Releases | `LNG-v9.0-Windows-x64.zip`, 2,560,505 bytes, SHA-256 `269a3d4504d823ad424221efbebf317749fbc8d70e3473fa3b47ace954f5851b` (verified from CI artifact) | n/a |
+## Final code behaviors documented for release
 
-Unit counts, per-category/length/flag breakdowns, error samples and dataset hashes are in the referenced `docs/benchmarks/` files.
+### Automatic correction (`src/auto_edit.rs`, `src/correction.rs`, `crates/lng-core`)
 
-## Release-candidate CI and artifact verification (commit `b686302`)
+- Enabling auto-correct installs both `WH_KEYBOARD_LL` and `WH_MOUSE_LL`; disabling/exit removes both hooks and clears the session prior. Callbacks never translate keys, store characters, read mouse coordinates or swallow input.
+- Keyboard hook counts up to **33 typed positions** with a **1,500 ms** idle gap reset; a Space more than **2,000 ms** after the last counted key is ignored as stale; mouse button/wheel events reset run+serial atomically. Non-key events, arrows/Enter/Tab/Esc/Delete, IME keys, and modifier combos reset the run.
+- Engine eligibility is a **32-letter word core plus optional trailing punctuation/Unicode suffix** (33-character outer limit); a 33-letter core is rejected. Candidates must contain at least one alphabetic character; pure punctuation/bracket/quote/digit tokens are rejected at extraction.
+- Manual **Pause/Break** (`VK_PAUSE`, no modifiers, auto-correct enabled) queues a check of the word immediately before the caret without requiring/adding a trailing space, preserves width and requests the layout; the cross-app listener supports it (Typing test/plugin use Space only).
+- Context: automatic reads span at most **200 UTF-16 units**, including a **~160-character preceding context** window; manual reads need no trailing space. Retries after Space/Pause are `[4, 12, 24] ms` (40 ms total) and native Edit/RichEdit cross-thread messages are capped at **30 ms**. Replacement preserves UTF-16 width, verifies selection/focus/editability/password/state, then replaces via `EM_REPLACESEL` (native Edit/RichEdit) or a Shift+Left+Unicode `SendInput` batch and posts `WM_INPUTLANGCHANGEREQUEST`.
+- Session prior: a global decaying numeric `f32` prior is kept in memory only (no text), updated via transient context analysis, cleared on disable; collisions require current-sentence evidence. Because the prior is shared, the benchmark uses fresh-session as primary and sequential as an ablation.
+- Guards: punctuation-key/wrapper/boundary rules, URL/domain/extension/path/email guards, shell/PowerShell/REPL/code-context guards, all-caps/acronym and Russian-abbreviation protection, Kazakh and other non-Russian Cyrillic (shared-Cyrillic words + sentence context), protected identifiers/brands and transliteration protection. Two inline Russian shell-prose gaps (`ssh`/`cat`) remain safe false negatives; no known silent corruption remains in the 389-probe set.
 
-- Workflow run: https://github.com/sshdw/lng/actions/runs/50389346930 (pull_request trigger on draft PR #2).
-- Jobs: `linux-core` success (32 core tests passed, `lng-eval` built); `windows-x64` success (129 release tests passed, 32 core tests passed, package verification passed, artifact uploaded).
-- Downloaded artifact (verified locally): `LNG-v9.0-Windows-x64.zip`, 2,560,505 bytes, SHA-256 `269a3d4504d823ad424221efbebf317749fbc8d70e3473fa3b47ace954f5851b`; `.sha256` matches.
-- Archive contents (5 files, all verified against internal `SHA256SUMS`): `lng.exe` (1,644,544 bytes, `34845cd87031311515e14bab517aaf3b807cfbf27f09d24d7cbc8ecc826dc0ad`), `plugins/LNG/LNG.dll` (1,360,896 bytes, `30b68161898c7443dcfe6b0e211636d82d8b1c919474f0422d125ce23121f412`), `V9.md` (10,334 bytes, `4d404353d476e7530240b228ec5f18a41d07662ef335aeabbb583ee2fdad4187`), `THIRD-PARTY-NOTICES.txt` (6,409 bytes, `6181bc9f8a6424752ac1490f0282dde54735e5ffe9adc5abc2b470c7ac632561`), `SHA256SUMS`.
-- Packaged `V9.md` and `THIRD-PARTY-NOTICES.txt` match the repository copies byte-for-byte. GitHub uploaded-artifact zip digest: `fcd01887813c31a5e7f98bb9f9b513b98a83a232c98f9aa7b18e8a027cafbff0`.
-- Non-blocking annotation: GitHub warns Node.js 20 is deprecated for the pinned `actions/upload-artifact` v4 action; the job passed. `cargo test --bin lng` does not execute `examples/lng_npp.rs` tests; the plugin is built and packaged.
-- `docs/release/v9.0-release-candidate.md` records the full verification values and remaining release gates.
+### Glass freshness (`src/backdrop.rs`, `src/present.rs`, `src/glass.rs`)
 
-## Research summaries
+- **Per-column TTL/fade:** each captured map column carries its own timestamp; **480 ms TTL**, **96 ms linear fade** to live material. Leading strips use a **4-cell margin** and old columns keep their original timestamps (never renewed). A frame stays alive while any column is live; expired columns fall back individually. Rendering uses per-sample retention for transmission and adaptive tint/shadow/rim, so expired/neutral fallback matches `backdrop = None`.
+- **Stationary schedule:** one-shot wake at fade start (**~384 ms** after capture), bounded **~32 ms** fade ticks, final expiry; stops at expiry. No backend timer/idle wake when no frame is alive; animation timer only while on-screen/unsettled; 24 ms layout poll only while a text field is authorized.
+- **Failure handling:** if `SetTimer` fails or the pill HWND is unavailable, the frame is dropped immediately to live fallback and the pill hides if even that live redraw fails.
+- **Capture rules:** fail closed on display affinity (query must succeed and report affinity 0); one monitor only; never overlaps visible pill; full/multi-monitor/legal-rect checks. Window-level move/show/hide on the active foreground root, scroll/content-scroll WinEvents and foreground changes invalidate/recompose once; caret/child churn does not.
+- **Resources:** 1:1 physical-pixel grid up to 262,144 cells (~1 MiB), 8..=2048 × 8..=384 capture bounds, ≤512 KiB supersampling scratch, no screenshots written, in-memory map discarded on hide/expiry; high contrast/transparency-off still solid. Cosmetic partial-column shadow/adaptive stats use frame-level retention until all columns expire (non-blocking).
 
-- `docs/research/external-solutions.md` (Agent A): reviewed LNG 8.1 mechanics and 15+ external tools. Key findings: 8.1 skipped all 1-3 letter words, rejected unknown 4-letter words via a frequent-list gate, rejected punctuation-key words and stretched words inconsistently; Switch Please (MIT, already credited) provided the 8.1 baseline plus context/learned-exception ideas; PolterType/UaSwitch/Kright/ruSwitch/Switcher offered useful MIT-algorithm patterns; GPL/AGPL/MPL/proprietary code and models were rejected. Licence-clean data recommendation: Tatoeba exports plus curated tables; Windows APIs reviewed (UIA text ranges, `EM_REPLACESEL`, `SendInput`, layout switching, optional `ISpellChecker`, IME guard); TSF rejected as high-cost for v9. Dataset decision recorded in the notices: v9 tables use Tatoeba full exports (CC BY 2.0 FR) plus original LNG slang lists; `hermitdave/FrequencyWords` was downloaded for exploratory comparison only and is not present in the embedded tables (confirmed by `tools/build_language_tables.py`).
-- `docs/research/focus-pill-review.md` (Agent H): static review of caret tracking, geometry and visibility lifecycle (findings H1-H14). Highest-risk items: mouse-cursor fallback painting at arbitrary pointer positions, virtual child hide/destroy permanently hiding the pill in Chromium/Electron, implausible/stale/offscreen geometry, unchecked arithmetic in placement, stale UIA results, foreign caret events, flapping above/below without hysteresis, ghost pixels after presenter failures, Scintilla read-only fall-through, event timestamp ordering, tray menu overlap, hit-testing coordinate truncation, and browser tab-switch gaps. Pure geometry/evidence tests and validation rules were proposed.
-- `docs/research/liquid-glass.md` (Agent G): diagnosis of the v8.1 backdrop cache (failure modes F1-F13: stationary freeze, no retry, self-overlap, hide reversal, coarse 2x-downsampled grid, faded seams, frozen foreign overlays, black/protected pixels, redundant uploads, premultiplied inconsistencies). Recommended "perishable capture" (Plan A): TTL-bound frames, live fallback, scene-epoch invalidation, legal capture rectangles, 1:1 physical-pixel grid up to 1 MiB, premultiplied `over()`, ULW suppression, optical refinements; Plan B rim-only glass deferred; Windows.Graphics.Capture/DWM acrylic/PrintWindow/undocumented blur rejected.
-- `docs/benchmarks/v81-special-dev.txt` (Agent F): v8.1 baseline on the independently authored special suite (short/isolated, short/context, punctuation keys, technical preservation, Kazakh, transliteration, unknown recovery, runs, mixed language, rapid typing, capitalization) with per-category and per-length breakdowns.
-- `docs/benchmarks/evaluation.md` (Agent F) and `docs/benchmarks/short-word-context-analysis.md` (Agent C): final dev/sealed metrics, per-category/length/flag breakdowns, fresh-session ablation, failure analysis, safe-bundle analysis, limitations and reproducibility; `docs/benchmarks/informal.md` documents the informal suites and baseline.
+### Focus, positioning, tray, plugin (`src/focus_track.rs`, `src/pill_geom.rs`, `src/present.rs`, `src/tray.rs`)
+
+- Cursor fallback removed for unreliable caret geometry; anchor evidence validated for plausibility, host/monitor containment, freshness, element identity and non-password state. Sticky above/below hysteresis wired with clearance and flip motion suppression; i64/saturating geometry math; empty/oversized/negative work handling; 32-bit `GetCursorPos` hit-testing with signed fallback; display-change owner/liveness validation.
+- Virtual-child hide/destroy reclassifies instead of permanently hiding; wrapping WinEvent timestamp ordering uses `0` as startup sentinel; Scintilla read-only/unavailable/absent distinct; UIA enabled/focus/offscreen checks; menu/move-size GS flags block classification; tray menu hides pill before opening; bounded **1 s** UIA shutdown/join with detach on timeout; layout polling only while authorized.
+- Notepad++ plugin reads bounded 240-byte preceding context, preserves token width, and observes the session prior only after successful apply; its **4** unit tests now run in CI (`cargo test --locked --release --example lng_npp`). Practice uses 120 UTF-16 units of bounded context and discards text on close.
 
 ## Workstreams and responsibilities
 
-| Agent | Responsibility | Status on 2026-12-18 |
+| Agent | Responsibility | Final status |
 | --- | --- | --- |
-| A | External solutions, licences, datasets and Windows API research | Complete; report in `docs/research/external-solutions.md` |
-| B | Portable `lng-core` engine, scoring/context/transliteration/tables, `lng-eval` | Frozen for RC evaluation; 32 core tests in current worktree; final docs landing in `docs/benchmarks/` |
-| C | Short-word/context/punctuation/stretch analysis and future extensions | Findings folded into `lng-core`; deferred ideas listed below |
-| D | Curated English/Russian informal vocabulary lists | Complete; `tools/slang_en.txt` and `tools/slang_ru.txt` compiled into lexicons |
-| E | Windows integration: `auto_edit`, Pause trigger, practice/plugin, packaging compatibility | In progress; Windows re-verification pending |
-| F | Tatoeba splits, evaluation datasets, special/informal benchmarks, baseline capture | Datasets, dev/sealed outputs and consolidated `docs/benchmarks/evaluation.md` complete |
-| G | Glass/backdrop research and perishable-frame rendering changes | Implemented in worktree; Windows visual/perf verification pending |
-| H | Focus/positioning review and hardening | Most review items implemented; residual items listed below |
-| I | Performance and resource measurements | `docs/benchmarks/performance.md` complete for portable core + static Windows audit; native Windows runtime measurement plan pending |
-| J | Cross-cutting review, verification integration, PR/release preparation | Independent review `docs/review/independent-review.md` pending; PR #2 draft updated |
+| A | External solutions, licences, datasets, Windows API research | Complete (`docs/research/external-solutions.md`) |
+| B | Portable `lng-core` engine/scoring/context/tables/transliteration/kazakh/lng-eval | Frozen; 60 core tests; final round-3 verified by F |
+| C | Short-word/context/punctuation/stretch analysis | Historical analysis committed (`docs/benchmarks/short-word-context-analysis.md`), superseded by final evaluation |
+| D | Curated EN/RU informal vocabulary | Complete; compiled into lexicons |
+| E | Windows integration: auto_edit hooks, correction, plugin, practice, tray follow-ups | Frozen; Windows-target checks/CI; interactive verification pending |
+| F | Datasets, final evaluation, probe verification | Complete: final dev/round-3 sealed outputs, evaluation.md, methodology.md, review-fixes-verification.md, 387/389 |
+| G | Glass per-column TTL/fade/timers/affinity/invalidation + synthetic offline preview harness | Frozen; static/unit verified in CI; Windows runtime/interactive pending |
+| H | Focus/positioning/geometry hardening + independent reviews | Frozen; unit/synthetic verified; browser tab-switch revalidation remains future work |
+| I | Performance and memory audit | `performance.md` committed as historical pre-review snapshot with final round-3 latency note; Windows runtime measurements remain planned |
+| J | Independent review rounds 1-3 | Complete reports in `docs/review/`; round 3 + addendum verify final micro-fix; verdict ready for RC with documented limitations |
 
-Session identifiers are not recorded in this shared worktree; all workstreams operated on the same branch and worktree.
+## Changes implemented (final candidate)
 
-## Changes implemented so far (verify against final commit)
+- **Core (`crates/lng-core`)**: final 60-test engine with frequency lexicons (45k EN + 1,041 slang; 75k RU + 3,541 slang), smoothed quantized trigram tables (total 1,180,251 bytes), 32-letter-core+optional-suffix mapping, repeated-letter normalization preserving output width, bounded context estimator, global numeric session prior, transliteration protection, generalized acronym/all-caps + Russian abbreviation lists, URL/shell/prompt/domain guards, punctuation wrapper/boundary rules, Kazakh/other-Cyrillic protection, `lng-eval` with fresh-session mode.
+- **Windows**: `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks + idle/Space freshness; Pause manual check; bounded context/width checks; punctuation-token extraction; plugin/practice updates; per-column glass with timer-failure/affinity/invalidation; focus/positioning/tray/UIA shutdown/layout-poll hardening; plugin example tests enabled in CI.
+- **Evidence/tooling**: `tools/render_preview/` (stdlib Python + stub Windows APIs compiling real `glass.rs`/`backdrop.rs`, extracts `main:src/glass.rs` via git) and `v9-evidence/` PNGs/README (synthetic offline previews only; no Windows capture/DirectWrite).
+- **Docs**: final `docs/benchmarks/evaluation.md`, `methodology.md`, `review-fixes-verification.md`, historical `post-hardening-sealed-*` / `final-hardened2-sealed-*` / `final-round3-sealed-*` / blind `final-sealed-*`, `docs/review/independent-review*.md`, updated README/V9/devlog/release checklist/notices, scratch paths removed from tracked docs.
+- **CI**: `.github/workflows/windows.yml` `linux-core` (core tests + lng-eval build) and `windows-x64` (`build.ps1`, bin tests, core tests, **plugin example tests**, `package.ps1`, pinned upload-artifact v4).
 
-### Portable core and correction engine
-- Added workspace member `crates/lng-core` (`9.0.0`, no third-party dependencies) with `layout`, `score`, `tables`, `translit`, `context`, `engine`, `v81` baseline, binary `lng-eval`, and research examples `probe`/`analyze_suffix`. Root package now depends on `lng-core`; `src/correction.rs` re-exports it and keeps Windows physical-layout validation (`0x409`/`0x419` standard layouts only).
-- Embedded tables in `crates/lng-core/src/data/`: English 46,041 lexicon entries (45,000 corpus + 1,041 slang), 19,683-byte trigram table; Russian 78,541 entries (75,000 corpus + 3,541 slang), 39,304-byte trigram table. Built from Tatoeba full per-language exports using sentence IDs `% 10 < 8` for training (dev `% 10 == 8`, sealed `% 10 == 9` excluded), with source hashes in `build_stats.txt` and notices.
-- Engine features: physical US/RU mapping with punctuation-key candidates and trailing punctuation/case preservation; 64-bit FNV-1a hashed frequency lexicons; smoothed quantized trigram conditional log-probability models; conservative known/unknown decision thresholds including context-dependent 1-3 character words; repeated-letter normalization for scoring that preserves output letters/length (`ghbdtttn` -> `привееет`); bounded context-language estimation over the preceding sentence fragment; a decaying numeric session prior (no text stored); Russian transliteration protection (`privet`, `kak`, `spasibo`, ...); protected identifiers/brands, domain/TLD guard, mixed-case/mixed-script/Kazakh/digit rejection; lexicon + trigram unknown-word fallback. 22 Linux `lng-core` unit tests pass in the current worktree snapshot.
-- Preserved 8.1 detector in `crates/lng-core/src/v81.rs` with `profiles_v81.rs`, `eng.bin`, `rus.bin` for baseline evaluation only.
+## Decisions and rejected approaches
 
-### Automatic correction and Windows integration
-- `auto_edit.rs`: automatic Space check now accepts 1-33 typed key positions; manual **Pause/Break** check (`VK_PAUSE`, no modifiers, auto-correct enabled) inspects the word immediately before the caret and replaces it in place without appending a space. Reads bounded preceding context (160 characters; at most 200 UTF-16 units), retries at 10/30/50 ms, preserves UTF-16 length, verifies selection/focus/password/editable state before replacement, and keeps the existing native Edit/RichEdit `EM_REPLACESEL` and UIA `SendInput` replacement paths. Tests cover short/context/manual parsing and width equality.
-- `correction.rs` tests updated for v9 examples, guards, punctuation keys, stretches, session prior and corpus recovery gate (`>= 400/427`).
-- `practice.rs` and `examples/lng_npp.rs` use the v9 context engine with bounded preceding text (practice reads up to 120 UTF-16 units; plugin reads up to 240 bytes from Scintilla) and preserve token width. Plugin about box still documents Space-triggered correction.
-- Tray menu now cancels interaction and hides the pill before opening the context menu; `auto_edit` hooks are unchanged in privacy behavior (position counting only, passes input through).
+- **Data/licensing:** Tatoeba full exports (CC BY 2.0 FR, pinned hashes/attribution/modification notes) + original LNG slang lists; v8.1 baseline CC0 tables preserved. `hermitdave/FrequencyWords`, wordfreq, SCOWL/Hunspell, dwyl, Wiktionary, OpenCorpora and Urban Dictionary data are not embedded; no GPL/AGPL/MPL/proprietary code or models reused; Switch Please MIT notice retained for 8.1 baseline only; `tools/render_preview` uses only repository code and Python stdlib.
+- **Safety/conservatism:** fresh-session primary benchmarking; collisions require current-sentence evidence; single-letter/empty-context abstention preferred over corruption; width-preserving replacement; opt-in auto-correct; no retained typed text (numeric prior only), no clipboard, no network/logs; only standard US/RU pairs; hook mouse reset uses no coordinates.
+- **Review tradeoff accepted:** round-2/round-3 fixes reduce recall vs pre-review (96.71% vs 97.34% main dev fresh; 94.93% sealed informal fresh misses 95% by 0.07) to remove critical corruption/FPs and honor protection probes; documented as RC limitations, not hidden.
+- **Glass:** perishable per-column capture with live fallback and fail-closed affinity; rejected unbounded stationary cache, Windows.Graphics.Capture, PrintWindow, DWM acrylic, undocumented blur, and deferred rim-only live-glass Plan B + hide/capture/show refresh.
+- **Deferred features:** TSF COM service, ONNX/LSTM, `ISpellChecker`, undo-learning, IME guard, per-app rules, browser tab-switch revalidation, inline shell-arg guard extension (post-RC hardening candidates).
 
-### Glass freshness and rendering
-- `backdrop.rs`: perishable frames with `FRAME_TTL_MS = 480`, `FRAME_FADE_MS = 96`, linear retention fade to live material, `next_deadline`/`expire`, legal capture rectangles (inside one monitor, not intersecting visible pill), 1:1 physical-pixel grid capped at `MAX_CELLS = 262_144` (~1 MiB) with `SRCCOPY` when cell size is 1, frame stats (mean luma/busy), leading-strip extension, per-frame timestamps and invalidation/generation tracking. Unit tests cover grid caps, frame sampling/fade, expiry state machine, capture legality, strips/extend, and stats.
-- `present.rs`: one-shot `TIMER_BACKDROP` expiry wake, coalesced backdrop invalidation message (`WM_APP_BACKDROP_DIRTY`), hidden/expired frames recomposed as live material, failure paths hide instead of leaving stale pixels, submitted-frame signature + hit-digest suppression of redundant `UpdateLayeredWindow` calls, backdrop timer cleanup on hide/stop, display change invalidates backdrop. `render_proof.rs` adds deterministic expiry-to-live fallback test across 96/144/240 DPI.
-- `glass.rs`: premultiplied `over()` helper replacing separate alpha/color updates; glint now adds premultiplied white; DPI-floored highlight widths; adaptive tint/shadow/transmission from frame stats with retention fade; inner top crescent; rim rolloff by luminance; text coverage averaging; all adaptive effects fade to identical live fallback at expiry. Tests in `render_proof.rs` assert channel <= alpha invariant.
-- `focus_track.rs` adds WinEvent hooks for scrolling/content-scrolled events and marks the backdrop dirty on foreground/location/scroll events (coalesced on the UI thread).
+## Performance and memory
 
-### Focus, geometry and positioning
-- `pill_geom.rs`: saturating i64 placement math, sanitized zero/negative sizes, empty-work handling, work-origin alignment for oversized windows, `place_sticky` above/below hysteresis with minimum clearance (wired into `present.rs` with side-flip motion suppression), pure `AnchorEvidence`/`AnchorBounds` validation (`validate_anchor`, `select_anchor`, `result_is_fresh`, confidence thresholds) and extensive boundary tests.
-- `focus_track.rs`: anchor validation before every reveal (host/monitor containment, plausibility, freshness, identity where required); removed unconditional mouse-cursor fallback (blinking caret without geometry hides); `UiaPod` carries `started_ms`, `source`, `non_password`; UIA state checks (enabled/keyboard focus/offscreen); native read-only cross-check; Scintilla read-only/unavailable/absent states handled explicitly; virtual child hide/destroy reclassifies instead of permanently hiding; event timestamps reject stale notifications; foreign caret/location events require current input witness; menu/move-size GUI flags block caret classification; root/input visibility checks; tray foreground event hides pill; `LABELS` refresh logic retained.
-- Presenter failure paths (`layout_now`/redraw/backdrop expiry) hide rather than leaving frozen pixels; `place_current` validates owner/labels; side flip avoids animated traverse.
+- Final round-3 portable core (`docs/benchmarks/evaluation.md` §13): clear locked build; `lng-eval` on 88,000 main dev rows (5 runs, shared Linux aarch64 host) min **25.82 µs/row**, median **35.02 µs/row**, mean 38.81 µs/row; evaluator binary 1,643,240 bytes, SHA-256 `dc7be40dac573c006e49c291c47ebf55c8c22437a5e487156749f5bcbdc5fc2c`; tables 1,180,251 bytes (`en.lex` 414,377 / 46,041 entries, `ru.lex` 706,877 / 78,541, `en.tri` 19,688, `ru.tri` 39,309).
+- `docs/benchmarks/performance.md` is a historical pre-review snapshot (commit `b686302`, 32 core tests): Linux portable-core latency/allocation/memory measurements, static Windows idle/timer/memory audit and optimization recommendations (allocation-light transliteration, remove map_core Vec rebuilding, coalesce context analysis, async retry queue, lazy frame stats) remain future work. Native Windows private working set/handle/CPU/capture/compose/end-to-end latency were not measured on Linux and remain a measurement plan.
 
-### Tooling, CI, docs, packaging
-- `.github/workflows/windows.yml`: added `linux-core` job (`ubuntu-latest`, `cargo test --locked --manifest-path crates/lng-core/Cargo.toml --release`, build `lng-eval`) and extended `windows-x64` with `-p lng-core` tests and pinned `actions/upload-artifact` upload of `target/dist/*.zip` and `*.sha256`.
-- `scripts/build.ps1` builds `-p lng` explicitly; `scripts/package.ps1` selects `V9.md` for 9.x (keeps `V81.md` for 8.1), includes the guide dynamically, validates the version pattern and archive contents.
-- Python 3 stdlib tooling under `tools/`: `build_language_tables.py` (embedded tables), `build_eval_datasets.py` (dev/sealed Tatoeba splits), `build_special_datasets.py` (authored special suites), `build_informal_benchmark.py` (authored conversational/informal suites). `tests/make-trigrams.mjs` remains the legacy v8.1 CC0 table generator.
-- Rewrote `THIRD-PARTY-NOTICES.txt` with Tatoeba CC BY 2.0 FR v9 attribution/source hashes/modifications, CC0 v8.1 baseline provenance, Switch Please MIT notice, original slang authorship, Rust crate notices and Python stdlib tooling note.
-- Drafted `V9.md` user guide, updated `README.md`, added `docs/release/v9.0-release-candidate.md`; kept `V81.md` and `v81-evidence/**` intact.
+## Remaining failures, limitations and open items
 
-### Still in progress / residual items observed in the worktree
-- Focus review residual: the `auto_edit::apply` retry window was reduced to 40 ms total (4 + 12 + 24 ms) with a 30 ms native-message timeout, and the earlier synthetic monitor fallback, display-change anchor validation and `WM_NCHITTEST` coordinate truncation items are addressed in `present.rs`; browser tab-switch revalidation was not added. Re-check the remaining list against the final commit before marking the review complete.
-- Windows interactive verification of v9 (Pause trigger, short words/context, punctuation keys, glass expiry/invalidation across video/scroll/DPI changes, Edge/Notepad++/Qt/practice fixtures, multi-monitor) has not been run in this worktree; automated Windows tests run in CI.
-- Performance/memory audit is recorded in `docs/benchmarks/performance.md`: portable-core Linux measurements (lng-eval dev median 21.17 µs/row CPU, 23.29 µs/row wall; decision-only 12.58 µs/row; 160-char context 17.5–21.2 µs; adversarial translit up to ~379 µs) and static Windows timer/memory analysis. Native Windows private working set/capture/compose/end-to-end latency measurements remain planned, not measured.
-- Engine and tables are frozen; final dev/sealed outputs, `docs/benchmarks/evaluation.md` and `docs/benchmarks/performance.md` are committed under `docs/benchmarks/`. Interactive Windows evidence and independent review remain pending.
-
-## Rejected approaches and decisions
-
-- **No GPL/AGPL/MPL-locked or proprietary code/models**: rejected Mahou, XNeur, FluentSwitcher, KeySwitch (plus Onboard GPL data), Ghbdtn code, Punto/Caramba as reuse sources; GPL/AGPL/proprietary projects informed requirements/QA only. MIT projects (Switch Please, PolterType, UaSwitch, Kright, ruSwitch, Switcher) informed algorithm structure, with only Switch Please code/notice carried for the preserved 8.1 baseline.
-- **No share-alike or unlicensed data in embedded tables**: `hermitdave/FrequencyWords` and wordfreq were reviewed/downloaded only for exploratory comparison and are not used by `build_language_tables.py` or embedded; SCOWL/Hunspell/dwyl/Wiktionary/OpenCorpora tables were not integrated in v9; Urban Dictionary scrapes/Hspell rejected. Chosen data: Tatoeba full exports under CC BY 2.0 FR (with attribution, pinned hashes and modification notes) plus original LNG slang lists.
-- **No automatic transliteration rewriting**: common Latin transliterations of Russian words are detected only to protect them from correction.
-- **No TSF COM text service, ONNX/LSTM model or heavy runtime**: TSF judged high-cost for v9; existing UIA + native edit/SendInput stack retained. `ISpellChecker`, IME composition guard, undo-learning and per-app rules were considered but are not implemented in v9.
-- **No retained typed text**: context is read transiently and reduced to one decaying numeric prior; no clipboard use, no network, no logs.
-- **No cursor fallback when caret geometry is unreliable**: replaced by hiding/reclassification; cursor anchors require an explicit policy and host/monitor containment.
-- **No infinite stale glass**: captured frames are TTL-bound (480 ms) and scene-invalidated; live DWM transparency is the fallback. Apple-style rim-only glass (Plan B) and hide-capture-show refresh are deferred pending risk measurement. Windows.Graphics.Capture/DWM acrylic/PrintWindow/undocumented blur rejected.
-- **Conservative correction posture**: missed corrections preferred over wrong rewrites; thresholds, context limits and mixed-script/case/identifier/Kazakh guards encode this. Output width equals typed width for replacement safety.
-- **Release design**: keep v8.1 baseline and evidence intact; package version remains x.y.0 pattern; guide chosen by version (`V9.md` for 9.x, `V81.md` for 8.1); Linux core CI added before Windows package path.
-
-## Remaining failures, risks and open questions
-
-- No final v9 recall/precision/FP numbers yet; thresholds may still trade recall against false positives on unseen prose, slang, short words and punctuation-key tokens.
-- Known engine limits: unusual names/brands, unseen slang, deliberately distorted words, ambiguous short forms without context, same-script collisions, dictionary-free unknown words, and layouts other than standard US/Russian are skipped or may be misclassified.
-- Windows-only behavior cannot be exercised on Linux: root `cargo test --bin lng`, `cargo test -p lng-core` (Windows targets), PowerShell build/package scripts (no `pwsh` available in this environment), CI workflow execution, interactive host checks and archive checksums are pending on Windows.
-- Repository has no top-level `LICENSE` file (research noted this); project licence decision is outside this stewardship scope and should be resolved before redistribution/PR.
-- v8.1 `RESULTS.md` remains the only recorded interactive host evidence; new v9 evidence directory/record is not created yet.
-
-## Next planned improvements
-
-1. Freeze engine and data, rerun all dev suites, then run sealed suites once; record final metrics and threshold/category breakdowns with exact commands. (Outputs and consolidated `evaluation.md` committed.)
-2. Complete remaining focus/interactive verification (browser tab-switch revalidation, Windows interactive host matrix, glass freshness checks) and add Windows-only manual evidence.
-3. Run full Windows build/test/package via CI, verify zip + `SHA256SUMS` + `.sha256`, and record hashes/artifact sizes in release notes. (Verified for `b686302`; re-verify if head advances.)
-4. Produce v9 interactive evidence (Pause, context, short words, glass freshness across scroll/video/DPI, host fixtures) and link it from README/release notes.
-5. Complete release-candidate packaging: version is now `9.0.0`; record CI run/test counts and verified zip/checksum in `docs/release/v9.0-release-candidate.md`, finalize PR #2 body and keep it draft until the orchestrator approves, then tag/publish.
-6. Deferred/future: undo-based learned exceptions, optional Windows spellchecker evidence, IME composition guard, per-app controls, Plan B rim-only live glass, performance/capture telemetry and benchmark publication.
+- Sealed informal fresh recall **94.93%** (<95% by 0.07); sequential 95.46%. Round-3 sealed is non-blind; pre-review blind outputs preserved (8 FPs).
+- 2 safe probe gaps (`ssh`/`cat` inline Russian shell prose), one pre-existing minor lowercase/Title `пп`/`Пп` English-context variant (`gg`/`Gg`; uppercase safe), and residual trailing punctuation-key/stretch ambiguity within suites (not corruption on other words in suites).
+- v9 Windows interactive verification pending (Pause/context/short words, glass rendering/fade/timers/DPI/multi-monitor, Edge/Notepad++/Qt/practice hosts, undo grouping); `v9-evidence/` is synthetic offline previews only.
+- Native Windows runtime performance/memory measurements pending; browser tab-switch revalidation not implemented; no top-level project `LICENSE` file decision; legacy `src/correction/` files still tracked/unreferenced.
+- Round-3 addendum independently verified the final R3 micro-fix (manifest match, 60 core tests, 387/389 probe split); verdict remains ready for RC with documented limitations.
 
 ## Reproduction commands
 
-Linux/core (verified in this worktree snapshot):
-
 ```bash
+# Portable core (Linux/macOS/Windows; 60 tests)
 cargo test --locked --manifest-path crates/lng-core/Cargo.toml --release
 cargo build --locked --manifest-path crates/lng-core/Cargo.toml --release --bin lng-eval
-```
 
-Language tables and datasets (build/research time only; inputs are pinned Tatoeba exports, not committed):
-
-```bash
-python3 tools/build_language_tables.py --eng eng_full.tsv --rus rus_full.tsv --out crates/lng-core/src/data
-python3 tools/build_eval_datasets.py --eng eng_full.tsv --rus rus_full.tsv --out <eval-dir>
-python3 tools/build_special_datasets.py --out <eval-dir>
-python3 tools/build_informal_benchmark.py --out <eval-dir>
-target/release/lng-eval --engine v81 --split dev <eval-dir>/eval_dev.tsv
-target/release/lng-eval --engine v9 --split dev <eval-dir>/eval_dev.tsv
-```
-
-Windows (not run in this environment):
-
-```powershell
+# Windows app, bin tests, plugin tests, core tests, archive check
 pwsh -File scripts/build.ps1
 cargo test --locked --release --bin lng
+cargo test --locked --release --example lng_npp
 cargo test --locked --release -p lng-core
 pwsh -File scripts/package.ps1
+
+# Offline glass previews (synthetic; requires git + cargo + Python 3 stdlib)
+python3 tools/render_preview/render_preview.py --out v9-evidence --before-ref main
+# optional: --keep-work ./preview-work
 ```
 
-## Git references
+Evaluation dataset/table regeneration commands and source hashes are in `docs/benchmarks/methodology.md` and `THIRD-PARTY-NOTICES.txt`.
 
-Base commit: `8988c3a` — Merge LNG 8.1 for Windows x64 (#1). Branch: `feature/lng-v9-intelligent-correction`.
+## Git, PR, CI and release references
 
-| Commit | Scope | Notes |
-| --- | --- | --- |
-| `3832b1e` | Initial integrated v9 checkpoint | Portable core, Windows integration, glass, focus/positioning, tooling, CI, docs, notices, V9 guide. |
-| `b686302` | Frozen engine, version `9.0.0`, final dev/sealed outputs | Core hardening/Kazakh protection, Windows follow-ups, root version/Cargo.lock bump, final dev/sealed benchmark files, cleaned tool defaults, docs updates. CI green (run `50389346930`), artifact verified. |
-| PENDING | Final docs/review consolidation | `docs/benchmarks/evaluation.md` and `docs/benchmarks/performance.md` committed; independent review and any final release-note updates pending. |
+Base commit: `8988c3a` (`Merge LNG 8.1 for Windows x64 (#1)`). Branch: `feature/lng-v9-intelligent-correction`.
+
+| Commit | Scope |
+| --- | --- |
+| `3832b1e` | Initial integrated v9 checkpoint (core, Windows integration, glass, focus, CI, docs) |
+| `b686302` | Frozen engine, version/Cargo.lock bump to `9.0.0`, pre-review dev/sealed outputs, Kazakh protection, Windows follow-ups, tools/docs cleanup |
+| `b1086cc` | Consolidated pre-review evaluation report and CI/artifact verification records |
+| `d7646d7` | Performance audit, updated evaluation/methodology, release-candidate docs |
+| Final round-3 commit | Round-1/2/3 core + Windows hardening, plugin tests in CI, final dev/round-3 sealed outputs and review reports, synthetic offline evidence, final synced docs, version `9.0.0`. Exact hash is the branch head tagged `v9.0.0-rc.1` and is recorded in PR #2/release notes. |
+
+- PR: https://github.com/sshdw/lng/pull/2 (draft during development; marked ready after final green CI, kept unmerged).
+- CI: GitHub Actions workflow `.github/workflows/windows.yml` on the final commit (jobs `linux-core` and `windows-x64` with build, bin tests, plugin tests, core tests, package verification and artifact upload). Exact final run URL, conclusions, test counts, artifact hashes and pre-release URL are recorded in the release notes for `v9.0.0-rc.1` and PR #2 (avoiding post-tag commits).
+- Release: `v9.0.0-rc.1` GitHub **pre-release** with `LNG-v9.0-Windows-x64.zip` and `.sha256` attached; v8.1 remains the latest stable release.

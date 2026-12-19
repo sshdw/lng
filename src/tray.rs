@@ -287,7 +287,16 @@ unsafe fn open_menu(session: *mut Session, x: i32, y: i32) {
             (*session).in_menu = false;
             return;
         }
-        let _ = SetForegroundWindow(tray);
+        // The WinEvent hook skips our own process, so bringing the tray
+        // window foreground for the popup menu does not emit a foreground
+        // notification to focus_track. Revoke pill interaction and hide it
+        // explicitly before the menu can be painted over it.
+        present::cancel_interaction();
+        present::hide();
+        // The foreground attempt is required so clicking outside dismisses
+        // the popup menu. If Windows denies it (for example, background
+        // foreground-lock rules), the menu can still be tracked, so proceed.
+        let _foreground = SetForegroundWindow(tray).as_bool();
         let cmd = TrackPopupMenu(menu, popup_flags(x, y), x, y, Some(0), tray, None).0 as usize;
         let _ = PostMessageW(Some(tray), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);

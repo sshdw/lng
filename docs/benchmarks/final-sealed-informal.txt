@@ -1,0 +1,73 @@
+engine=v9 split=sealed
+OVERALL total=4498 targets=2227 valid=2271 recall=99.42% precision=99.82% fp_rate=0.000% missed=9 wrong=4 fp=0
+
+== by category ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+brand_guard                        0      14    0.00%  100.00%    0.000%        0       0       0
+kazakh_guard                       0      29    0.00%  100.00%    0.000%        0       0       0
+mixed_valid                        0      70    0.00%  100.00%    0.000%        0       0       0
+seq_en_to_ru                      41       0   97.56%  100.00%    0.000%        1       0       0
+seq_ru_to_en                      54       0  100.00%  100.00%    0.000%        0       0       0
+stretch_valid                      0      58    0.00%  100.00%    0.000%        0       0       0
+translit_guard                     0      80    0.00%  100.00%    0.000%        0       0       0
+valid_en                           0     933    0.00%  100.00%    0.000%        0       0       0
+valid_ru                           0    1087    0.00%  100.00%    0.000%        0       0       0
+wrong_en_to_ru                   979       0   99.39%   99.79%    0.000%        4       2       0
+wrong_en_to_ru_stretch            99       0   96.97%   97.96%    0.000%        1       2       0
+wrong_punctkeys_en_to_ru          75       0  100.00%  100.00%    0.000%        0       0       0
+wrong_ru_to_en                   908       0   99.67%  100.00%    0.000%        3       0       0
+wrong_ru_to_en_stretch            71       0  100.00%  100.00%    0.000%        0       0       0
+
+== by length and direction ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+ToEn len 1                         0      43    0.00%  100.00%    0.000%        0       0       0
+ToEn len 11+                      33      48  100.00%  100.00%    0.000%        0       0       0
+ToEn len 2                        95      53   97.89%  100.00%    0.000%        2       0       0
+ToEn len 3                       173      81   99.42%  100.00%    0.000%        1       0       0
+ToEn len 4                       200     112  100.00%  100.00%    0.000%        0       0       0
+ToEn len 5                       138     192  100.00%  100.00%    0.000%        0       0       0
+ToEn len 6-10                    394     669  100.00%  100.00%    0.000%        0       0       0
+ToRu len 1                         0      25    0.00%  100.00%    0.000%        0       0       0
+ToRu len 11+                      57      31   98.25%   98.25%    0.000%        0       1       0
+ToRu len 2                        49      87   93.88%  100.00%    0.000%        3       0       0
+ToRu len 3                        79     167  100.00%  100.00%    0.000%        0       0       0
+ToRu len 4                       105     199  100.00%  100.00%    0.000%        0       0       0
+ToRu len 5                       192     163   98.44%  100.00%    0.000%        3       0       0
+ToRu len 6-10                    712     401   99.58%   99.58%    0.000%        0       3       0
+any  len 1                         0      68    0.00%  100.00%    0.000%        0       0       0
+any  len 11+                      90      79   98.89%   98.89%    0.000%        0       1       0
+any  len 2                       144     140   96.53%  100.00%    0.000%        5       0       0
+any  len 3                       252     248   99.60%  100.00%    0.000%        1       0       0
+any  len 4                       305     311  100.00%  100.00%    0.000%        0       0       0
+any  len 5                       330     355   99.09%  100.00%    0.000%        3       0       0
+any  len 6-10                   1106    1070   99.73%   99.73%    0.000%        0       3       0
+
+== by direction ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+ToEn                            1033    1198   99.71%  100.00%    0.000%        3       0       0
+ToRu                            1194    1073   99.16%   99.66%    0.000%        6       4       0
+
+== by flag ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+cap ToEn                          19      14  100.00%  100.00%    0.000%        0       0       0
+cap ToRu                          15      43  100.00%  100.00%    0.000%        0       0       0
+caps ToEn                         14      15  100.00%  100.00%    0.000%        0       0       0
+caps ToRu                         15      17  100.00%  100.00%    0.000%        0       0       0
+punctkeys ToRu                   360       0   98.61%   98.89%    0.000%        1       4       0
+sequence ToEn                     54       0  100.00%  100.00%    0.000%        0       0       0
+sequence ToRu                     41       0   97.56%  100.00%    0.000%        1       0       0
+
+== sample errors (13 shown) ==
+[sealed/wrong_en_to_ru] ToRu len=2 token="uj" expected="го" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=8 token="jxthtlm." expected="очередью" got=Some("очередь.") before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="kc" expected="лс" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=6 token="ndfhm." expected="тварью" got=Some("тварь.") before=""
+[sealed/wrong_ru_to_en] ToEn len=3 token="зды" expected="pls" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="пд" expected="gl" got=None before=""
+[sealed/wrong_ru_to_en] ToEn len=2 token="ол" expected="jk" got=None before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=5 token="h;eee" expected="ржууу" got=None before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=8 token="crexf..." expected="скучаююю" got=Some("скучаю..") before=""
+[sealed/wrong_en_to_ru_stretch] ToRu len=11 token="htcgtrne..." expected="респектуююю" got=Some("респектую..") before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="uj" expected="го" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=5 token="fghed" expected="апрув" got=None before="я запушил пулреквест, нужен "
+[sealed/seq_en_to_ru] ToRu len=5 token="fghed" expected="апрув" got=None before="z pfgeibk gekhtrdtcn, ye;ty "

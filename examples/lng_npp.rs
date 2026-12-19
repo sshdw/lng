@@ -83,6 +83,7 @@ extern "C" fn about() {
 thread_local! {
     static HOST:Cell<Host>=Cell::default();
     static RUN:RefCell<correction::Run>=RefCell::default();
+    static SESSION:RefCell<correction::Session>=RefCell::default();
     static LAST:Cell<(usize,isize)>=Cell::default();
     static BUSY:Cell<bool>=const{Cell::new(false)};
 }
@@ -112,6 +113,33 @@ pub extern "C" fn messageProc(_: u32, _: usize, _: isize) -> isize {
 
 fn reset() {
     RUN.with_borrow_mut(|r| r.reset());
+}
+const CONTEXT_BYTES: usize = 240;
+// 33 mapped BMP characters, at most 2 UTF-8 bytes each (Cyrillic).
+const MAX_TOKEN_BYTES: usize = 66;
+fn trim_utf8_start(buf: &[u8]) -> &[u8] {
+    let mut first = 0;
+    while first < buf.len() && (buf[first] & 0xc0) == 0x80 {
+        first += 1;
+    }
+    &buf[first..]
+}
+fn token_from_bytes(bytes: &[u8]) -> Option<&str> {
+    let token = std::str::from_utf8(bytes).ok()?;
+    token.chars().any(char::is_alphabetic).then_some(token)
+}
+fn context_before(byte: &impl Fn(usize) -> u8, start: usize) -> String {
+    let from = start.saturating_sub(CONTEXT_BYTES);
+    if from == start {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity(start - from);
+    for i in from..start {
+        buf.push(byte(i));
+    }
+    std::str::from_utf8(trim_utf8_start(&buf))
+        .map(str::to_owned)
+        .unwrap_or_default()
 }
 fn enabled() -> bool {
     let mut flag = 0u32;
@@ -203,7 +231,8 @@ fn correct(h: Host, win: HWND, ch: i32) {
     let doc = get(2357);
     let key = (win.0 as usize, doc);
     if LAST.replace(key) != key {
-        reset()
+        reset();
+        SESSION.with_borrow_mut(|s| *s = correction::Session::default());
     }
     let layout = unsafe { GetKeyboardLayout(0) };
     let pos = get(2008);
@@ -228,7 +257,7 @@ fn correct(h: Host, win: HWND, ch: i32) {
         return;
     };
     let end = pos as usize;
-    if start >= end || end - start > 66 || get(2009) != pos {
+    if start >= end || end - start > MAX_TOKEN_BYTES + 1 || get(2009) != pos {
         return;
     }
     let byte = |i| sci(2007, i, 0) as u8;
@@ -241,17 +270,24 @@ fn correct(h: Host, win: HWND, ch: i32) {
     if byte(end - 1) != b' ' {
         return;
     }
-    let mut text = [0u8; 66];
+    let mut text = [0u8; MAX_TOKEN_BYTES];
     let slice = &mut text[..end - start - 1];
     for (i, b) in slice.iter_mut().enumerate() {
         *b = byte(start + i)
     }
-    let Ok(token) = std::str::from_utf8(slice) else {
+    let Some(token) = token_from_bytes(slice) else {
         return;
     };
-    let Some(mut fixed) = correction::correction(token, direction) else {
+    let ctx = context_before(&byte, start);
+    let prior = SESSION.with_borrow(|s| s.prior());
+    let corrected = correction::correction_context(token, direction, &ctx, prior);
+    let Some(corrected) = corrected else {
         return;
     };
+    if corrected.chars().count() != token.chars().count() {
+        return;
+    }
+    let mut fixed = corrected.clone();
     fixed.push(' ');
     if !focused()
         || !enabled()
@@ -274,6 +310,10 @@ fn correct(h: Host, win: HWND, ch: i32) {
     sci(2686, old.0.max(0) as usize, old.1);
     get(2079);
     if changed && focused() && get(2357) == doc && unsafe { GetKeyboardLayout(0) } == layout {
+        // Update the numeric session prior only after the replacement has
+        // actually been applied and verified; declined/failed attempts do not
+        // bias it, and the observed token is the resulting word (no space).
+        SESSION.with_borrow_mut(|s| s.observe(&ctx, &corrected));
         unsafe {
             let _ = PostMessageW(
                 Some(h.root),
@@ -282,5 +322,75 @@ fn correct(h: Host, win: HWND, ch: i32) {
                 LPARAM(target.0 as isize),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_utf8_start_skips_partial_lead_sequences() {
+        assert_eq!(trim_utf8_start(b""), b"");
+        assert_eq!(trim_utf8_start(b"abc"), b"abc");
+        assert_eq!(trim_utf8_start(&[0x80, 0x9f, b'a']), b"a");
+        assert_eq!(trim_utf8_start(&[0x80, 0x80, 0x80]), b"");
+    }
+
+    #[test]
+    fn context_before_is_bounded_and_utf8_safe() {
+        let prefix = "Привет, мир! ";
+        let text = format!("{prefix}ghbdtn");
+        let start = prefix.len();
+        let text_bytes = |i: usize| text.as_bytes()[i];
+        assert_eq!(context_before(&text_bytes, start), prefix);
+
+        // Make the 240-byte context window begin inside a 4-byte character.
+        let body = format!("{}ghbdtn", "a😀bяz".repeat(40));
+        let start = body.len() - "ghbdtn".len();
+        let from = start.saturating_sub(CONTEXT_BYTES);
+        assert_eq!(body.as_bytes()[from] & 0xc0, 0x80);
+        let body_bytes = |i: usize| body.as_bytes()[i];
+        let expected = {
+            let mut first = from;
+            while first < start && (body.as_bytes()[first] & 0xc0) == 0x80 {
+                first += 1;
+            }
+            body[first..start].to_owned()
+        };
+        let ctx = context_before(&body_bytes, start);
+        assert_eq!(ctx, expected);
+        assert!(ctx.ends_with('z'));
+        assert!(ctx.chars().all(|c| !c.is_control()));
+
+        // Invalid UTF-8 returns an empty context instead of panicking.
+        let bad_lead = |_| 0xff;
+        assert_eq!(context_before(&bad_lead, 1), "");
+        let bad_after_continuation = |i: usize| if i == 0 { 0x80 } else { 0xf0 };
+        assert_eq!(context_before(&bad_after_continuation, 2), "");
+    }
+
+    #[test]
+    fn token_buffer_covers_maximum_bmp_word() {
+        assert_eq!(MAX_TOKEN_BYTES, 33 * 2);
+        assert!(32 * 2 + 1 <= MAX_TOKEN_BYTES + 1);
+        assert_eq!(33 * 2 + 1, MAX_TOKEN_BYTES + 1);
+    }
+
+    #[test]
+    fn token_extraction_rejects_pure_punctuation_and_quotes() {
+        let bad: [&[u8]; 10] = [
+            b"...", b".", b",", b";", b"[]", b"\"'", b"~", b"123", b"__", b"\xff",
+        ];
+        for input in bad {
+            assert_eq!(token_from_bytes(input), None, "{input:?}");
+        }
+        assert_eq!(token_from_bytes(b"[ghbdtn]"), Some("[ghbdtn]"));
+        assert_eq!(token_from_bytes(b"\"ghbdtn"), Some("\"ghbdtn"));
+        assert_eq!(token_from_bytes(b"ghbdtn;"), Some("ghbdtn;"));
+        assert_eq!(token_from_bytes(b"cgfcb,j"), Some("cgfcb,j"));
+        assert_eq!(token_from_bytes(b"k.,k."), Some("k.,k."));
+        assert_eq!(token_from_bytes(b"[jhjij"), Some("[jhjij"));
+        assert_eq!(token_from_bytes(b"ghbdtn"), Some("ghbdtn"));
     }
 }

@@ -6,5 +6,7 @@
 *.dll
 *.zip
 *.pdb
+__pycache__/
+*.pyc
 .env
 .env.*

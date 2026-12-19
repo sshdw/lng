@@ -1,0 +1,102 @@
+engine=v9 split=sealed
+OVERALL total=88000 targets=48000 valid=40000 recall=96.70% precision=99.92% fp_rate=0.000% missed=1548 wrong=35 fp=0
+
+== by category ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+seq_en_to_ru                    4000       0   93.90%   99.79%    0.000%      236       8       0
+seq_ru_to_en                    4000       0   99.55%  100.00%    0.000%       18       0       0
+valid_en                           0   20000    0.00%  100.00%    0.000%        0       0       0
+valid_ru                           0   20000    0.00%  100.00%    0.000%        0       0       0
+wrong_en_to_ru                 20000       0   93.95%   99.86%    0.000%     1183      27       0
+wrong_ru_to_en                 20000       0   99.44%  100.00%    0.000%      111       0       0
+
+== by length and direction ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+ToEn len 1                      1161    1893   98.62%  100.00%    0.000%       16       0       0
+ToEn len 11+                     168     759  100.00%  100.00%    0.000%        0       0       0
+ToEn len 2                      4436    2424   97.97%  100.00%    0.000%       90       0       0
+ToEn len 3                      5553    2639   99.78%  100.00%    0.000%       12       0       0
+ToEn len 4                      4987    2344   99.86%  100.00%    0.000%        7       0       0
+ToEn len 5                      2704    2754  100.00%  100.00%    0.000%        0       0       0
+ToEn len 6-10                   4991    7187   99.92%  100.00%    0.000%        4       0       0
+ToRu len 1                      2271     985   62.88%  100.00%    0.000%      843       0       0
+ToRu len 11+                     913     144   95.51%   99.54%    0.000%       37       4       0
+ToRu len 2                      2910    3700   86.05%  100.00%    0.000%      406       0       0
+ToRu len 3                      3150    4615   99.43%   99.97%    0.000%       17       1       0
+ToRu len 4                      2818    4084   99.11%   99.64%    0.000%       15      10       0
+ToRu len 5                      3291    2266   99.48%   99.94%    0.000%       15       2       0
+ToRu len 6-10                   8647    4206   98.80%   99.79%    0.000%       86      18       0
+any  len 1                      3432    2878   74.97%  100.00%    0.000%      859       0       0
+any  len 11+                    1081     903   96.21%   99.62%    0.000%       37       4       0
+any  len 2                      7346    6124   93.25%  100.00%    0.000%      496       0       0
+any  len 3                      8703    7254   99.66%   99.99%    0.000%       29       1       0
+any  len 4                      7805    6428   99.59%   99.87%    0.000%       22      10       0
+any  len 5                      5995    5020   99.72%   99.97%    0.000%       15       2       0
+any  len 6-10                  13638   11393   99.21%   99.87%    0.000%       90      18       0
+
+== by direction ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+ToEn                           24000   20000   99.46%  100.00%    0.000%      129       0       0
+ToRu                           24000   20000   93.94%   99.85%    0.000%     1419      35       0
+
+== by flag ==
+bucket                       targets   valid  recall     prec  fp_rate   missed   wrong      fp
+cap ToEn                        3090    3783   97.06%  100.00%    0.000%       91       0       0
+cap ToRu                        3783    3090   72.85%   99.96%    0.000%     1026       1       0
+caps ToEn                         13      10    7.69%  100.00%    0.000%       12       0       0
+caps ToRu                         10      13   40.00%  100.00%    0.000%        6       0       0
+punctkeys ToRu                  4726       0   97.16%   99.70%    0.000%      120      14       0
+sequence ToEn                   4000       0   99.55%  100.00%    0.000%       18       0       0
+sequence ToRu                   4000       0   93.90%   99.79%    0.000%      236       8       0
+
+== sample errors (50 shown) ==
+[sealed/wrong_en_to_ru] ToRu len=1 token="E" expected="У" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="kb" expected="ли" got=None before="Я могу только догадываться, так "
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Ns" expected="Ты" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before="\""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Yt" expected="Не" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="J" expected="О" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Dj" expected="Во" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="E" expected="У" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="kb" expected="ли" got=None before="Едите "
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="E" expected="У" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Ns" expected="Ты" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="R" expected="К" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Vs" expected="Мы" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Ye" expected="Ну" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Ns" expected="Ты" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="D" expected="В" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Ns" expected="Ты" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=11 token="pfdthif.oe." expected="завершающую" got=None before="Война вступила в "
+[sealed/wrong_en_to_ru] ToRu len=13 token=",kfujlfhyjcnm." expected="благодарность." got=Some("благодарностью") before="Её улыбка выражала "
+[sealed/wrong_en_to_ru] ToRu len=1 token="E" expected="У" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="R" expected="К" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=7 token="j;ltymz" expected="ожденья" got=None before="К сожаленью, день p"
+[sealed/wrong_en_to_ru] ToRu len=1 token="E" expected="У" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Nj," expected="То," got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="E" expected="У" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=1 token="Z" expected="Я" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Vs" expected="Мы" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="kb" expected="ли" got=None before="Существует "
+[sealed/wrong_en_to_ru] ToRu len=11 token="j,]trnbdyfz" expected="объективная" got=None before="Существует ли "
+[sealed/wrong_en_to_ru] ToRu len=1 token="E" expected="У" got=None before=""
+[sealed/wrong_en_to_ru] ToRu len=2 token="Ns" expected="Ты" got=None before="«"

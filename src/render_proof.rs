@@ -64,6 +64,56 @@ fn over_stripe(pixels: &mut [u8], w: i32, h: i32, dark: bool) {
 }
 
 #[test]
+fn expired_backdrop_falls_back_to_clean_live_material() {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+    }
+    struct Com;
+    impl Drop for Com {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
+        }
+    }
+    let _com = Com;
+    let mut p = Presenter::open();
+    p.palette = Palette::preset(true, 0);
+    p.labels = ["EN", "RU", "KZ"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| PillLabel {
+            text: text.into(),
+            request_hkl: Some(i as isize + 1),
+        })
+        .collect();
+    for dpi in [96, 144, 240] {
+        p.metrics = frame_metrics(dpi);
+        assert!(p.ensure_format(p.metrics.font_px));
+        p.layout = layout_body(&p.measure_labels().unwrap(), &p.metrics);
+        let pad = p.metrics.shadow_pad;
+        let (w, h) = (p.layout.body_w + pad * 2, p.layout.body_h + pad * 2);
+        let (x, width) = capsule_target(&p.layout, 0, pad);
+        let live = p.render_pixels(w, h, x as f32, width as f32).unwrap();
+        let live_again = p.render_pixels(w, h, x as f32, width as f32).unwrap();
+        assert_eq!(live, live_again, "composition must be deterministic at {dpi} dpi");
+        assert!(live.chunks_exact(4).all(|px| px[..3].iter().all(|c| *c <= px[3])));
+
+        p.backdrop.synthetic(w, h, true);
+        let fresh = p.render_pixels(w, h, x as f32, width as f32).unwrap();
+        assert_ne!(fresh, live);
+        assert!(fresh.chunks_exact(4).all(|px| px[..3].iter().all(|c| *c <= px[3])));
+
+        // Synthetic frames start at t=0; advancing to the TTL must drop them
+        // and reproduce the exact live fallback with no baked colors left.
+        assert!(p.backdrop.expire(crate::backdrop::FRAME_TTL_MS));
+        assert!(p.backdrop.frame().is_none());
+        p.last_frame = None;
+        let fallback = p.render_pixels(w, h, x as f32, width as f32).unwrap();
+        assert_eq!(fallback, live);
+    }
+}
+
+#[test]
 fn native_material_matrix() {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     unsafe {

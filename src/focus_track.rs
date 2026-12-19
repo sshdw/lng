@@ -106,6 +106,62 @@ fn reveal_allowed(
     }
 }
 
+/// Recovery is a dismissed/hidden re-show path even when the 80 ms hide timer
+/// has not yet run and `present::needs_reveal()` is still false. An armed
+/// recovery therefore counts as hidden for password/unknown gating.
+fn reveal_hidden_gate(path: RevealPath, hidden_or_hiding: bool, recovery_armed: bool) -> bool {
+    hidden_or_hiding || (path == RevealPath::Recovery && recovery_armed)
+}
+
+fn reveal_gate(
+    path: RevealPath,
+    hidden_or_hiding: bool,
+    recovery_armed: bool,
+    explicit_password: Option<bool>,
+    ordinary_focus: bool,
+) -> bool {
+    reveal_allowed(
+        path,
+        reveal_hidden_gate(path, hidden_or_hiding, recovery_armed),
+        explicit_password,
+        ordinary_focus,
+    )
+}
+
+/// Raw UIA IsPassword is already the canonical password boolean; never negate
+/// it at the resolve boundary.
+fn canonical_password_evidence(raw_is_password: Option<bool>) -> Option<bool> {
+    raw_is_password
+}
+
+fn ordinary_focus_after_focus(generation: u64) -> u64 {
+    generation
+}
+
+fn ordinary_focus_after_arm_hide(token: u64, may_observe_same_input: bool) -> u64 {
+    if may_observe_same_input {
+        token
+    } else {
+        0
+    }
+}
+
+fn ordinary_focus_after_consume(token: u64, generation: u64) -> u64 {
+    if token == generation {
+        0
+    } else {
+        token
+    }
+}
+
+fn ordinary_focus_after_revoke(token: u64, old_generation: u64, new_generation: u64) -> u64 {
+    if old_generation != 0 && token == old_generation {
+        new_generation
+    } else {
+        0
+    }
+}
+
 fn external_evidence_allowed(explicit_password: Option<bool>) -> bool {
     explicit_password == Some(false)
 }
@@ -254,6 +310,11 @@ fn uia_dispatch(pod: &UiaPod, env: UiaEnv) -> UiaDispatch {
     if pod.refine == 1 {
         if pod.verdict == V_NEG {
             return UiaDispatch::Hide;
+        }
+        // Refine needs the live observation witness just like external
+        // recovery and retry; a definite negative above may still hide.
+        if !env.observer_ok {
+            return UiaDispatch::Ignore;
         }
         if pod.verdict == V_POS {
             let Some((rect, source)) = pod_anchor(pod) else {
@@ -508,12 +569,16 @@ fn fresh_ordinary_focus(generation: u64) -> bool {
 }
 
 fn consume_ordinary_focus(generation: u64) {
-    let _ = ORDINARY_FOCUS_GEN.compare_exchange(
-        generation,
-        0,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
+    let token = ORDINARY_FOCUS_GEN.load(Ordering::Acquire);
+    let next = ordinary_focus_after_consume(token, generation);
+    if next != token {
+        let _ = ORDINARY_FOCUS_GEN.compare_exchange(
+            token,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 fn enqueue_retry(pod: &UiaPod) {
@@ -803,7 +868,7 @@ fn on_focus(hwnd: isize, foreground: bool, time: u32) -> bool {
     present::cancel_interaction();
     RECOVERY_SINCE.store(0, Ordering::Release);
     let generation = GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    ORDINARY_FOCUS_GEN.store(generation, Ordering::Release);
+    ORDINARY_FOCUS_GEN.store(ordinary_focus_after_focus(generation), Ordering::Release);
     TEXT_KNOWN.store(false, Ordering::Release);
     update_layout_polling(false);
     FOCUS_HWND.store(input.0 as isize, Ordering::Release);
@@ -843,11 +908,21 @@ fn on_gone(hwnd: isize, id_object: i32, child: i32, time: u32) {
         GoneAction::ReclassifyRevoke => {
             // `OBJID_CLIENT child==0` and `OBJID_WINDOW` events on a live
             // same input/root used to drop the only layout witness forever.
-            // Revoke paint immediately, invalidate in-flight generations and
-            // reclassify: a positive same-focus result may recover, while a
-            // definite non-text result still hides and drops observation.
-            GEN.fetch_add(1, Ordering::AcqRel);
-            ORDINARY_FOCUS_GEN.store(0, Ordering::Release);
+            // Revoke paint authorization immediately (the existing 80 ms hide
+            // timer/fade still governs pixels), invalidate in-flight
+            // generations and reclassify: a positive same-focus result may
+            // recover, while a definite non-text result still hides and drops
+            // observation. Carry a still-unconsumed ordinary-focus allowance
+            // to the new generation so a password field's initial focus is
+            // not turned into a hidden re-show by early Chromium/Electron
+            // churn; a consumed token stays clear.
+            let old_generation = GEN.fetch_add(1, Ordering::AcqRel);
+            let new_generation = old_generation.wrapping_add(1);
+            let token = ORDINARY_FOCUS_GEN.load(Ordering::Acquire);
+            ORDINARY_FOCUS_GEN.store(
+                ordinary_focus_after_revoke(token, old_generation, new_generation),
+                Ordering::Release,
+            );
             RECOVERY_SINCE.store(0, Ordering::Release);
             cancel_pending();
             arm_hide(true);
@@ -1082,9 +1157,11 @@ fn reveal(
     if generation == 0 || generation != GEN.load(Ordering::Acquire) {
         return false;
     }
-    if !reveal_allowed(
+    let recovery_armed = RECOVERY_SINCE.load(Ordering::Acquire) != 0;
+    if !reveal_gate(
         path,
         present::needs_reveal(),
+        recovery_armed,
         explicit_password,
         fresh_ordinary_focus(generation),
     ) {
@@ -1210,8 +1287,10 @@ fn external_reveal_allowed(
 fn arm_hide(may_observe_same_input: bool) {
     present::cancel_interaction();
     TEXT_KNOWN.store(false, Ordering::Release);
-    if !may_observe_same_input {
-        ORDINARY_FOCUS_GEN.store(0, Ordering::Release);
+    let token = ORDINARY_FOCUS_GEN.load(Ordering::Acquire);
+    let next_token = ordinary_focus_after_arm_hide(token, may_observe_same_input);
+    if next_token != token {
+        ORDINARY_FOCUS_GEN.store(next_token, Ordering::Release);
     }
     update_layout_polling(false);
     if !may_observe_same_input || observation_owner().is_none() { drop_witness(); }
@@ -2164,7 +2243,7 @@ fn resolve(auto: &IUIAutomation, job: &Job) -> UiaPod {
     if !native_related(host, input) || ancestor_root(host) != root { return pod; }
     let external = job.external_focus != 0;
     let (verdict, rect, source) = classify(auto, &element, external);
-    let explicit_password = explicit_password(&element);
+    let explicit_password = canonical_password_evidence(explicit_password(&element));
     // Provider queries can cross a virtual button/editor change within one HWND.
     if !unsafe { auto.GetFocusedElement().and_then(|now| auto.CompareElements(&now, &element)) }
         .is_ok_and(|same| same.as_bool()) || foreground_input(root) != Some(input) { return pod; }
@@ -2644,6 +2723,181 @@ mod tests {
         assert_eq!(native_style_password((ES_READONLY | ES_PASSWORD) as isize), None);
         assert_eq!(native_style_password(ES_PASSWORD as isize), Some(true));
         assert_eq!(native_style_password(0x100), Some(false));
+    }
+
+    #[test]
+    fn reclassify_revoke_preserves_only_unconsumed_ordinary_focus_token() {
+        use super::*;
+        let generation = 7;
+        // on_focus stores the fresh ordinary token for the new generation.
+        let fresh = ordinary_focus_after_focus(generation);
+        assert_eq!(fresh, generation);
+        // arm_hide(true) during revocation preserves that unconsumed token.
+        let after_arm = ordinary_focus_after_arm_hide(fresh, true);
+        assert_eq!(after_arm, generation);
+        let revoked = 8;
+        let carried = ordinary_focus_after_revoke(after_arm, generation, revoked);
+        assert_eq!(carried, revoked);
+
+        // Initial hidden password focus remains ordinary focus after early
+        // Chromium/Electron churn.
+        let password = anchored_pod(V_POS, Some(true));
+        let mut env = base_env();
+        env.hidden = true;
+        env.ordinary_focus = carried == revoked;
+        assert_eq!(uia_dispatch(&password, env), UiaDispatch::ShowFull);
+        assert!(reveal_gate(
+            RevealPath::OrdinaryFocus,
+            true,
+            false,
+            Some(true),
+            carried == revoked
+        ));
+
+        // Once revealed/consumed, a later revocation must not re-arm it.
+        let consumed = ordinary_focus_after_consume(carried, revoked);
+        assert_eq!(consumed, 0);
+        let after_arm_again = ordinary_focus_after_arm_hide(consumed, true);
+        assert_eq!(after_arm_again, 0);
+        let after_second_revoke =
+            ordinary_focus_after_revoke(after_arm_again, revoked, revoked + 1);
+        assert_eq!(after_second_revoke, 0);
+        assert!(!reveal_gate(
+            RevealPath::OrdinaryFocus,
+            true,
+            false,
+            Some(true),
+            after_second_revoke == revoked + 1
+        ));
+        env.ordinary_focus = after_second_revoke == revoked + 1;
+        assert_eq!(uia_dispatch(&password, env), UiaDispatch::Ignore);
+
+        // A token already consumed before revocation stays clear, and a stale
+        // token from a previous generation is never carried.
+        assert_eq!(ordinary_focus_after_revoke(0, generation, revoked), 0);
+        assert_eq!(ordinary_focus_after_revoke(generation + 99, generation, revoked), 0);
+        // arm_hide(false) clears an unconsumed ordinary token.
+        assert_eq!(ordinary_focus_after_arm_hide(fresh, false), 0);
+    }
+
+    #[test]
+    fn refine_reveal_requires_observer_witness_but_negative_still_hides() {
+        use super::*;
+        let rect = Rect { x: 10, y: 20, w: 1, h: 18 };
+        let mut refine = anchored_pod(V_POS, Some(false));
+        refine.refine = 1;
+        let mut env = base_env();
+        env.hidden = false;
+        env.observer_ok = false;
+        assert_eq!(uia_dispatch(&refine, env), UiaDispatch::Ignore);
+        env.observer_ok = true;
+        assert_eq!(
+            uia_dispatch(&refine, env),
+            UiaDispatch::RevealRefine { rect, source: AnchorSource::UiaCaret }
+        );
+        env.observer_ok = false;
+        let mut negative = sample_pod(V_NEG, None);
+        negative.refine = 1;
+        assert_eq!(uia_dispatch(&negative, env), UiaDispatch::Hide);
+    }
+
+    #[test]
+    fn recovery_armed_counts_as_hidden_even_before_hide_timer() {
+        use super::*;
+        // present::needs_reveal() can still be false when WM_APP_WAKE beats
+        // the hide timer, but an armed recovery is already a dismissed path.
+        assert!(reveal_hidden_gate(RevealPath::Recovery, false, true));
+        assert!(!reveal_gate(RevealPath::Recovery, false, true, Some(true), false));
+        assert!(!reveal_gate(RevealPath::Recovery, false, true, None, false));
+        assert!(reveal_gate(RevealPath::Recovery, false, true, Some(false), false));
+        assert!(reveal_gate(RevealPath::Recovery, false, false, Some(true), false));
+        assert!(!reveal_hidden_gate(RevealPath::Refine, false, true));
+    }
+
+    #[test]
+    fn evidence_mapping_seam_preserves_raw_is_password_and_filters_external_rect() {
+        use super::*;
+        let rect = Rect { x: 10, y: 20, w: 1, h: 18 };
+        for raw_is_password in [Some(true), Some(false), None] {
+            let mapped = canonical_password_evidence(raw_is_password);
+            assert_eq!(mapped, raw_is_password);
+
+            let mut external = sample_pod(V_MAYBE, None);
+            external.external_focus = external.input;
+            apply_classified_evidence(
+                &mut external,
+                true,
+                V_POS,
+                Some(rect),
+                Some(AnchorSource::UiaCaret),
+                mapped,
+            );
+            assert_eq!(external.explicit_password, raw_is_password);
+            assert_eq!(external.has_rect == 1, raw_is_password == Some(false));
+            let mut env = base_env();
+            env.hidden = true;
+            env.has_text_focus = false;
+            assert_eq!(
+                uia_dispatch(&external, env),
+                if raw_is_password == Some(false) {
+                    UiaDispatch::RevealExternal { rect, source: AnchorSource::UiaCaret }
+                } else {
+                    UiaDispatch::Ignore
+                }
+            );
+
+            let mut ordinary = sample_pod(V_MAYBE, None);
+            apply_classified_evidence(
+                &mut ordinary,
+                false,
+                V_POS,
+                Some(rect),
+                Some(AnchorSource::UiaCaret),
+                mapped,
+            );
+            assert_eq!(ordinary.explicit_password, raw_is_password);
+            assert_eq!(ordinary.has_rect, 1);
+        }
+    }
+
+    #[test]
+    fn hidden_ordinary_show_full_once_token_spent_denies_in_reveal_path() {
+        use super::*;
+        for explicit_password in [Some(true), None] {
+            let pod = anchored_pod(V_POS, explicit_password);
+            let mut env = base_env();
+            env.hidden = true;
+            env.ordinary_focus = false;
+            let dispatched = uia_dispatch(&pod, env);
+            if explicit_password == Some(true) {
+                assert_eq!(dispatched, UiaDispatch::Ignore);
+            } else {
+                // Unknown evidence may still dispatch ShowFull, but reveal()
+                // must deny it once the ordinary-focus token is spent.
+                assert_eq!(dispatched, UiaDispatch::ShowFull);
+            }
+            assert!(!reveal_gate(
+                RevealPath::OrdinaryFocus,
+                true,
+                false,
+                explicit_password,
+                false
+            ));
+            assert!(reveal_gate(
+                RevealPath::OrdinaryFocus,
+                true,
+                false,
+                explicit_password,
+                true
+            ));
+        }
+        assert!(reveal_gate(
+            RevealPath::OrdinaryFocus,
+            true,
+            false,
+            Some(false),
+            false
+        ));
     }
 
     #[test]

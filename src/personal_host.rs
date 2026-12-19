@@ -583,7 +583,6 @@ pub(crate) fn evidence_for_verdict<'a>(
 
 /// Map a core lookup to the host's optional log10 bias. Only an active,
 /// finite bias is returned; the host never synthesizes a bias.
-#[allow(dead_code)] // Pure mapping used by deferred bias_for and unit tests.
 pub(crate) fn bias_from_store(
     store: &PersonalStore,
     direction: Direction,
@@ -1411,12 +1410,10 @@ mod host {
         }
     }
 
-    /// Host-side lookup hook for the engine personalization API. Returns the
-    /// core's active log10 delta only (never a synthesized/fake bias).
-    ///
-    /// Deferred wiring: `crates/lng-core` engine integration is a separate
-    /// follow-up; until then `auto_edit` does not call this function.
-    #[allow(dead_code)] // Host lookup is exposed; engine wiring is the follow-up.
+    /// Host-side lookup hook called by the engine personalization API via
+    /// `auto_edit::corrected_word`. Returns the core's active log10 delta only
+    /// (never a synthesized/fake bias); disabled, subthreshold, wrong-key,
+    /// missing-key, or inactive stores return `None` from the in-memory store.
     pub(crate) fn bias_for(
         direction: Direction,
         typed: &str,
@@ -1445,14 +1442,9 @@ mod host {
 
 #[cfg(windows)]
 pub(crate) use host::{
-    capture_verified_edit, learning_effective, learning_enabled_preference, observe_check, refresh,
-    reset_learning, set_learning_enabled, startup, uia_element_hash, CheckFlags,
+    bias_for, capture_verified_edit, learning_effective, learning_enabled_preference, observe_check,
+    refresh, reset_learning, set_learning_enabled, startup, uia_element_hash, CheckFlags,
 };
-// Host lookup is implemented and unit-tested; engine wiring to call `bias_for`
-// is the only deferred piece, so silence only its unused re-export here.
-#[cfg(windows)]
-#[allow(unused_imports)]
-pub(crate) use host::bias_for;
 
 #[cfg(test)]
 mod tests {
@@ -2111,5 +2103,279 @@ mod tests {
             LoadStatus::Recovered(PersonalError::ChecksumMismatch),
         ];
         assert_eq!(statuses.len(), 5);
+    }
+
+    fn assert_same_decision(a: &lng_core::Decision, b: &lng_core::Decision) {
+        assert_eq!(a.action, b.action);
+        assert_eq!(a.output, b.output);
+        assert_eq!(a.confidence.to_bits(), b.confidence.to_bits());
+        assert_eq!(a.trigger, b.trigger);
+        assert_eq!(a.reason, b.reason);
+        assert_eq!(a.features, b.features);
+    }
+
+    #[test]
+    fn disabled_personalization_gate_is_identical_to_legacy() {
+        for (auto_correct, disable_personalization) in
+            [(false, false), (true, true), (false, true)]
+        {
+            let enabled = effective_learning(auto_correct, disable_personalization);
+            assert!(!enabled);
+            let legacy = lng_core::decide_context("ye", Direction::ToRu, "Я хочу сказать ", 0.0);
+            let d = if enabled {
+                lng_core::decide_context_personal("ye", Direction::ToRu, "Я хочу сказать ", 0.0, |_| {
+                    Some(0.8)
+                })
+            } else {
+                legacy.clone()
+            };
+            assert_same_decision(&d, &legacy);
+        }
+        assert!(effective_learning(true, false));
+    }
+
+    #[test]
+    fn personalized_pipeline_is_identical_when_disabled_or_subthreshold() {
+        use lng_core::personal::RecordOutcome;
+        for (word, dir, ctx) in [
+            ("ye", Direction::ToRu, "Я хочу сказать "),
+            ("deps", Direction::ToRu, ""),
+            ("ghbdtn", Direction::ToRu, "Я хочу сказать "),
+            ("ghbdtn", Direction::ToRu, "const "),
+            ("ghbdtn_var", Direction::ToRu, "Я хочу сказать "),
+            ("ауыл", Direction::ToEn, "В Казахстане говорят "),
+            ("руддщ", Direction::ToEn, "I want "),
+        ] {
+            let bucket = bucket_for_context(ctx);
+            let legacy = lng_core::decide_context(word, dir, ctx, 0.0);
+
+            // Disabled preference and a disabled (zero-key) store never emit bias.
+            let disabled_store = PersonalStore::new(PersonalKey::zero());
+            assert_eq!(
+                bias_from_store(&disabled_store, dir, word, "ну", bucket, 10),
+                None
+            );
+            let disabled = lng_core::decide_context_personal(word, dir, ctx, 0.0, |_| None);
+            assert_same_decision(&disabled, &legacy);
+
+            // Enabled but empty store / single sub-threshold event is identical.
+            let mut store = PersonalStore::new(PersonalKey::new([4u8; 16]));
+            let first = PersonalEvent {
+                direction: dir,
+                context: bucket,
+                flags: EvidenceFlags::explicit_user_edit(),
+                independent_stamp: 1,
+                evidence: PersonalEvidence::RevertedToTyped { typed_token: word },
+            };
+            match store.record(&first, 10) {
+                RecordOutcome::Recorded { .. } | RecordOutcome::Ignored(_) => {}
+            }
+            let personalized =
+                lng_core::decide_context_personal(word, dir, ctx, 0.0, |candidate| {
+                    bias_from_store(&store, dir, word, candidate, bucket, 10)
+                });
+            assert_same_decision(&personalized, &legacy);
+        }
+
+        // Wrong key and missing token/candidate information return None.
+        let mut wrong_key = PersonalStore::new(PersonalKey::new([5u8; 16]));
+        let event = PersonalEvent {
+            direction: Direction::ToRu,
+            context: ContextBucket::Ru,
+            flags: EvidenceFlags::explicit_user_edit(),
+            independent_stamp: 1,
+            evidence: PersonalEvidence::RevertedToTyped { typed_token: "ye" },
+        };
+        assert!(matches!(
+            wrong_key.record(&event, 10),
+            RecordOutcome::Recorded { .. }
+        ));
+        assert_eq!(
+            bias_from_store(
+                &wrong_key,
+                Direction::ToRu,
+                "ye",
+                "ну",
+                ContextBucket::Ru,
+                10
+            ),
+            None
+        );
+        let valid = PersonalStore::new(PersonalKey::new([6u8; 16]));
+        assert_eq!(
+            bias_from_store(
+                &valid,
+                Direction::ToRu,
+                "",
+                "ну",
+                ContextBucket::Ru,
+                10
+            ),
+            None
+        );
+        assert_eq!(
+            bias_from_store(
+                &valid,
+                Direction::ToRu,
+                "ye",
+                "",
+                ContextBucket::Ru,
+                10
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn two_reverted_events_produce_active_keep_bias_through_engine() {
+        use lng_core::personal::RecordOutcome;
+        let dir = Direction::ToRu;
+        let ctx = "Я хочу сказать ";
+        let bucket = bucket_for_context(ctx);
+        assert_eq!(bucket, ContextBucket::Ru);
+        let mut store = PersonalStore::new(PersonalKey::new([8u8; 16]));
+        for stamp in [1u32, 2u32] {
+            let event = PersonalEvent {
+                direction: dir,
+                context: bucket,
+                flags: EvidenceFlags::explicit_user_edit(),
+                independent_stamp: stamp,
+                evidence: PersonalEvidence::RevertedToTyped { typed_token: "ye" },
+            };
+            assert!(matches!(
+                store.record(&event, 10),
+                RecordOutcome::Recorded { .. }
+            ));
+        }
+        let delta = bias_from_store(&store, dir, "ye", "ну", bucket, 10).expect("active keep bias");
+        assert!(delta.is_finite());
+        assert!((-1.2..=-0.8).contains(&delta));
+
+        let legacy = lng_core::decide_context("ye", dir, ctx, 0.0);
+        assert_eq!(legacy.action, lng_core::Action::Replace);
+        assert_eq!(legacy.output, "ну");
+        assert_eq!(
+            lng_core::correction_context("ye", dir, ctx, 0.0).as_deref(),
+            Some("ну")
+        );
+
+        // The host closure passes the real active Keep delta through the engine.
+        let personalized = lng_core::decide_context_personal("ye", dir, ctx, 0.0, |candidate| {
+            bias_from_store(&store, dir, "ye", candidate, bucket, 10)
+        });
+        assert_eq!(personalized.action, lng_core::Action::Keep);
+        assert_eq!(personalized.output, "ye");
+        assert_eq!(personalized.reason, "personal_keep_preference");
+        assert!(personalized.features.personal_bias_applied < 0.0);
+        assert!((0.0..=1.0).contains(&personalized.confidence));
+        assert_eq!(
+            lng_core::correction_context_personal("ye", dir, ctx, 0.0, |candidate| {
+                bias_from_store(&store, dir, "ye", candidate, bucket, 10)
+            }),
+            None
+        );
+
+        // Wrong bucket, wrong direction, wrong key, and stale day emit no bias.
+        assert_eq!(
+            bias_from_store(&store, dir, "ye", "ну", ContextBucket::En, 10),
+            None
+        );
+        assert_eq!(
+            bias_from_store(&store, Direction::ToEn, "ye", "ну", bucket, 10),
+            None
+        );
+        assert_eq!(
+            bias_from_store(&store, dir, "ye", "ну", bucket, 10 + 400),
+            None
+        );
+        // Wrong-key decode fails closed; a store opened under the wrong key
+        // exposes no bias and matches the legacy decision byte-for-byte.
+        let encoded = store.encode().unwrap();
+        assert!(matches!(
+            PersonalStore::decode(&PersonalKey::new([7u8; 16]), &encoded),
+            Err(PersonalError::WrongKey)
+        ));
+        let wrong_key_store = PersonalStore::new(PersonalKey::new([7u8; 16]));
+        let wrong_key = lng_core::decide_context_personal("ye", dir, ctx, 0.0, |candidate| {
+            bias_from_store(&wrong_key_store, dir, "ye", candidate, bucket, 10)
+        });
+        assert_same_decision(&wrong_key, &legacy);
+        // Disabled (zero) key also yields no bias and the identical legacy result.
+        let disabled = PersonalStore::new(PersonalKey::zero());
+        let unchanged = lng_core::decide_context_personal("ye", dir, ctx, 0.0, |candidate| {
+            bias_from_store(&disabled, dir, "ye", candidate, bucket, 10)
+        });
+        assert_same_decision(&unchanged, &legacy);
+    }
+
+    #[test]
+    fn two_corrected_events_produce_active_prefer_bias_through_engine() {
+        use lng_core::personal::RecordOutcome;
+        let dir = Direction::ToRu;
+        let bucket = bucket_for_context("");
+        assert_eq!(bucket, ContextBucket::Unknown);
+        let mut store = PersonalStore::new(PersonalKey::new([9u8; 16]));
+        for stamp in [1u32, 2u32] {
+            let event = PersonalEvent {
+                direction: dir,
+                context: bucket,
+                flags: EvidenceFlags::explicit_user_edit(),
+                independent_stamp: stamp,
+                evidence: PersonalEvidence::CorrectedTo {
+                    typed_token: "deps",
+                    candidate_output: "вузы",
+                },
+            };
+            assert!(matches!(
+                store.record(&event, 10),
+                RecordOutcome::Recorded { .. }
+            ));
+        }
+        let delta =
+            bias_from_store(&store, dir, "deps", "вузы", bucket, 10).expect("active prefer bias");
+        assert!(delta.is_finite());
+        assert!((0.5..=0.8).contains(&delta));
+        assert_eq!(
+            bias_from_store(&store, dir, "deps", "сфер", bucket, 10),
+            None
+        );
+
+        let legacy = lng_core::decide_context("deps", dir, "", 0.0);
+        assert_eq!(legacy.action, lng_core::Action::Keep);
+        assert_eq!(lng_core::correction_context("deps", dir, "", 0.0), None);
+
+        let personalized = lng_core::decide_context_personal("deps", dir, "", 0.0, |candidate| {
+            bias_from_store(&store, dir, "deps", candidate, bucket, 10)
+        });
+        assert_eq!(personalized.action, lng_core::Action::Replace);
+        assert_eq!(personalized.output, "вузы");
+        assert_eq!(personalized.reason, "personal_prefer_rescued");
+        assert!(personalized.features.personal_bias_applied > 0.0);
+        assert!((0.0..=1.0).contains(&personalized.confidence));
+        assert_eq!(
+            lng_core::correction_context_personal("deps", dir, "", 0.0, |candidate| {
+                bias_from_store(&store, dir, "deps", candidate, bucket, 10)
+            })
+            .as_deref(),
+            Some("вузы")
+        );
+
+        // Candidate mismatch stays legacy Keep; disabled/wrong bucket no bias.
+        let mismatch = lng_core::decide_context_personal("deps", dir, "", 0.0, |candidate| {
+            if candidate == "сфер" {
+                bias_from_store(&store, dir, "deps", candidate, bucket, 10)
+            } else {
+                None
+            }
+        });
+        assert_same_decision(&mismatch, &legacy);
+        assert_eq!(
+            bias_from_store(&store, dir, "deps", "вузы", ContextBucket::En, 10),
+            None
+        );
+        assert_eq!(
+            bias_from_store(&store, Direction::ToEn, "deps", "вузы", bucket, 10),
+            None
+        );
     }
 }

@@ -44,8 +44,45 @@ pub(crate) fn replace_confidence(
     logistic(logit).clamp(0.35, 0.995)
 }
 
+/// Confidence for a replacement when a bounded personalization delta was
+/// applied. A positive (Prefer) delta raises confidence and a negative (Keep)
+/// delta lowers it monotonically; the result stays in the same bounded range
+/// as the legacy calibration and is byte-identical for a zero delta.
+pub(crate) fn replace_confidence_biased(
+    support: f64,
+    current_support: f64,
+    margin: f64,
+    typo: bool,
+    personal_bias: f64,
+) -> f32 {
+    if personal_bias == 0.0 {
+        return replace_confidence(support, current_support, margin, typo);
+    }
+    let evidence = support.clamp(-1.0, 1.0);
+    let current = current_support.clamp(-1.0, 1.0);
+    let margin_term = (margin.max(0.0) / 6.0).min(1.5);
+    let logit = -0.15 + 0.75 * evidence + 0.85 * current + 0.42 * margin_term
+        - if typo { 0.35 } else { 0.0 }
+        + 0.35 * personal_bias;
+    logistic(logit).clamp(0.35, 0.995)
+}
+
 pub(crate) fn keep_confidence(guarded: bool, evidence: f64) -> f32 {
     let logit = 0.15 + if guarded { 2.4 } else { 0.0 } + 0.9 * evidence.abs().min(1.0);
+    logistic(logit).clamp(0.35, 0.995)
+}
+
+/// Confidence for a Keep decision when a negative personalization delta
+/// suppressed a marginal replacement. The bounded delta raises Keep
+/// confidence monotonically; zero delta is byte-identical to `keep_confidence`.
+pub(crate) fn keep_confidence_biased(guarded: bool, evidence: f64, personal_bias: f64) -> f32 {
+    if personal_bias == 0.0 {
+        return keep_confidence(guarded, evidence);
+    }
+    let logit = 0.15
+        + if guarded { 2.4 } else { 0.0 }
+        + 0.9 * evidence.abs().min(1.0)
+        - 0.35 * personal_bias;
     logistic(logit).clamp(0.35, 0.995)
 }
 
@@ -77,6 +114,12 @@ pub struct DecisionFeatures {
     pub source: Lang,
     /// Target language of the active flip.
     pub target: Lang,
+    /// Bounded personalization log10 delta actually applied to this decision
+    /// in `[-1.2, +0.8]`. Zero when no active personalization bias influenced
+    /// the decision (including all legacy entry points). Only the numeric
+    /// delta is retained: no typed token, candidate, preference, or context
+    /// text is exposed.
+    pub personal_bias_applied: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +153,35 @@ pub fn decide_context(
     session_prior: f32,
 ) -> Decision {
     crate::engine::decide_context_impl(token, dir, context_before, session_prior)
+}
+
+/// Boundary decision with a bounded local personalization bias callback.
+///
+/// `bias(candidate)` is called only for a proposed replacement output that
+/// the engine has already generated after all hard safety/layout/identifier/
+/// code/Kazakh/quote/technical guards have passed. It returns an optional
+/// active log10 delta; non-finite values are ignored and finite values are
+/// clamped to the core `[KEEP_LOG10_CAP, PREFER_LOG10_CAP]` range. The bias
+/// can only adjust marginal acceptance thresholds, margins, ranking, and
+/// bounded confidence; it never creates a candidate, bypasses a guard, or
+/// changes the no-bias legacy pipeline.
+pub fn decide_context_personal<F>(
+    token: &str,
+    dir: Direction,
+    context_before: &str,
+    session_prior: f32,
+    bias: F,
+) -> Decision
+where
+    F: Fn(&str) -> Option<f64>,
+{
+    crate::engine::decide_context_personal_impl(
+        token,
+        dir,
+        context_before,
+        session_prior,
+        &bias,
+    )
 }
 
 /// Context-free convenience decision (equivalent to empty context, prior 0).
@@ -157,6 +229,24 @@ pub fn decide_prefix(
             length: token.chars().count(),
             source: dir.source(),
             target: dir.target(),
+            personal_bias_applied: 0.0,
         },
     }
+}
+
+/// Personal-aware prefix probe. Prefix probes never replace regardless of any
+/// supplied bias callback; the callback is never consulted because no
+/// complete-token candidate exists yet.
+pub fn decide_prefix_personal<F>(
+    token: &str,
+    dir: Direction,
+    context_before: &str,
+    session_prior: f32,
+    bias: F,
+) -> Decision
+where
+    F: Fn(&str) -> Option<f64>,
+{
+    let _ = bias;
+    decide_prefix(token, dir, context_before, session_prior)
 }

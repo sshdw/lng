@@ -78,6 +78,12 @@ pub const ACTION_CLASSES: &[&str] = &[
     "msctls_statusbar32",
 ];
 
+/// Action/dialog classes and roots. Common Win32 file Open/Save/rename and
+/// Office/credential dialogs host native Edit controls inside these roots;
+/// the global prose/correction path must never edit their filename fields.
+pub const ACTION_DIALOG_CLASSES: &[&str] = &["#32770", "nuidialog"];
+pub const ACTION_DIALOG_PREFIXES: &[&str] = &["bosa_sdm_", "credential dialog"];
+
 /// Process image basenames known to host terminals/consoles/shells.
 pub const TERMINAL_PROCESSES: &[&str] = &[
     "windowsterminal.exe",
@@ -87,8 +93,12 @@ pub const TERMINAL_PROCESSES: &[&str] = &[
     "cmd.exe",
     "powershell.exe",
     "pwsh.exe",
+    "powershell_ise.exe",
     "wsl.exe",
+    "wslhost.exe",
     "bash.exe",
+    "zsh.exe",
+    "fish.exe",
     "mintty.exe",
     "putty.exe",
     "kitty.exe",
@@ -102,6 +112,42 @@ pub const TERMINAL_PROCESSES: &[&str] = &[
     "terminus.exe",
     "fluentterminal.system",
     "git-bash.exe",
+    "cmder.exe",
+    "nu.exe",
+    "nushell.exe",
+    "xshell.exe",
+    "securecrt.exe",
+    "mobaxterm.exe",
+    "termius.exe",
+];
+
+/// Shared terminal stems matching optional 32/64-bit suffixes.
+pub const TERMINAL_PROCESS_STEMS: &[&str] = &[
+    "windowsterminal",
+    "conemu",
+    "wezterm-gui",
+    "alacritty",
+    "kitty",
+    "hyper",
+    "tabby",
+    "terminus",
+    "wslhost",
+    "xshell",
+    "securecrt",
+    "nu",
+    "nushell",
+    "zsh",
+    "fish",
+];
+
+/// Terminal prefixes for versioned/vendor-suffixed image names (e.g.
+/// MobaXterm_Personal_*.exe, Xshell*, SecureCRT*, Termius*, cmder*).
+pub const TERMINAL_PROCESS_PREFIXES: &[&str] = &[
+    "mobaxterm",
+    "xshell",
+    "securecrt",
+    "termius",
+    "cmder",
 ];
 
 /// Process image basenames known to host code editors / IDEs. Their text
@@ -112,13 +158,20 @@ pub const CODE_PROCESSES: &[&str] = &[
     "code - insiders.exe",
     "cursor.exe",
     "windsurf.exe",
+    "vscodium.exe",
+    "trae.exe",
+    "trae-cn.exe",
     "zed.exe",
     "sublime_text.exe",
+    "atom.exe",
     "notepad++.exe",
     "devenv.exe",
     "eclipse.exe",
     "netbeans64.exe",
     "netbeans.exe",
+    "ssms.exe",
+    "ssms18.exe",
+    "sqlwb.exe",
     "idea64.exe",
     "idea.exe",
     "pycharm64.exe",
@@ -137,6 +190,12 @@ pub const CODE_PROCESSES: &[&str] = &[
     "rubymine.exe",
     "datagrip64.exe",
     "datagrip.exe",
+    "dataspell64.exe",
+    "dataspell.exe",
+    "aqua64.exe",
+    "aqua.exe",
+    "writerside64.exe",
+    "writerside.exe",
     "rustrover64.exe",
     "rustrover.exe",
     "studio64.exe",
@@ -148,19 +207,73 @@ pub const CODE_PROCESSES: &[&str] = &[
     "emacs.exe",
 ];
 
+/// Shared editor stems matching optional 32/64-bit suffixes (JetBrains,
+/// VSCodium, Trae, Sublime/Atom/Zed, SSMS, Visual Studio, etc.).
+pub const CODE_PROCESS_STEMS: &[&str] = &[
+    "code",
+    "cursor",
+    "windsurf",
+    "vscodium",
+    "zed",
+    "sublime_text",
+    "atom",
+    "notepad++",
+    "devenv",
+    "eclipse",
+    "netbeans",
+    "idea",
+    "pycharm",
+    "webstorm",
+    "clion",
+    "goland",
+    "rider",
+    "phpstorm",
+    "rubymine",
+    "datagrip",
+    "dataspell",
+    "aqua",
+    "writerside",
+    "rustrover",
+    "studio",
+    "fleet",
+    "ssms",
+];
+
+pub const CODE_PROCESS_PREFIXES: &[&str] = &["code - insiders", "trae", "ssms"];
+
 /// Shell/action/security UI processes (Explorer rename/search/address bar,
-/// Start/Search/Lock/logon surfaces). Explorer file operations are actions,
-/// not prose, so the whole process is default-denied.
+/// Start/Search/Lock/logon/credential/Open With/ApplicationFrameHost hosts).
+/// Explorer file operations are actions, not prose, so the whole process is
+/// default-denied.
 pub const SHELL_PROCESSES: &[&str] = &[
     "explorer.exe",
     "searchhost.exe",
     "searchapp.exe",
     "startmenuexperiencehost.exe",
     "shellexperiencehost.exe",
+    "applicationframehost.exe",
+    "openwith.exe",
     "lockapp.exe",
     "logonui.exe",
     "winlogon.exe",
     "consent.exe",
+    "credentialuibroker.exe",
+    "credentialui.exe",
+    "shellhost.exe",
+    "useraccountcontrolsettings.exe",
+    "mmc.exe",
+    "regedit.exe",
+    "taskmgr.exe",
+    "rundll32.exe",
+    "control.exe",
+    "dllhost.exe",
+];
+
+pub const SHELL_PROCESS_STEMS: &[&str] = &[
+    "credentialuibroker",
+    "credentialui",
+    "openwith",
+    "consent",
 ];
 
 /// Known credential/secret stores; password fields are also gated per control.
@@ -169,6 +282,10 @@ pub const SECRET_PROCESSES: &[&str] = &[
     "keepassxc.exe",
     "1password.exe",
     "bitwarden.exe",
+    "dashlane.exe",
+    "lastpass.exe",
+    "keeper.exe",
+    "nordpass.exe",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,9 +327,8 @@ pub fn resolve_ownership(claims: OwnershipClaims) -> Ownership {
 
 /// Class/process evidence gathered before deciding whether the global
 /// automatic path may touch a surface. Process fields are `None` when the
-/// query is unavailable (or would require elevation); only known-dangerous
-/// classes/processes then deny, generic classes remain eligible for the
-/// affirmative UIA gate.
+/// query is unavailable (for example elevated/protected hosts or overlong
+/// image paths); process evidence is required and unknown is fail-closed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceCaps {
     pub root_class: String,
@@ -238,9 +354,11 @@ pub enum SurfaceDeny {
     CodeEditor,
     ShellActionSurface,
     ActionControl,
+    ActionDialog,
     SecretSurface,
     ReadOnlySurface,
     UnknownInput,
+    UnknownProcess,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,19 +371,83 @@ fn class_in(classes: &[&str], list: &[&str]) -> bool {
     classes.iter().any(|class| list.contains(class))
 }
 
-fn process_in(caps: &SurfaceCaps, list: &[&str]) -> bool {
+fn is_action_dialog(class: &str) -> bool {
+    ACTION_DIALOG_CLASSES.contains(&class)
+        || ACTION_DIALOG_PREFIXES.iter().any(|prefix| class.starts_with(prefix))
+}
+
+fn image_stem(image: &str) -> &str {
+    image.strip_suffix(".exe").unwrap_or(image)
+}
+
+fn stem_variant(base: &str, stem: &str) -> bool {
+    base == stem
+        || base.strip_suffix("64") == Some(stem)
+        || base.strip_suffix("32") == Some(stem)
+}
+
+fn image_matches(image: &str, exact: &[&str], prefixes: &[&str], stems: &[&str]) -> bool {
+    if image.is_empty() {
+        return false;
+    }
+    if exact.contains(&image) {
+        return true;
+    }
+    let base = image_stem(image);
+    prefixes
+        .iter()
+        .any(|prefix| image.starts_with(prefix) || base.starts_with(prefix))
+        || stems.iter().any(|stem| stem_variant(base, stem))
+}
+
+fn process_evidence_complete(caps: &SurfaceCaps) -> bool {
     [caps.root_process.as_deref(), caps.input_process.as_deref()]
         .into_iter()
-        .flatten()
-        .map(normalize_image_name)
-        .filter(|name| !name.is_empty())
-        .any(|name| list.contains(&name.as_str()))
+        .all(|name| {
+            name.map(normalize_image_name)
+                .is_some_and(|name| !name.is_empty())
+        })
+}
+
+fn classify_process_danger(caps: &SurfaceCaps) -> Option<SurfaceDeny> {
+    for image in [
+        caps.root_process.as_deref(),
+        caps.input_process.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(normalize_image_name)
+    {
+        if image.is_empty() {
+            continue;
+        }
+        if image_matches(
+            &image,
+            TERMINAL_PROCESSES,
+            TERMINAL_PROCESS_PREFIXES,
+            TERMINAL_PROCESS_STEMS,
+        ) {
+            return Some(SurfaceDeny::Terminal);
+        }
+        if image_matches(&image, CODE_PROCESSES, CODE_PROCESS_PREFIXES, CODE_PROCESS_STEMS) {
+            return Some(SurfaceDeny::CodeEditor);
+        }
+        if image_matches(&image, SHELL_PROCESSES, &[], SHELL_PROCESS_STEMS) {
+            return Some(SurfaceDeny::ShellActionSurface);
+        }
+        if image_matches(&image, SECRET_PROCESSES, &[], &[]) {
+            return Some(SurfaceDeny::SecretSurface);
+        }
+    }
+    None
 }
 
 /// Default-deny decision table. Native Edit/RichEdit classes are allowed
-/// after style password/read-only checks; every other generic class is only
-/// allowed onto the prose UIA path, which still requires affirmative explicit
-/// non-password/editability/selection/range evidence in `uia_edit_allowed`.
+/// after style password/read-only checks and only with resolved, safe
+/// process evidence for both root and input windows; every other generic
+/// class is only allowed onto the prose UIA path, which still requires
+/// affirmative explicit non-password/editability/selection/range evidence in
+/// `uia_edit_allowed`. Unknown/None process evidence fails closed.
 pub fn evaluate_surface(caps: &SurfaceCaps) -> SurfaceDecision {
     if caps.control_password == Some(true) {
         return SurfaceDecision::Deny(SurfaceDeny::SecretSurface);
@@ -291,20 +473,17 @@ pub fn evaluate_surface(caps: &SurfaceCaps) -> SurfaceDecision {
     if class_in(&classes, ACTION_CLASSES) {
         return SurfaceDecision::Deny(SurfaceDeny::ActionControl);
     }
-    if process_in(caps, TERMINAL_PROCESSES) {
-        return SurfaceDecision::Deny(SurfaceDeny::Terminal);
-    }
-    if process_in(caps, CODE_PROCESSES) {
-        return SurfaceDecision::Deny(SurfaceDeny::CodeEditor);
-    }
-    if process_in(caps, SHELL_PROCESSES) {
-        return SurfaceDecision::Deny(SurfaceDeny::ShellActionSurface);
-    }
-    if process_in(caps, SECRET_PROCESSES) {
-        return SurfaceDecision::Deny(SurfaceDeny::SecretSurface);
+    if classes.iter().any(|class| is_action_dialog(class)) {
+        return SurfaceDecision::Deny(SurfaceDeny::ActionDialog);
     }
     if input.is_empty() {
         return SurfaceDecision::Deny(SurfaceDeny::UnknownInput);
+    }
+    if let Some(deny) = classify_process_danger(caps) {
+        return SurfaceDecision::Deny(deny);
+    }
+    if !process_evidence_complete(caps) {
+        return SurfaceDecision::Deny(SurfaceDeny::UnknownProcess);
     }
     if input == "edit" {
         return SurfaceDecision::Allow(SurfaceKind::NativeEdit);
@@ -334,6 +513,18 @@ pub fn global_edit_owner(caps: &SurfaceCaps) -> Option<SurfaceOwner> {
     match resolve_ownership(ownership_claims(caps)) {
         Ownership::Single(SurfaceOwner::GlobalHook) => Some(SurfaceOwner::GlobalHook),
         _ => None,
+    }
+}
+
+/// Single-adapter admission gate used by the global apply path: the surface
+/// must resolve to sole global ownership and pass the capability policy.
+pub fn admitted_surface(caps: &SurfaceCaps) -> Option<SurfaceKind> {
+    if global_edit_owner(caps) != Some(SurfaceOwner::GlobalHook) {
+        return None;
+    }
+    match evaluate_surface(caps) {
+        SurfaceDecision::Allow(kind) => Some(kind),
+        SurfaceDecision::Deny(_) => None,
     }
 }
 
@@ -371,6 +562,13 @@ pub fn editable(control: Option<bool>, range: Option<bool>) -> bool {
         (control, range),
         (Some(true), _) | (_, Some(true)) | (None, None)
     )
+}
+
+/// Non-vacuous bounded-range evidence derived from the actual bounded text
+/// read: 1..=max UTF-16 units were read (the caller's `read_at` additionally
+/// checks the minimum/preceding boundary before returning).
+pub fn bounded_read_evidence(text_chars: usize, max_chars: usize) -> bool {
+    text_chars > 0 && max_chars > 0 && text_chars <= max_chars
 }
 
 pub fn uia_edit_allowed(evidence: &UiaEditability) -> bool {
@@ -591,6 +789,49 @@ pub fn hkl_low(hkl: u32) -> u16 {
 
 pub fn layout_matches(target_low: u16, actual: Option<u32>) -> bool {
     actual.is_some_and(|hkl| hkl_low(hkl) == target_low)
+}
+
+/// Pure single-flight guard matching the atomic guard used by the
+/// layout-confirmation worker: at most one confirmation may be in flight;
+/// duplicates are skipped rather than queued, and finishing clears the slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfirmFlight {
+    in_flight: bool,
+}
+
+impl ConfirmFlight {
+    pub const fn new() -> Self {
+        Self { in_flight: false }
+    }
+
+    pub fn begin(&mut self) -> bool {
+        if self.in_flight {
+            false
+        } else {
+            self.in_flight = true;
+            true
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.in_flight = false;
+    }
+
+    pub fn in_flight(self) -> bool {
+        self.in_flight
+    }
+}
+
+/// Cue permission after the background layout-confirmation worker finishes.
+/// Only a confirmed automatic edit that is still current (serial, foreground
+/// window/input, modifiers) may emit a cue; manual edits, layout
+/// failure/rejection and stale context never cue.
+pub fn confirmation_cue_allowed(
+    verdict: LayoutVerdict,
+    automatic: bool,
+    still_current: bool,
+) -> bool {
+    verdict == LayoutVerdict::Confirmed && automatic && still_current
 }
 
 /// Bounded confirmation that the foreground input thread's HKL actually
@@ -897,6 +1138,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    /// Raw class-only evidence with no process images (unknown/failed query).
     fn caps(root: &str, input: &str) -> SurfaceCaps {
         SurfaceCaps {
             root_class: root.to_string(),
@@ -905,9 +1147,20 @@ mod tests {
         }
     }
 
+    /// Complete benign process evidence for both root and input windows.
+    fn benign(root: &str, input: &str) -> SurfaceCaps {
+        SurfaceCaps {
+            root_process: Some("notepad.exe".to_string()),
+            input_process: Some("notepad.exe".to_string()),
+            ..caps(root, input)
+        }
+    }
+
+    /// Both root and input resolve to the same process image.
     fn proc_caps(root: &str, input: &str, process: &str) -> SurfaceCaps {
         SurfaceCaps {
             root_process: Some(process.to_string()),
+            input_process: Some(process.to_string()),
             ..caps(root, input)
         }
     }
@@ -954,57 +1207,112 @@ mod tests {
     #[test]
     fn existing_plugin_practice_and_terminal_classes_are_default_denied() {
         assert_eq!(
-            evaluate_surface(&caps("Notepad++", "Scintilla")),
+            evaluate_surface(&benign("Notepad++", "Scintilla")),
             SurfaceDecision::Deny(SurfaceDeny::PluginOwned)
         );
         assert_eq!(
-            evaluate_surface(&caps("Notepad++", "SCINTILLA")),
+            evaluate_surface(&benign("Notepad++", "SCINTILLA")),
             SurfaceDecision::Deny(SurfaceDeny::PluginOwned)
         );
         assert_eq!(
-            evaluate_surface(&caps("LngPractice", "Edit")),
+            evaluate_surface(&benign("LngPractice", "Edit")),
             SurfaceDecision::Deny(SurfaceDeny::PracticeOwned)
         );
-        assert_eq!(
-            evaluate_surface(&caps("ConsoleWindowClass", "ConsoleWindowClass")),
-            SurfaceDecision::Deny(SurfaceDeny::Terminal)
-        );
-        assert_eq!(
-            evaluate_surface(&caps("CASCADIA_HOSTING_WINDOW_CLASS", "Edit")),
-            SurfaceDecision::Deny(SurfaceDeny::Terminal)
-        );
-        assert_eq!(
-            evaluate_surface(&caps("mintty", "mintty")),
-            SurfaceDecision::Deny(SurfaceDeny::Terminal)
-        );
-        assert_eq!(
-            evaluate_surface(&caps("PuTTY", "PuTTY")),
-            SurfaceDecision::Deny(SurfaceDeny::Terminal)
-        );
+        for class in [
+            "ConsoleWindowClass",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "mintty",
+            "PuTTY",
+            "VirtualConsoleClass",
+            "ConEmu",
+            "xterm",
+        ] {
+            assert_eq!(
+                evaluate_surface(&benign(class, "Edit")),
+                SurfaceDecision::Deny(SurfaceDeny::Terminal),
+                "{class}"
+            );
+        }
     }
 
     #[test]
-    fn terminal_process_names_deny_even_inside_generic_edit_class() {
+    fn action_dialog_roots_and_classes_never_allow_native_or_uia_edits() {
+        // Common Open/Save/rename and Office/credential dialogs host an Edit
+        // or UIA prose control under an action-dialog root/class.
+        for (root, input) in [
+            ("#32770", "Edit"),
+            ("#32770", "RichEdit20W"),
+            ("#32770", "Chrome_WidgetWin_1"),
+            ("bosa_sdm_msword", "Edit"),
+            ("bosa_sdm_excel", "Edit"),
+            ("BOSA_SDM_OUTLOOK", "Edit"),
+            ("Credential Dialog Xaml Host", "Edit"),
+            ("NUIDialog", "Edit"),
+        ] {
+            let c = proc_caps(root, input, "notepad.exe");
+            assert_eq!(
+                evaluate_surface(&c),
+                SurfaceDecision::Deny(SurfaceDeny::ActionDialog),
+                "{root} / {input}"
+            );
+            assert_eq!(admitted_surface(&c), None, "{root} / {input}");
+            // Even if the dialog process is unknown, dialog class stays denied.
+            assert_eq!(
+                evaluate_surface(&caps(root, input)),
+                SurfaceDecision::Deny(SurfaceDeny::ActionDialog)
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_process_names_deny_even_inside_generic_edit_or_ide_classes() {
         for process in [
             r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe",
             r"C:\Windows\System32\conhost.exe",
             r"C:\Windows\System32\cmd.exe",
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell_ise.exe",
             r"C:\Program Files\PowerShell\7\pwsh.exe",
             r"C:\Windows\System32\wsl.exe",
+            r"C:\Windows\System32\wslhost.exe",
             r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\zsh.exe",
             r"C:\Program Files\Git\usr\bin\mintty.exe",
             r"C:\Program Files\PuTTY\putty.exe",
+            r"C:\Users\u\AppData\Local\Programs\kitty\kitty.exe",
+            r"C:\Program Files\Alacritty\alacritty.exe",
+            r"C:\Program Files\WezTerm\wezterm-gui.exe",
+            r"C:\Program Files\ConEmu\ConEmu64.exe",
+            r"C:\Program Files\cmder\cmder.exe",
+            r"C:\Program Files\nu\nu.exe",
+            r"C:\Program Files\Nushell\nushell.exe",
+            r"C:\Program Files\Hyper\hyper.exe",
+            r"C:\Program Files\Tabby\tabby.exe",
+            r"C:\Program Files\Terminus\terminus.exe",
+            r"C:\Program Files\NetSarang\Xshell\Xshell.exe",
+            r"C:\Program Files\NetSarang\Xshell 8\Xshell8.exe",
+            r"C:\Program Files\VanDyke\SecureCRT\SecureCRT.exe",
+            r"C:\Program Files\MobaXterm\MobaXterm_Personal_24.0.exe",
+            r"C:\Users\u\AppData\Local\Programs\Termius\Termius.exe",
         ] {
-            let c = proc_caps("CASCADIA_HOSTING_WINDOW_CLASS", "Edit", process);
-            assert_eq!(
-                evaluate_surface(&c),
-                SurfaceDecision::Deny(SurfaceDeny::Terminal),
-                "{process}"
-            );
+            for class in [
+                "Edit",
+                "HwndWrapper[DefaultDomain;;1234]",
+                "SunAwtFrame",
+                "Chrome_WidgetWin_1",
+                "CASCADIA_HOSTING_WINDOW_CLASS",
+            ] {
+                let c = proc_caps(class, "Edit", process);
+                assert_eq!(
+                    evaluate_surface(&c),
+                    SurfaceDecision::Deny(SurfaceDeny::Terminal),
+                    "{process} / {class}"
+                );
+            }
         }
-        let mut c = caps("Generic", "Edit");
+        let mut c = benign("GenericWindow", "Edit");
         c.input_process = Some("pwsh.exe".into());
+        c.root_process = Some("benign.exe".into());
         assert_eq!(evaluate_surface(&c), SurfaceDecision::Deny(SurfaceDeny::Terminal));
     }
 
@@ -1012,55 +1320,125 @@ mod tests {
     fn code_editors_and_ides_deny_by_process_even_with_edit_or_webview_classes() {
         for process in [
             r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code Insiders\Code - Insiders.exe",
             r"C:\Users\u\AppData\Local\Programs\cursor\Cursor.exe",
+            r"C:\Users\u\AppData\Local\Programs\VSCodium\VSCodium.exe",
+            r"C:\Users\u\AppData\Local\Programs\Trae\Trae.exe",
+            r"C:\Users\u\AppData\Local\Programs\Trae CN\Trae-CN.exe",
+            r"C:\Users\u\AppData\Local\Programs\Windsurf\Windsurf.exe",
             r"C:\Program Files\JetBrains\IntelliJ IDEA 2025\bin\idea64.exe",
             r"C:\Program Files\JetBrains\PyCharm\bin\pycharm64.exe",
             r"C:\Program Files\JetBrains\WebStorm\bin\webstorm64.exe",
+            r"C:\Program Files\JetBrains\CLion\bin\clion64.exe",
+            r"C:\Program Files\JetBrains\GoLand\bin\goland64.exe",
+            r"C:\Program Files\JetBrains\Rider\bin\rider64.exe",
+            r"C:\Program Files\JetBrains\PhpStorm\bin\phpstorm64.exe",
+            r"C:\Program Files\JetBrains\RubyMine\bin\rubymine64.exe",
+            r"C:\Program Files\JetBrains\DataSpell\bin\dataspell64.exe",
+            r"C:\Program Files\JetBrains\Aqua\bin\aqua64.exe",
+            r"C:\Program Files\JetBrains\Writerside\bin\writerside64.exe",
+            r"C:\Program Files\JetBrains\RustRover\bin\rustrover64.exe",
+            r"C:\Program Files\JetBrains\DataGrip\bin\datagrip64.exe",
+            r"C:\Program Files\Android\Android Studio\bin\studio64.exe",
+            r"C:\Users\u\AppData\Local\Programs\Fleet\Fleet.exe",
+            r"C:\Program Files\Sublime Text\sublime_text.exe",
+            r"C:\Users\u\AppData\Local\Programs\Atom\atom.exe",
+            r"C:\Program Files\Zed\zed.exe",
+            r"C:\Program Files\Microsoft SQL Server Management Studio 20\Common7\IDE\Ssms.exe",
+            r"C:\Program Files (x86)\Microsoft SQL Server Management Studio 18\Common7\IDE\Ssms.exe",
             r"C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\devenv.exe",
             r"C:\Program Files\Notepad++\notepad++.exe",
-            r"C:\Program Files\Sublime Text\sublime_text.exe",
-            r"C:\Program Files\Zed\zed.exe",
+            r"C:\Program Files\Eclipse\eclipse.exe",
+            r"C:\Program Files\NetBeans\netbeans64.exe",
+            r"C:\Program Files\Vim\gvim.exe",
         ] {
-            assert_eq!(
-                evaluate_surface(&proc_caps("Chrome_WidgetWin_1", "Edit", process)),
-                SurfaceDecision::Deny(SurfaceDeny::CodeEditor),
-                "{process}"
-            );
+            for class in [
+                "Edit",
+                "HwndWrapper[DefaultDomain;;1234]",
+                "SunAwtFrame",
+                "Chrome_WidgetWin_1",
+                "Chrome_RenderWidgetHostHWND",
+            ] {
+                let c = proc_caps(class, "Edit", process);
+                assert_eq!(
+                    evaluate_surface(&c),
+                    SurfaceDecision::Deny(SurfaceDeny::CodeEditor),
+                    "{process} / {class}"
+                );
+            }
         }
-        let mut forward_slash = caps("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND");
+        let mut forward_slash = benign("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND");
         forward_slash.root_process = Some("C:/Apps/Cursor/Cursor.exe".into());
+        forward_slash.input_process = Some("C:/Apps/Cursor/Cursor.exe".into());
         assert_eq!(
             evaluate_surface(&forward_slash),
             SurfaceDecision::Deny(SurfaceDeny::CodeEditor)
         );
+        // Shared stems cover unlisted 32/64-bit variants of listed IDEs.
+        let variant = proc_caps("SunAwtFrame", "Edit", r"C:\JetBrains\GoLand\bin\goland.exe");
+        assert_eq!(evaluate_surface(&variant), SurfaceDecision::Deny(SurfaceDeny::CodeEditor));
     }
 
     #[test]
-    fn shell_action_and_secret_surfaces_are_denied_without_user_text() {
+    fn shell_action_and_secret_hosts_and_classes_are_denied() {
         for process in [
             "explorer.exe",
             "SearchHost.exe",
             "SearchApp.exe",
+            "StartMenuExperienceHost.exe",
+            "ShellExperienceHost.exe",
+            "ApplicationFrameHost.exe",
+            "OpenWith.exe",
             "LockApp.exe",
             "LogonUI.exe",
             "winlogon.exe",
-            "keeper.exe",
+            "consent.exe",
+            "CredentialUIBroker.exe",
+            "CredentialUI.exe",
+            "shellhost.exe",
+            "UserAccountControlSettings.exe",
+            "mmc.exe",
+            "regedit.exe",
+            "taskmgr.exe",
+            "rundll32.exe",
+            "control.exe",
+            "dllhost.exe",
         ] {
-            let expected = if process == "keeper.exe" {
-                SurfaceDecision::Allow(SurfaceKind::NativeEdit)
-            } else {
-                SurfaceDecision::Deny(SurfaceDeny::ShellActionSurface)
-            };
-            assert_eq!(
-                evaluate_surface(&proc_caps("#32770", "Edit", process)),
-                expected,
-                "{process}"
-            );
+            for class in ["Edit", "HwndWrapper[DefaultDomain;;1]", "Chrome_WidgetWin_1"] {
+                let c = proc_caps("#32770", class, process);
+                // Process denial precedes the dialog-class reason here unless
+                // class is checked first; both must deny.
+                assert!(
+                    matches!(
+                        evaluate_surface(&c),
+                        SurfaceDecision::Deny(
+                            SurfaceDeny::ShellActionSurface | SurfaceDeny::ActionDialog
+                        )
+                    ),
+                    "{process} / {class}"
+                );
+                let generic_root = proc_caps("GenericWindow", class, process);
+                assert_eq!(
+                    evaluate_surface(&generic_root),
+                    SurfaceDecision::Deny(SurfaceDeny::ShellActionSurface),
+                    "{process} / {class}"
+                );
+            }
         }
-        for process in ["KeePass.exe", "KeePassXC.exe", "1Password.exe", "Bitwarden.exe"] {
+        for process in [
+            "KeePass.exe",
+            "KeePassXC.exe",
+            "1Password.exe",
+            "Bitwarden.exe",
+            "Dashlane.exe",
+            "LastPass.exe",
+            "Keeper.exe",
+            "NordPass.exe",
+        ] {
             assert_eq!(
-                evaluate_surface(&proc_caps("#32770", "Edit", process)),
-                SurfaceDecision::Deny(SurfaceDeny::SecretSurface)
+                evaluate_surface(&proc_caps("GenericWindow", "Edit", process)),
+                SurfaceDecision::Deny(SurfaceDeny::SecretSurface),
+                "{process}"
             );
         }
         for class in [
@@ -1074,10 +1452,11 @@ mod tests {
             "Static",
             "SysListView32",
         ] {
-            assert!(matches!(
-                evaluate_surface(&caps(class, "Edit")),
-                SurfaceDecision::Deny(SurfaceDeny::ActionControl | SurfaceDeny::ShellActionSurface)
-            ));
+            assert_eq!(
+                evaluate_surface(&benign(class, "Edit")),
+                SurfaceDecision::Deny(SurfaceDeny::ActionControl),
+                "{class}"
+            );
         }
     }
 
@@ -1085,7 +1464,7 @@ mod tests {
     fn prose_capable_browsers_electron_chat_and_office_stay_eligible_for_uia_gate() {
         for (root, input, process) in [
             ("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", "chrome.exe"),
-            ("Chrome_WidgetWin_1", "Chrome_WidgetWin_1", "msedge.exe"),
+            ("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", "msedge.exe"),
             ("MozillaWindowClass", "MozillaWindowClass", "firefox.exe"),
             ("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", "ChatGPT.exe"),
             ("Chrome_WidgetWin_1", "Chrome_WidgetWin_1", "Telegram.exe"),
@@ -1094,6 +1473,7 @@ mod tests {
             ("OpusApp", "_WwG", "WINWORD.EXE"),
             ("XLMAIN", "EXCEL7", "excel.exe"),
             ("rctrl_renwnd32", "_WwG", "OUTLOOK.EXE"),
+            ("Chrome_WidgetWin_1", "Chrome_WidgetWin_1", "Slack.exe"),
         ] {
             let c = proc_caps(root, input, process);
             assert_eq!(
@@ -1101,29 +1481,78 @@ mod tests {
                 SurfaceDecision::Allow(SurfaceKind::ProseUia),
                 "{process}"
             );
+            assert_eq!(admitted_surface(&c), Some(SurfaceKind::ProseUia));
         }
         assert_eq!(
-            evaluate_surface(&caps("Notepad", "Edit")),
+            evaluate_surface(&proc_caps("Notepad", "Edit", "notepad.exe")),
             SurfaceDecision::Allow(SurfaceKind::NativeEdit)
         );
         assert_eq!(
-            evaluate_surface(&caps("Notepad", "RichEdit20W")),
+            evaluate_surface(&proc_caps("Notepad", "RichEdit20W", "notepad.exe")),
             SurfaceDecision::Allow(SurfaceKind::NativeRichEdit)
         );
         assert_eq!(
-            evaluate_surface(&caps("Notepad", "RICHEDIT50W")),
+            evaluate_surface(&proc_caps("Notepad", "RICHEDIT50W", "notepad.exe")),
             SurfaceDecision::Allow(SurfaceKind::NativeRichEdit)
         );
+        // Normal benign apps with resolved process evidence resolve.
+        for (root, input, process) in [
+            ("Notepad", "Edit", "notepad.exe"),
+            ("WindowsForms10.Window.8.app.0", "WindowsForms10.EDIT.app.0", "lng_v10_fixture.exe"),
+            ("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", "Codex.exe"),
+        ] {
+            let kind = match input {
+                "Edit" => SurfaceKind::NativeEdit,
+                _ => SurfaceKind::ProseUia,
+            };
+            assert_eq!(
+                evaluate_surface(&proc_caps(root, input, process)),
+                SurfaceDecision::Allow(kind),
+                "{process}"
+            );
+        }
     }
 
     #[test]
-    fn unavailable_process_evidence_only_denies_known_dangerous_classes() {
-        let generic = caps("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND");
-        assert_eq!(generic.root_process, None);
+    fn unknown_or_incomplete_process_evidence_fails_closed() {
+        // Class-only fallback is gone: process evidence is required even for
+        // Native Edit and generic UIA prose controls.
+        for c in [
+            caps("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND"),
+            caps("Notepad", "Edit"),
+            caps("Notepad", "RichEdit20W"),
+            caps("OpusApp", "_WwG"),
+        ] {
+            assert_eq!(
+                evaluate_surface(&c),
+                SurfaceDecision::Deny(SurfaceDeny::UnknownProcess),
+                "{c:?}"
+            );
+            assert_eq!(admitted_surface(&c), None, "{c:?}");
+        }
+        // Both root and input must be proven safe; one missing/empty side
+        // abstains.
+        let mut root_only = caps("Notepad", "Edit");
+        root_only.root_process = Some("notepad.exe".into());
         assert_eq!(
-            evaluate_surface(&generic),
-            SurfaceDecision::Allow(SurfaceKind::ProseUia)
+            evaluate_surface(&root_only),
+            SurfaceDecision::Deny(SurfaceDeny::UnknownProcess)
         );
+        let mut input_only = caps("Notepad", "Edit");
+        input_only.input_process = Some("notepad.exe".into());
+        assert_eq!(
+            evaluate_surface(&input_only),
+            SurfaceDecision::Deny(SurfaceDeny::UnknownProcess)
+        );
+        let mut empty = caps("Notepad", "Edit");
+        empty.root_process = Some("".into());
+        empty.input_process = Some("  ".into());
+        assert_eq!(
+            evaluate_surface(&empty),
+            SurfaceDecision::Deny(SurfaceDeny::UnknownProcess)
+        );
+        // Known-dangerous classes still report their specific denial even
+        // when process evidence is unavailable.
         assert_eq!(
             evaluate_surface(&caps("ConsoleWindowClass", "Edit")),
             SurfaceDecision::Deny(SurfaceDeny::Terminal)
@@ -1137,6 +1566,14 @@ mod tests {
             SurfaceDecision::Deny(SurfaceDeny::PluginOwned)
         );
         assert_eq!(
+            evaluate_surface(&caps("#32770", "Edit")),
+            SurfaceDecision::Deny(SurfaceDeny::ActionDialog)
+        );
+        assert_eq!(
+            evaluate_surface(&caps("Button", "Edit")),
+            SurfaceDecision::Deny(SurfaceDeny::ActionControl)
+        );
+        assert_eq!(
             evaluate_surface(&caps("Dialog", "")),
             SurfaceDecision::Deny(SurfaceDeny::UnknownInput)
         );
@@ -1148,7 +1585,7 @@ mod tests {
 
     #[test]
     fn explicit_password_and_readonly_controls_deny_before_process_or_class() {
-        let mut c = caps("Notepad", "Edit");
+        let mut c = benign("Notepad", "Edit");
         c.control_password = Some(true);
         assert_eq!(evaluate_surface(&c), SurfaceDecision::Deny(SurfaceDeny::SecretSurface));
         c.control_password = Some(false);
@@ -1167,6 +1604,11 @@ mod tests {
         assert_eq!(normalize_image_name("/usr/bin/Pwsh.Exe"), "pwsh.exe");
         assert_eq!(normalize_image_name("  Cursor.EXE  "), "cursor.exe");
         assert_eq!(normalize_class("  ConsoleWindowClass "), "consolewindowclass");
+        assert_eq!(image_stem("idea64.exe"), "idea64");
+        assert!(stem_variant("idea64", "idea"));
+        assert!(stem_variant("idea32", "idea"));
+        assert!(stem_variant("idea", "idea"));
+        assert!(!stem_variant("idea64x", "idea"));
     }
 
     #[test]
@@ -1193,23 +1635,35 @@ mod tests {
             assert_eq!(resolve_ownership(claims), Ownership::Conflict, "{claims:?}");
         }
 
-        let edit = caps("Notepad", "Edit");
+        let edit = benign("Notepad", "Edit");
         assert_eq!(global_edit_owner(&edit), Some(SurfaceOwner::GlobalHook));
-        let scintilla = caps("Notepad++", "Scintilla");
+        assert_eq!(admitted_surface(&edit), Some(SurfaceKind::NativeEdit));
+
+        let scintilla = proc_caps("Notepad++", "Scintilla", "notepad++.exe");
         let claims = ownership_claims(&scintilla);
         assert!(claims.plugin && !claims.global && !claims.practice);
         assert_eq!(global_edit_owner(&scintilla), None);
-        let practice = caps("LngPractice", "Edit");
+        assert_eq!(admitted_surface(&scintilla), None);
+
+        let practice = proc_caps("LngPractice", "Edit", "lng.exe");
         let claims = ownership_claims(&practice);
         assert!(claims.practice && !claims.global && !claims.plugin);
         assert_eq!(global_edit_owner(&practice), None);
+        assert_eq!(admitted_surface(&practice), None);
+
         // A mixed/conflicting surface (practice root with a plugin child) is
         // neither globally editable nor assigned two owners silently.
-        let conflict = caps("LngPractice", "Scintilla");
+        let conflict = proc_caps("LngPractice", "Scintilla", "lng.exe");
         let claims = ownership_claims(&conflict);
         assert!(claims.plugin && claims.practice && !claims.global);
         assert_eq!(resolve_ownership(claims), Ownership::Conflict);
         assert_eq!(global_edit_owner(&conflict), None);
+        assert_eq!(admitted_surface(&conflict), None);
+
+        // Explicit ownership conflict cannot be admitted even if a mock
+        // policy were permissive: the admission helper requires exactly one
+        // GlobalHook owner.
+        assert_eq!(admitted_surface(&benign("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND")), Some(SurfaceKind::ProseUia));
     }
 
     // ---- affirmative UIA evidence ----
@@ -1258,6 +1712,15 @@ mod tests {
             mutate(&mut e);
             assert!(!uia_edit_allowed(&e), "{e:?}");
         }
+    }
+
+    #[test]
+    fn bounded_read_evidence_is_derived_from_the_actual_read_window() {
+        assert!(bounded_read_evidence(1, 200));
+        assert!(bounded_read_evidence(200, 200));
+        assert!(!bounded_read_evidence(0, 200));
+        assert!(!bounded_read_evidence(201, 200));
+        assert!(!bounded_read_evidence(10, 0));
     }
 
     // ---- quarantine ----
@@ -1537,6 +2000,73 @@ mod tests {
         );
         assert_eq!(verdict, LayoutVerdict::Confirmed);
         assert!(!slept);
+    }
+
+    #[test]
+    fn layout_confirm_worker_flight_and_cue_permission_are_bounded_and_stale_safe() {
+        let mut flight = ConfirmFlight::new();
+        assert!(!flight.in_flight());
+        assert!(flight.begin());
+        assert!(flight.in_flight());
+        assert!(!flight.begin()); // duplicate request skipped, never queued
+        flight.finish();
+        assert!(!flight.in_flight());
+        assert!(flight.begin()); // reusable only after the worker exits
+        flight.finish();
+        flight.finish(); // idempotent drop-guard reset
+        assert!(!flight.in_flight());
+
+        // Only a confirmed, automatic, still-current edit may cue.
+        assert!(confirmation_cue_allowed(LayoutVerdict::Confirmed, true, true));
+        assert!(!confirmation_cue_allowed(LayoutVerdict::Confirmed, false, true)); // manual
+        assert!(!confirmation_cue_allowed(LayoutVerdict::Confirmed, true, false)); // stale
+        assert!(!confirmation_cue_allowed(LayoutVerdict::Failed, true, true));
+        assert!(!confirmation_cue_allowed(LayoutVerdict::Aborted, true, true));
+
+        // Stale serial/foreground cancels before spending the budget: the
+        // worker exits quickly, sleeps stay bounded, and no cue is allowed.
+        let now = Cell::new(0u64);
+        let mut sleeps = Vec::new();
+        let mut valid_calls = 0;
+        let verdict = confirm_layout(
+            0x0419,
+            LAYOUT_CONFIRM_BUDGET_MS,
+            || {
+                valid_calls += 1;
+                valid_calls <= 1
+            },
+            || Some(0x0409_0409),
+            || now.get(),
+            |ms| {
+                sleeps.push(ms);
+                now.set(now.get() + ms);
+            },
+        );
+        assert_eq!(verdict, LayoutVerdict::Aborted);
+        assert_eq!(valid_calls, 2);
+        assert_eq!(sleeps, vec![4]);
+        assert!(!confirmation_cue_allowed(verdict, true, true));
+
+        // Worst case layout failure: total worker sleep/time stays within the
+        // 100 ms budget, then the worker exits with no cue.
+        let now = Cell::new(0u64);
+        let mut total = 0u64;
+        let verdict = confirm_layout(
+            0x0419,
+            LAYOUT_CONFIRM_BUDGET_MS,
+            || true,
+            || Some(0x0409_0409),
+            || now.get(),
+            |ms| {
+                total += ms;
+                now.set(now.get() + ms);
+            },
+        );
+        assert_eq!(verdict, LayoutVerdict::Failed);
+        assert_eq!(total, 88);
+        assert!(total <= LAYOUT_CONFIRM_BUDGET_MS);
+        assert_eq!(now.get(), total);
+        assert!(!confirmation_cue_allowed(verdict, true, true));
     }
 
     // ---- cue state machine ----

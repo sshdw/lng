@@ -155,17 +155,16 @@ pub fn set_labels(owner: FocusOwner, labels: Vec<PillLabel>, active: usize) {
             // the verified edit; never carry it across a focus change.
             presenter.cue.clear();
             presenter.kill_cue_timer();
-        } else if let Some(active_cue) = presenter.cue.active() {
-            // External/manual layout changes invalidate the cue; a transient
-            // stale label read while the real target HKL is still current does
-            // not, so cue_still_valid consults the live foreground thread.
-            let low = labels
-                .get(active)
-                .and_then(|label| label.request_hkl)
-                .map(|hkl| (hkl as usize as u32 & 0xFFFF) as u16);
-            if low != Some(active_cue.request.target_low)
-                && !crate::auto_edit::cue_still_valid(&active_cue.request)
-            {
+        } else if presenter.cue.active().is_some() {
+            // Fast-path revalidation: serial, foreground root/input, live
+            // target HKL and AUTO preference must still match. This clears a
+            // cue as soon as the user types again, focus/layout changes or
+            // AutoCorrect is disabled even if labels themselves did not move.
+            let still_current = presenter
+                .cue
+                .active()
+                .is_some_and(|c| crate::auto_edit::cue_still_valid(&c.request));
+            if !still_current {
                 presenter.cue.clear();
                 presenter.kill_cue_timer();
             }
@@ -213,6 +212,14 @@ pub fn show_at(anchor: Rect, cursor_fallback: bool) {
         if presenter.anchor_owner != Some(owner) {
             presenter.last_side = None;
             presenter.side_flipped = false;
+            presenter.cue.clear();
+            presenter.kill_cue_timer();
+        } else if presenter.cue.active().is_some()
+            && !presenter
+                .cue
+                .active()
+                .is_some_and(|c| crate::auto_edit::cue_still_valid(&c.request))
+        {
             presenter.cue.clear();
             presenter.kill_cue_timer();
         }

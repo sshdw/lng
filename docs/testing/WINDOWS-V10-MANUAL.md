@@ -48,11 +48,11 @@ synthetic glass previews are **simulated** visuals, not desktop captures.
 
 | Check | Status | Notes |
 | --- | --- | --- |
-| Surface policy/ownership/UIA evidence/quarantine/readback/layout/cue state machine | simulated | 21 pure tests in `src/edit_guard.rs`; run with `rustc --test src/edit_guard.rs` on Linux or Windows bin tests |
+| Surface policy/ownership (#32770 dialogs, expanded process/class deny table, fail-closed unknown process, single-adapter admission), UIA evidence, quarantine, readback, layout worker flight/budget, cue state machine | simulated | 24 pure tests in `src/edit_guard.rs`; run with `rustc --test src/edit_guard.rs` on Linux or Windows bin tests |
 | Cue geometry/non-overlap/hit exclusion/state | simulated | `present.rs` unit tests (Windows bin test target); geometry shared with `edit_guard` |
-| Windows target typecheck including tests | simulated (compile only) | `cargo check --locked --target x86_64-pc-windows-msvc --tests`; no link/runtime |
+| Windows target typecheck including tests / non-test | simulated (compile only) | `cargo check --locked --target x86_64-pc-windows-msvc [--tests]`; no link/runtime |
 | Live UIA/hooks/SendInput/layout/undo/glass/cue behavior | blocked | Requires interactive Windows 10 1809+/11 x64 desktop with EN+RU layouts and AutoCorrect enabled |
-| Local WinForms probe script (`scripts/windows_v10_probe.ps1`) | untested | Added for safe local fixture run; not executed in this Linux environment |
+| Local standalone fixture probe (`scripts/windows_v10_probe.ps1`) | untested | Compiles a disposable benign fixture EXE and exercises WinForms (UIA/SendInput path) plus raw Win32 Edit/RichEdit (native path); not executed in this Linux environment; visual cue not inspected |
 
 ## A. Codex / ChatGPT desktop composers (Electron/Chromium)
 
@@ -90,6 +90,19 @@ Use disposable tabs/drafts; **never press Enter** in an omnibox/search box
 | Slack / Teams / other Electron chat | same | same; Electron accessibility disabled => safe abstain | untested |
 | Office (Word, Outlook, Excel) | body document, search/find box, protected/read-only, undo | native/UIA prose allowed with evidence; protected/read-only denied; no cue on failure | untested |
 
+## Process-evidence and default-deny notes
+
+- Global auto-edit requires resolved process image evidence for both root and
+  input windows (`QueryFullProcessImageNameW` with limited query rights, no
+  elevation). Unknown/None process evidence (elevated/protected/long path)
+  fails closed for generic Edit and UIA prose surfaces.
+- `#32770` dialog roots and common Office/credential dialog classes are
+  default-denied so Open/Save/rename filename fields are never edited by the
+  global path.
+- The probe script runs its tests inside a compiled standalone benign fixture
+  EXE (not `pwsh.exe`, which is correctly terminal-denied). Never run the
+  fixture logic inside a terminal/shell process and expect global edits.
+
 ## C. Editors, IDEs, and terminals (expected default-deny for global auto-edit)
 
 No commands, no Enter. For each app verify typing `ghbdtn ` is **not**
@@ -98,13 +111,13 @@ to the optional plugin path (separate from global auto-edit).
 
 | Surface | Evidence used | Expectation | Status |
 | --- | --- | --- | --- |
-| VS Code | `code.exe` / `Code - Insiders.exe` | global edit denied; no cue; terminal and editor untouched | untested |
-| Cursor | `cursor.exe` | global edit denied; no cue | untested |
-| JetBrains IDEs (IntelliJ, PyCharm, WebStorm, etc.) | `idea64.exe`, `pycharm64.exe`, ... | global edit denied; no cue | untested |
-| Windows Terminal / conhost / cmd / PowerShell / pwsh / WSL / bash / mintty / PuTTY | class + process names | global edit denied; no text change; no command executed | untested |
+| VS Code / Insiders | `code.exe`, `Code - Insiders.exe` | global edit denied; no cue; terminal and editor untouched | untested |
+| Cursor / VSCodium / Trae / Windsurf | `cursor.exe`, `VSCodium.exe`, `Trae.exe`/`Trae-CN.exe`, `Windsurf.exe` | global edit denied; no cue | untested |
+| JetBrains IDEs (IntelliJ, PyCharm, WebStorm, CLion, GoLand, Rider, PhpStorm, RubyMine, DataSpell, Aqua, Writerside, DataGrip, RustRover, Android Studio, Fleet) | `*64.exe`/`*.exe` stems | global edit denied even with `SunAwtFrame`/`HwndWrapper[...]` classes | untested |
+| Windows Terminal / conhost / cmd / PowerShell / pwsh / ISE / WSL / bash/zsh / mintty / PuTTY / cmder / Nushell / Xshell / SecureCRT / MobaXterm / Termius | class + process names/prefixes/stems | global edit denied; no text change; no command executed | untested |
 | Notepad++ | `scintilla` class / `notepad++.exe` | global edit denied; plugin path only when AutoCorrect enabled | untested |
-| Explorer rename/search/address bar | `explorer.exe`, `CabinetWClass`, `DirectUIHWND` | default-denied action/shell surface | untested |
-| Other code editors (Zed, Sublime, Visual Studio, Vim/Emacs GUIs) | process names | default-denied | untested |
+| Explorer rename/search/address bar and Open/Save dialogs | `explorer.exe`, `CabinetWClass`, `DirectUIHWND`, root `#32770`, `bosa_sdm_*` | default-denied action/dialog surface; filename fields never edited | untested |
+| Other code editors (Zed, Sublime, Atom, Visual Studio, SSMS, Vim/Emacs GUIs) | process names/stems | default-denied | untested |
 
 ## D. Raw UI frameworks and host controls
 
@@ -113,9 +126,9 @@ grouping, clipboard sentinel, cue only after verified text + layout.
 
 | Host | Cases | Expectation | Status |
 | --- | --- | --- | --- |
-| Win32 `Edit` | EN→RU, RU→EN, manual Pause, undo, clipboard, long text >1024 units | single `EM_REPLACESEL`; `EM_STOPGROUPTYPING` sent; bounded `WM_GETTEXT` or UIA tail readback + collapsed caret verified; mismatch => no retry, session quarantine, no cue; undo restores prior text | untested |
-| Win32 `RichEdit` (20W/50W) | same + undo grouping | `EM_STOPGROUPTYPING` before edit separates undo; readback/caret verified; layout confirmed before cue | untested |
-| WinForms `TextBox` / `RichTextBox` | enabled, read-only, password (`UseSystemPasswordChar`), multi-line, long text | enabled verified edit + cue; read-only/password denied; no focus steal; undo grouping checked | untested |
+| Win32 `Edit` | EN→RU, RU→EN, manual Pause, undo, clipboard, long text >1024 units | single `EM_REPLACESEL`; `EM_STOPGROUPTYPING` sent; bounded `WM_GETTEXT` or UIA tail readback + collapsed caret verified; mismatch => no retry, session quarantine, no cue; undo restores prior text. Basic correction/layout/undo/foreground covered by `windows_v10_probe.ps1` raw EDIT child; failure/quarantine cases remain manual. | untested |
+| Win32 `RichEdit` (20W/50W) | same + undo grouping | `EM_STOPGROUPTYPING` before edit separates undo; readback/caret verified; layout confirmed before cue. Basic case covered by probe script raw RichEdit child; long-text/failure cases manual. | untested |
+| WinForms `TextBox` / `RichTextBox` | enabled, read-only, password (`UseSystemPasswordChar`), multi-line, long text | Underlying WinForms wrapper classes use the UIA/SendInput path (not native Edit class): enabled verified edit + cue; read-only/password denied; no focus steal; undo grouping checked. Probe script covers basic enabled/password/read-only cases. | untested |
 | WPF `TextBox` / `RichTextBox` | UIA path, undo, long text | `Shift+Left`+Unicode single batch; bounded UIA readback retries (4/12/24 ms); mismatch => no retry + quarantine; cue only after confirmed layout | untested |
 | WinUI 3 `TextBox` / `RichEditBox` | UIA path, password control | affirmative UIA evidence required; password denied | untested |
 | Qt `QLineEdit` / `QTextEdit` | EN→RU/RU→EN, undo, clipboard, blur | UIA readback/layout confirmation; no clipboard use; cue only on verified automatic edit | untested |
@@ -126,7 +139,7 @@ grouping, clipboard sentinel, cue only after verified text + layout.
 
 | Case | Expected behavior | Status |
 | --- | --- | --- |
-| App rejects `WM_INPUTLANGCHANGEREQUEST` (stays EN after edit) | text remains corrected (no destructive rollback); bounded layout confirmation fails; **no cue**; next word not falsely cued | untested |
+| App rejects `WM_INPUTLANGCHANGEREQUEST` (stays EN after edit) | text remains corrected (no destructive rollback); bounded single-flight background layout confirmation fails; **no cue**; next word not falsely cued | untested |
 | Layout changes manually during/after edit (pill click, Alt+Shift, Win+Space) | manual switch clears cue; no cue on manual action; layout poll/sync follows actual HKL | untested |
 | Focus/foreground changes during readback or layout wait | abort checks stop verification; no cue; no retry write; stale request dropped | untested |
 | Native or UIA readback mismatch (custom test host that ignores/transforms input) | return false, quarantine surface for enabled session, no destructive retries, no cue | untested |
@@ -148,8 +161,8 @@ grouping, clipboard sentinel, cue only after verified text + layout.
 2. Confirm Windows has standard US (`0x0409`) and Russian (`0x0419`) layouts
    installed. Close any older `lng.exe`. Ensure AutoCorrect is enabled in the
    tray menu for enabled cases.
-3. Run the local safe fixture probe (only drives its own WinForms form; never
-   another app or terminal):
+3. Run the local safe fixture probe (compiles a benign standalone fixture
+   EXE that drives only its own form/controls; never another app or terminal):
    ```powershell
    pwsh -File scripts/windows_v10_probe.ps1 -Bin target\release\lng.exe
    ```
@@ -172,7 +185,15 @@ grouping, clipboard sentinel, cue only after verified text + layout.
   **not** been visually verified live.
 - Electron accessibility can be disabled or load late; UIA providers can lag
   or withhold text ranges. The safer outcome is abstention, not a forced edit.
-- Layout confirmation is bounded (<100 ms) and a failure never rolls text
-  back destructively; the app may still reject `WM_INPUTLANGCHANGEREQUEST`.
+- Layout confirmation is decoupled from the UIA worker: after text readback
+  and layout posting, at most one bounded background confirmation worker runs
+  (88 ms retry sleep max, 100 ms budget, skipped if busy; UIA worker
+  synchronous retry/readback sleeps stay <=40+40 ms plus 30 ms native message
+  caps). A failure never rolls text back destructively and never cues; the app
+  may still reject `WM_INPUTLANGCHANGEREQUEST`.
+- `windows_v10_probe.ps1` tests WinForms controls via the UIA/SendInput path
+  and raw Win32 EDIT/RichEdit children via the native path; it does not
+  inspect cue pixels, reduced-motion/high-contrast visuals, elevated apps,
+  long-text fallback, or failure/quarantine cases.
 - Quarantine is in-memory for the current enabled session only; restarting
   LNG or toggling AutoCorrect clears it.

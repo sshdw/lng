@@ -7,12 +7,14 @@
 //! inspect an actual word and its bounded context, after verifying the editor.
 //! Requests are invalidated by further typing, mouse input, or focus changes.
 use crate::edit_guard::{
-    self, CueKind, CueRequest, ReadbackVerdict, SurfaceCaps, SurfaceDecision, SurfaceKey,
-    SurfaceKind, UiaControlKind, UiaEditability,
+    self, CueKind, CueRequest, ReadbackVerdict, SurfaceCaps, SurfaceKey, SurfaceKind,
+    UiaControlKind, UiaEditability,
 };
 use crate::{correction, focus_track as focus, glass, present, switch_layout};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::atomic::{
+    AtomicBool, AtomicUsize, Ordering, Ordering::*,
+};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR, PWSTR};
@@ -38,9 +40,12 @@ const MAX_TOKEN: usize = 33;
 const CONTEXT_CHARS: i32 = 160;
 const MAX_READ: i32 = 200;
 const MAX_AGE: Duration = Duration::from_millis(500);
-/// Total retry sleep is 40 ms (4 + 12 + 24), leaving the UIA worker free to
-/// handle newer classification jobs well before the 80 ms pill hide timer.
-/// Retries run only when UIA state was incomplete (`attempt` returned `None`).
+/// Total initial retry sleep is 40 ms (4 + 12 + 24), leaving the UIA worker
+/// free to handle newer classification jobs well before the 80 ms pill hide
+/// timer. Synchronous UIA text readback reuses the same 4 + 12 + 24 ms
+/// schedule (40 ms max), so the UIA worker sleeps at most ~80 ms total on a
+/// verified edit. Retries run only when UIA state was incomplete
+/// (`Attempt::Retry`, before any write).
 const RETRY_MS: [u64; 3] = [4, 12, 24];
 /// Native Edit/RichEdit messages normally complete immediately; cap each
 /// synchronous message so an unresponsive host cannot stall the UIA worker.
@@ -92,6 +97,8 @@ static SESSION: Mutex<Option<correction::Session>> = Mutex::new(None);
 /// Surfaces whose post-write readback failed are skipped for this enabled
 /// session. Keys hold only bounded class/process/root identity, never text.
 static QUARANTINE: Mutex<edit_guard::Quarantine> = Mutex::new(edit_guard::Quarantine::new());
+/// At most one layout-confirmation worker may be alive at a time.
+static LAYOUT_CONFIRM_BUSY: AtomicBool = AtomicBool::new(false);
 thread_local! {
     static KEY_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static MOUSE_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
@@ -645,13 +652,12 @@ pub fn apply(auto: &IUIAutomation, wire: usize) {
     let Some((dir, target)) = correction::pair(HKL(c.layout as _)) else {
         return;
     };
-    // Capability/ownership gate: pure default-deny decision table over
-    // class/process evidence plus native password/read-only styles. Generic
-    // prose surfaces remain eligible only for the affirmative UIA gate below.
+    // Single-adapter admission: ownership must resolve solely to the global
+    // hook and the pure default-deny capability/process policy must allow the
+    // surface. Generic prose surfaces still require the affirmative UIA gate.
     let caps = surface_caps(c);
-    let kind = match edit_guard::evaluate_surface(&caps) {
-        SurfaceDecision::Allow(kind) => kind,
-        SurfaceDecision::Deny(_) => return,
+    let Some(kind) = edit_guard::admitted_surface(&caps) else {
+        return;
     };
     let native = matches!(kind, SurfaceKind::NativeEdit | SurfaceKind::NativeRichEdit);
     let key = SurfaceKey::from_caps(c.root, &caps);
@@ -672,9 +678,10 @@ pub fn apply(auto: &IUIAutomation, wire: usize) {
             Attempt::Retry => continue,
             Attempt::Declined => break,
             Attempt::TextVerified { manual: manual_edit } => {
-                // Request the layout only after text readback succeeded, then
-                // confirm the foreground thread's actual HKL within a bounded
-                // injected-clock driver (88 ms sleep max; context checked).
+                // Request the layout only after text readback succeeded. The
+                // UIA worker returns immediately after posting and handing
+                // confirmation to a single in-flight bounded worker thread;
+                // it never sleeps for layout confirmation.
                 let target_hkl = target.0 as isize;
                 let posted = c.valid()
                     && unsafe {
@@ -689,30 +696,10 @@ pub fn apply(auto: &IUIAutomation, wire: usize) {
                 if !posted {
                     break; // text is verified; no false cue
                 }
+                // Confirmation is decoupled from the UIA worker for every
+                // verified edit; manual Pause edits confirm without cue.
                 let target_low = edit_guard::hkl_low(target.0 as usize as u32);
-                let verdict = edit_guard::confirm_layout(
-                    target_low,
-                    edit_guard::LAYOUT_CONFIRM_BUDGET_MS,
-                    || c.valid_context(),
-                    || switch_layout::current_layout_for_window(c.input()),
-                    now_ms,
-                    |ms| std::thread::sleep(Duration::from_millis(ms)),
-                );
-                // A failed/rejected layout switch never rolls text back
-                // destructively and never shows a cue. Manual Pause edits
-                // verify text+layout but never show the automatic cue.
-                if verdict == edit_guard::LayoutVerdict::Confirmed
-                    && !manual_edit
-                    && c.valid_context()
-                {
-                    present::request_edit_cue(CueRequest {
-                        serial: c.serial,
-                        root: c.root,
-                        input: c.input,
-                        target_low,
-                        kind: cue_kind(dir),
-                    });
-                }
+                spawn_layout_confirmation(c, target_low, cue_kind(dir), !manual_edit);
                 break;
             }
             Attempt::TextUnverified => {
@@ -724,6 +711,55 @@ pub fn apply(auto: &IUIAutomation, wire: usize) {
                 break;
             }
         }
+    }
+}
+
+struct LayoutConfirmBusy;
+impl Drop for LayoutConfirmBusy {
+    fn drop(&mut self) {
+        LAYOUT_CONFIRM_BUSY.store(false, Ordering::Release);
+    }
+}
+
+/// Spawn at most one bounded layout-confirmation worker off the UIA worker.
+/// Copies only `Check` primitives + target/kind; the busy slot skips rather
+/// than queues if a confirmation is already in flight, and the RAII guard
+/// resets on every exit path. Worker lifetime is bounded by
+/// LAYOUT_CONFIRM_BUDGET_MS (88 ms max sleep) and aborts as soon as
+/// serial/focus/foreground context changes. Only a confirmed, still-current
+/// automatic edit requests the pill cue; manual edits confirm without cue.
+fn spawn_layout_confirmation(c: Check, target_low: u16, kind: CueKind, automatic: bool) {
+    if LAYOUT_CONFIRM_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("lng-layout-confirm".to_string())
+        .spawn(move || {
+            let _busy = LayoutConfirmBusy;
+            let verdict = edit_guard::confirm_layout(
+                target_low,
+                edit_guard::LAYOUT_CONFIRM_BUDGET_MS,
+                || c.valid_context(),
+                || switch_layout::current_layout_for_window(c.input()),
+                now_ms,
+                |ms| std::thread::sleep(Duration::from_millis(ms)),
+            );
+            let still_current = c.valid_context();
+            if edit_guard::confirmation_cue_allowed(verdict, automatic, still_current) {
+                present::request_edit_cue(CueRequest {
+                    serial: c.serial,
+                    root: c.root,
+                    input: c.input,
+                    target_low,
+                    kind,
+                });
+            }
+        });
+    if spawned.is_err() {
+        LAYOUT_CONFIRM_BUSY.store(false, Ordering::Release);
     }
 }
 
@@ -771,10 +807,35 @@ unsafe fn attempt(
             .GetAttributeValue(UIA_IsReadOnlyAttributeId)
             .ok()
             .and_then(|v| focus::explicit_bool(&v));
-        // Affirmative evidence: explicit non-password, focused/enabled,
-        // matching host, single collapsed selection, and explicit writable
-        // value or range. Chromium editable ARIA comboboxes must also expose
-        // a writable value; selection-only dropdowns never get input.
+        // Pre-read safety: non-password, enabled/focused, matching host,
+        // editable value/range and writable Chromium combobox value must be
+        // established before the bounded (non-destructive) text read.
+        let kind_ok = matches!(
+            uia_kind,
+            UiaControlKind::Edit | UiaControlKind::Document | UiaControlKind::ComboBox
+        );
+        if !kind_ok
+            || password != Some(false)
+            || !enabled
+            || !focused
+            || !host_matches
+            || !edit_guard::editable(control_ro, range_ro)
+            || (uia_kind == UiaControlKind::ComboBox && control_ro != Some(false))
+            || !c.valid()
+        {
+            return Attempt::Declined;
+        }
+        let Some((text, at_doc_start)) = read_at(&p, &r, c) else {
+            return Attempt::Retry;
+        };
+        // Non-vacuous affirmative evidence: bounded_range is derived from the
+        // bounded read that just returned 1..=MAX_READ units, and
+        // collapsed_selection is re-measured against the live selection range
+        // instead of being asserted true before reading.
+        let collapsed_selection = selection(&p)
+            .is_some_and(|now| r.Compare(&now).ok().is_some_and(|v| v.as_bool()));
+        let bounded_range =
+            edit_guard::bounded_read_evidence(text.chars().count(), MAX_READ as usize);
         let evidence = UiaEditability {
             kind: uia_kind,
             password,
@@ -783,15 +844,12 @@ unsafe fn attempt(
             host_matches,
             value_readonly: control_ro,
             range_readonly: range_ro,
-            collapsed_selection: true,
-            bounded_range: true,
+            collapsed_selection,
+            bounded_range,
         };
         if !edit_guard::uia_edit_allowed(&evidence) || !c.valid() {
             return Attempt::Declined;
         }
-        let Some((text, at_doc_start)) = read_at(&p, &r, c) else {
-            return Attempt::Retry;
-        };
         let parsed = if c.manual {
             split_manual(&text)
         } else {
@@ -905,10 +963,6 @@ unsafe fn attempt(
             }
         }
     }
-}
-
-fn editable(control: Option<bool>, range: Option<bool>) -> bool {
-    edit_guard::editable(control, range)
 }
 
 unsafe fn send_msg_result(h: HWND, id: u32, wp: usize, lp: isize) -> Option<usize> {
@@ -1115,11 +1169,11 @@ mod tests {
     }
     #[test]
     fn require_positive_editable_evidence() {
-        assert!(editable(Some(false), None));
-        assert!(editable(None, Some(false)));
-        assert!(!editable(None, None));
-        assert!(!editable(Some(true), Some(false)));
-        assert!(!editable(Some(false), Some(true)));
+        assert!(edit_guard::editable(Some(false), None));
+        assert!(edit_guard::editable(None, Some(false)));
+        assert!(!edit_guard::editable(None, None));
+        assert!(!edit_guard::editable(Some(true), Some(false)));
+        assert!(!edit_guard::editable(Some(false), Some(true)));
     }
     #[test]
     fn serial_manual_bit_round_trips() {

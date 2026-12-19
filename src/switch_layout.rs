@@ -447,16 +447,17 @@ fn read_layout(input: InputTarget) -> Option<HKL> {
     (!hkl.0.is_null()).then_some(hkl)
 }
 
-/// Live HKL for the window's owning thread (low 32 bits as returned by
-/// `GetKeyboardLayout`). Used by automatic-edit layout confirmation without
-/// touching `LayoutSync`'s manual click settlement state.
+/// Live language id for the window's owning thread: the low 16 bits of
+/// `GetKeyboardLayout` (e.g. 0x0409 EN, 0x0419 RU, 0x043F KZ), returned
+/// consistently as low-16-in-u32. Confirmation/cue gates compare the same
+/// low-word convention. Does not touch `LayoutSync`'s manual click state.
 pub(crate) fn current_layout_for_window(input: HWND) -> Option<u32> {
     let thread = unsafe { GetWindowThreadProcessId(input, None) };
     if thread == 0 {
         return None;
     }
     let hkl = unsafe { GetKeyboardLayout(thread) };
-    (!hkl.0.is_null()).then(|| hkl_low(hkl))
+    (!hkl.0.is_null()).then(|| hkl_low(hkl) & 0xFFFF)
 }
 
 fn pills_for(list: &[HKL], installed_count: usize) -> Vec<PillLabel> {

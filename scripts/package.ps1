@@ -64,6 +64,13 @@ function Assert-SafeRelativePath {
 
 $failure = $null
 try {
+    $statusOutput = & git -C $root status --porcelain --untracked-files=no
+    if ($LASTEXITCODE -ne 0) { throw "git status failed in $root" }
+    $dirtyEntries = @($statusOutput | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($dirtyEntries.Count -gt 0) {
+        throw "Refusing to package from a checkout with dirty tracked files:`n$($dirtyEntries -join "`n")"
+    }
+
     $rootTomlPath = Join-Path $root 'Cargo.toml'
     $coreTomlPath = Join-Path $root 'crates/lng-core/Cargo.toml'
     $lockPath = Join-Path $root 'Cargo.lock'
@@ -79,8 +86,10 @@ try {
 
     $rootToml = [IO.File]::ReadAllText($rootTomlPath)
     $coreDependency = [regex]::Match($rootToml, '(?m)^\s*lng-core\s*=\s*\{([^}]*)\}\s*$')
-    if (-not $coreDependency.Success -or $coreDependency.Groups[1].Value -match '\bversion\s*=') {
-        throw 'Cargo.toml must reference lng-core as a versionless path dependency'
+    if (-not $coreDependency.Success -or
+        $coreDependency.Groups[1].Value -match '\bversion\s*=' -or
+        $coreDependency.Groups[1].Value -notmatch '\bpath\s*=\s*"crates/lng-core"') {
+        throw 'Cargo.toml must reference lng-core as a versionless path dependency at "crates/lng-core"'
     }
 
     $lockText = [IO.File]::ReadAllText($lockPath)

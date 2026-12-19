@@ -87,11 +87,12 @@ jobs:
 
           manifest = (root / 'assets/lng.manifest').read_text(encoding='utf-8')
           manifest_match = re.search(r'<assemblyIdentity\b[^>]*\bversion="([^"]+)"', manifest)
-          if not manifest_match or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+', manifest_match.group(1)):
-              found = manifest_match.group(1) if manifest_match else None
-              sys.exit(f"assets/lng.manifest assemblyIdentity version must have four numeric parts, got {found!r}")
+          expected_manifest = f"{match.group(1)}.{match.group(2)}.{match.group(3)}.0"
+          found_manifest = manifest_match.group(1) if manifest_match else None
+          if not manifest_match or found_manifest != expected_manifest:
+              sys.exit(f"assets/lng.manifest assemblyIdentity version must equal {expected_manifest!r}, got {found_manifest!r}")
 
-          print(f"Preflight OK: version={version}, guide={guide}, manifest={manifest_match.group(1)}")
+          print(f"Preflight OK: version={version}, guide={guide}, manifest={found_manifest}")
           PY
 
   linux-core:
@@ -131,6 +132,7 @@ jobs:
     timeout-minutes: 25
     outputs:
       source_commit: ${{ steps.source.outputs.commit }}
+      zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
     steps:
       - name: Check out exact target commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -163,7 +165,19 @@ jobs:
       - name: Test Notepad++ plugin example
         run: cargo test --locked --release --example lng_npp
       - name: Check the portable archive
-        run: ./scripts/package.ps1
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = pwsh -NoProfile -File ./scripts/package.ps1
+          if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed with exit code $LASTEXITCODE" }
+          $output | ForEach-Object { Write-Host $_ }
+          $checksumLines = @($output | Where-Object { $_ -cmatch '\A[0-9a-f]{64}  ' })
+          if ($checksumLines.Count -ne 1) { throw "Expected one checksum line from package.ps1, found $($checksumLines.Count)" }
+          $zipSha256 = $checksumLines[0].Substring(0, 64)
+          if ($zipSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw "Invalid zip SHA-256 output: '$zipSha256'" }
+          "zip_sha256=$zipSha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Packaged zip SHA-256: $zipSha256"
       - name: Verify packaged archive and source commit
         shell: pwsh
         env:
@@ -224,6 +238,7 @@ jobs:
         shell: pwsh
         env:
           EXPECTED_SHA: ${{ needs.windows-x64.outputs.source_commit }}
+          EXPECTED_ZIP_SHA256: ${{ needs.windows-x64.outputs.zip_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
           $zips = @(Get-ChildItem -LiteralPath downloaded-artifact -Filter '*.zip' -File)
@@ -233,6 +248,13 @@ jobs:
           if (-not (Test-Path -LiteralPath $shaPath -PathType Leaf)) { throw "Missing external checksum $shaPath" }
           $sourceCommitPath = Join-Path $zips[0].DirectoryName 'SOURCE-COMMIT.txt'
           if (-not (Test-Path -LiteralPath $sourceCommitPath -PathType Leaf)) { throw "Missing $sourceCommitPath" }
+          if ($env:EXPECTED_ZIP_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw "Missing or invalid tested zip SHA-256 from windows-x64 job: '$($env:EXPECTED_ZIP_SHA256)'"
+          }
+          $actualZipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualZipHash -cne $env:EXPECTED_ZIP_SHA256) {
+            throw "Downloaded archive SHA-256 $actualZipHash does not match tested zip SHA-256 $($env:EXPECTED_ZIP_SHA256)"
+          }
           pwsh -NoProfile -File ./scripts/verify_package.ps1 -ZipPath $zipPath -ShaPath $shaPath -ExpectedCommit $env:EXPECTED_SHA -ExpectedVersion $env:EXPECTED_VERSION -RepoRoot .
           if ($LASTEXITCODE -ne 0) { throw "verify_package.ps1 failed with exit code $LASTEXITCODE" }
           $lines = [IO.File]::ReadAllLines($sourceCommitPath, [Text.Encoding]::ASCII)

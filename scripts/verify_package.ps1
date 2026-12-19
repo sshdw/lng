@@ -101,6 +101,28 @@ function Expand-VerifiedArchive {
     Assert-ExactNameSet -Actual $names.ToArray() -Expected $ExpectedEntries -Label 'Archive entry set'
 }
 
+function Get-PackageVersionFromText {
+    param(
+        [Parameter(Mandatory)][string]$Text,
+        [Parameter(Mandatory)][string]$Label
+    )
+    $section = ''
+    $packageVersions = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in [regex]::Split($Text, '\r?\n')) {
+        if ($line -match '^\s*\[([^\[\]]+)\]\s*(?:#.*)?$') {
+            $section = $Matches[1].Trim()
+            continue
+        }
+        if ($section -ceq 'package' -and $line -match '^\s*version\s*=\s*"([^"]*)"\s*(?:#.*)?$') {
+            $packageVersions.Add($Matches[1])
+        }
+    }
+    if ($packageVersions.Count -ne 1) {
+        throw "Expected exactly one [package] version in $Label, found $($packageVersions.Count)"
+    }
+    return $packageVersions[0]
+}
+
 function Get-GitBlobBytes {
     param(
         [Parameter(Mandatory)][string]$GitRepoRoot,
@@ -269,11 +291,62 @@ try {
     }
     Assert-ExactNameSet -Actual $checksumPaths.ToArray() -Expected $expectedChecksumFiles -Label 'SHA256SUMS entry set'
 
-    # When an expected commit is provided, compare guide/notices bytes with the committed blobs.
+    # When an expected commit is provided, compare metadata and release payload bytes with the commit.
     if ($hasExpectedCommit) {
         $repo = if ([string]::IsNullOrWhiteSpace($RepoRoot)) { Split-Path -Parent $PSScriptRoot } else { $RepoRoot }
         if (-not (Test-Path -LiteralPath $repo -PathType Container)) { throw "Repository root not found: $repo" }
         $repoFull = (Resolve-Path -LiteralPath $repo).ProviderPath
+
+        $metadataPaths = @('Cargo.toml', 'crates/lng-core/Cargo.toml', 'Cargo.lock', 'assets/lng.manifest')
+        $gitBlobs = @{}
+        foreach ($relPath in $metadataPaths) {
+            $gitBytes = Get-GitBlobBytes -GitRepoRoot $repoFull -Commit $ExpectedCommit -RepoPath $relPath
+            $checkoutPath = Join-Path $repoFull $relPath
+            if (-not (Test-Path -LiteralPath $checkoutPath -PathType Leaf)) {
+                throw "Missing repository file '$relPath' in '$repoFull' for comparison with ${ExpectedCommit}:${relPath}"
+            }
+            $checkoutBytes = [IO.File]::ReadAllBytes($checkoutPath)
+            Assert-BytesEqual -ActualBytes $checkoutBytes -ExpectedBytes $gitBytes -Label "$relPath (checkout vs git ${ExpectedCommit}:${relPath})"
+            $gitBlobs[$relPath] = $gitBytes
+        }
+
+        $rootCargoText = [Text.Encoding]::UTF8.GetString($gitBlobs['Cargo.toml'])
+        $coreCargoText = [Text.Encoding]::UTF8.GetString($gitBlobs['crates/lng-core/Cargo.toml'])
+        $lockText = [Text.Encoding]::UTF8.GetString($gitBlobs['Cargo.lock'])
+        $manifestText = [Text.Encoding]::UTF8.GetString($gitBlobs['assets/lng.manifest'])
+
+        $rootVersion = Get-PackageVersionFromText -Text $rootCargoText -Label "Cargo.toml at $ExpectedCommit"
+        if ($rootVersion -cne $version) {
+            throw "Committed Cargo.toml version '$rootVersion' does not match archive version '$version'"
+        }
+        $coreVersion = Get-PackageVersionFromText -Text $coreCargoText -Label "crates/lng-core/Cargo.toml at $ExpectedCommit"
+        if ($coreVersion -cne $version) {
+            throw "Committed crates/lng-core/Cargo.toml version '$coreVersion' does not match archive version '$version'"
+        }
+        $coreDependency = [regex]::Match($rootCargoText, '(?m)^\s*lng-core\s*=\s*\{([^}]*)\}\s*$')
+        if (-not $coreDependency.Success -or
+            $coreDependency.Groups[1].Value -match '\bversion\s*=' -or
+            $coreDependency.Groups[1].Value -notmatch '\bpath\s*=\s*"crates/lng-core"') {
+            throw "Committed Cargo.toml must reference lng-core as a versionless path dependency at 'crates/lng-core'"
+        }
+        foreach ($packageName in @('lng', 'lng-core')) {
+            $lockPattern = '(?m)^\[\[package\]\]\r?\nname = "' + [regex]::Escape($packageName) + '"\r?\nversion = "([^"]+)"'
+            $lockMatches = [regex]::Matches($lockText, $lockPattern)
+            if ($lockMatches.Count -ne 1) {
+                throw "Expected exactly one '$packageName' package entry in committed Cargo.lock, found $($lockMatches.Count)"
+            }
+            $lockedVersion = $lockMatches[0].Groups[1].Value
+            if ($lockedVersion -cne $version) {
+                throw "Committed Cargo.lock version for '$packageName' is '$lockedVersion' (expected '$version')"
+            }
+        }
+        $expectedManifestVersion = "$($versionMatch.Groups['major'].Value).$($versionMatch.Groups['minor'].Value).$($versionMatch.Groups['patch'].Value).0"
+        $manifestMatch = [regex]::Match($manifestText, '<assemblyIdentity\b[^>]*\bversion="([^"]+)"')
+        if (-not $manifestMatch.Success -or $manifestMatch.Groups[1].Value -cne $expectedManifestVersion) {
+            $foundManifest = if ($manifestMatch.Success) { $manifestMatch.Groups[1].Value } else { '<missing>' }
+            throw "Committed assets/lng.manifest assemblyIdentity version '$foundManifest' does not match expected '$expectedManifestVersion' for version $version"
+        }
+
         foreach ($relPath in @($guide, 'THIRD-PARTY-NOTICES.txt')) {
             $gitBytes = Get-GitBlobBytes -GitRepoRoot $repoFull -Commit $ExpectedCommit -RepoPath $relPath
             $archiveBytes = [IO.File]::ReadAllBytes((Join-Path $extractFull $relPath))

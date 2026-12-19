@@ -151,13 +151,15 @@ exclusions. The final v9 sealed evaluation is non-blind (see
 docs/benchmarks/evaluation.md and docs/benchmarks/NOTICE.md). v10 public
 acceptance rows (tests/v10_acceptance.tsv) are original authored LNG fixtures.
 The external v10 validation split sealed_v10 (now non-blind development) and
-reserved final holdout final_v10 are not committed or redistributed;
+final holdout final_v10 (evaluated first and only once after code freeze on
+final-v10 code commit 42aed76) are not committed or redistributed;
 docs/benchmarks/v10-evaluation.md reports aggregates only. sealed_v10 was built
 from fresh Tatoeba CC BY 2.0 FR exports (attribution Tatoeba Association and
 Tatoeba contributors), Project Gutenberg public-domain English texts, 600
 Russian Wikipedia articles used only for internal evaluation under CC BY-SA
 4.0 (not redistributed), public slang research terms, and authored fixtures;
-see docs/PROVENANCE.md and docs/benchmarks/v10-evaluation.md.
+final_v10 was built from strict-disjoint novel/rare/archaic sources with seed
+20261220; see docs/PROVENANCE.md and docs/benchmarks/v10-evaluation.md.
 
 Rust dependencies (Windows build)
 ---------------------------------

@@ -243,15 +243,21 @@ Builders are Python 3 standard-library only. Frozen hashes below match
   excluded; dedup and split transforms are recorded in its external manifest.
   Because category/taxonomy aggregates were shared across multiple candidate
   iterations, `sealed_v10` is now **non-blind development/validation**, not a
-  blind holdout. `docs/benchmarks/v10-evaluation.md` reports aggregates only
-  and reproduces no sealed rows.
-- **Reserved final holdout `final_v10` (external, not committed):** 31,410
-  rows, seed `20261220`, SHA-256
+  blind holdout. Final validation numbers are from code commit `42aed76`.
+  `docs/benchmarks/v10-evaluation.md` reports aggregates only and reproduces
+  no sealed rows.
+- **Final holdout `final_v10` (external, not committed):** 31,410 rows
+  (6,075 targets / 25,335 valid), seed `20261220`, SHA-256
   `16a748c7d0e35632f914c58b9c4a95f0a18612ba24373a50998f0c13face8af1`,
   manifest SHA-256
-  `f73ccafeaf36f6c25e56fc22baab147a31253654a17acd3cab597d7c0860f640`. Frozen
-  outside the repository and untouched at the time of this draft; final
-  metrics are **to be added in a follow-up** and are not claimed here.
+  `f73ccafeaf36f6c25e56fc22baab147a31253654a17acd3cab597d7c0860f640`. Built
+  from strict-disjoint novel/rare/archaic sources (a novelty holdout dominated
+  by out-of-lexicon rare/archaic words). Frozen outside the repository and
+  untouched until its **first and only evaluation after code freeze** on final
+  code commit `42aed76`; no tuning or row inspection was performed. Aggregate
+  results (fresh recall 59.39%, precision 76.81%, FP 2/25,335 = 0.0079%) and
+  the failed recall/precision targets are reported in
+  `docs/benchmarks/v10-evaluation.md`; no rows are reproduced or redistributed.
 
 ## 5. Exclusions (not used)
 
@@ -301,8 +307,14 @@ Builders are Python 3 standard-library only. Frozen hashes below match
    v10 persists only keyed identifiers, coarse context buckets, counters,
    stamps and integrity data under `%LOCALAPPDATA%\LNG` with a DPAPI-protected
    key, plus in-memory bounded feedback snapshots, and provides tray
-   enable/disable and reset. Engine wiring of learned bias is deferred in
-   `10.0.0-rc.1`; any wiring or extension requires privacy review, tests and
+   enable/disable and reset. v10's bounded engine wiring is active and
+   reviewed: real active store bias applies only after hard guards, only to
+   marginal known-target/typo thresholds, with no-bias legacy parity,
+   canonical injective keys, Keep+Prefer evidence, unknown targets immune and
+   high-margin conversions unchanged; Windows DPAPI/UIA runtime remains
+   compile-only, typo Prefer is skipped for the typed typo, and pre-canonical-key
+   entries were never shipped and have no migration (reset). Any further
+   extension or new persisted fields requires privacy review, tests and
    documentation before shipping.
 3. **Contribution firewall.** Every new data source, list, table, fixture or
    benchmark row requires the provenance manifest and review in
@@ -338,14 +350,21 @@ Builders are Python 3 standard-library only. Frozen hashes below match
   `sealed_v10.tsv`/`manifest.json` and `final_v10.tsv`/`manifest.json` match
   the SHA-256 values listed in Section 4 (rows were not read or inspected for
   this documentation pass).
-- **v10 test verification (Linux aarch64, 2026-12-19):** `lng-core` release
-  tests pass 68 library + 28 personalization core + 11 engine invariants +
-  public acceptance 293/293; `edit_guard` 24 pure tests and `personal_host` 20
-  pure tests; `render_preview` 7/7 Python tests and 36 stub glass/backdrop
-  tests; v10 synthetic preview PNG hashes reproduce. Windows-target
-  `cargo check --tests` is compile-only; Windows-native CI/build/package,
-  interactive Windows verification and the final `final_v10` holdout run were
-  still pending at draft time.
+- **v10 test verification (Linux aarch64, final code `42aed76`, 2026-12-19):**
+  `lng-core` release tests pass 68 library + 28 personalization core + 13
+  engine wiring tests + 11 engine invariants + public acceptance 293/293;
+  `edit_guard` 24 pure tests and `personal_host` 36 pure tests;
+  `render_preview` 7/7 Python tests and 36 stub glass/backdrop tests; v10
+  synthetic preview PNG hashes reproduce. Windows-target `cargo check --tests`
+  passes locally (compile-only); Windows-native CI/build/test/package/artifact
+  re-verification runs via GitHub Actions on the PR (exact run links, counts
+  and artifact hashes are recorded in the PR checks and GitHub prerelease
+  notes), and has not run in this Linux environment. No live Windows v10
+  interactive verification or probe run exists, and live DPAPI/UIA runtime
+  personalization checks have not been run. Final holdout `final_v10` was
+  evaluated first and only once on frozen code `42aed76`: fresh recall 59.39%,
+  precision 76.81%, FP 2/25,335 = 0.0079% (recall/precision targets failed);
+  aggregate-only results are in `docs/benchmarks/v10-evaluation.md`.
 - **Cargo.lock / crate verification (offline):** 17 locked packages = 2
   first-party workspace crates + 15 registry crates. All 15 registry `.crate`
   archives exist in the local cargo cache and their SHA-256 matched the

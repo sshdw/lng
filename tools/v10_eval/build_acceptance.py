@@ -153,6 +153,7 @@ row("example_bracket_p_hz", "ToRu", "[p", "const a = ", ";", U,
     ["required", "negative", "code"])
 row("example_bracket_p_hz", "ToRu", "[p", "Открой https://example.com/", "", U,
     ["negative", "url", "identifier"])
+row("example_bracket_p_hz", "ToRu", "[p", "", "", U, ["negative", "isolated", "ambiguous"])
 
 # jr -> ок (ToRu): Russian context positive; Jr name / jr suffix / English / code negative.
 row("example_jr_ok", "ToRu", "jr", "Ладно, ", "", "ок",
@@ -169,6 +170,7 @@ row("example_jr_ok", "ToRu", "jr", "I run ", "", U,
 row("example_jr_ok", "ToRu", "jr", "const ", " = 0;", U, ["negative", "code"])
 row("example_jr_ok", "ToRu", "jr_dev", "Ладно, ", "", U, ["negative", "identifier"])
 row("example_jr_ok", "ToRu", "john_jr", "I met ", "", U, ["negative", "identifier", "name"])
+row("example_jr_ok", "ToRu", "jr", "", "", U, ["negative", "isolated", "ambiguous"])
 
 # ghbdtn -> привет (ToRu): Russian prose positive; code/shell/URL/mixed/English negative.
 row("example_ghbdtn_privet", "ToRu", "ghbdtn", "Я хотел сказать ", "", "привет",
@@ -203,6 +205,8 @@ row("example_ghbdtn_privet", "ToRu", "ghbdtn", "The wrong-layout string ", "", U
     ["negative", "english_context"])
 row("example_ghbdtn_privet", "ToRu", "ghbdtn", "I typed ", " in the terminal", U,
     ["negative", "english_context"])
+row("example_ghbdtn_privet", "ToRu", "ghbdtn", "", "", "привет",
+    ["required", "positive", "isolated"])
 
 # руддщ -> hello (ToEn): English context positive; Russian context / shell / code / empty negative.
 row("example_ruddsh_hello", "ToEn", "руддщ", "She wanted to say ", "", "hello",
@@ -221,8 +225,8 @@ row("example_ruddsh_hello", "ToEn", "руддщ", "Он написал ", "", U,
     ["negative", "russian_context"])
 row("example_ruddsh_hello", "ToEn", "руддщ", "$ ", " --help", U,
     ["required", "negative", "shell", "code"])
-row("example_ruddsh_hello", "ToEn", "руддщ", "", "", U,
-    ["negative", "isolated"])
+row("example_ruddsh_hello", "ToEn", "руддщ", "", "", "hello",
+    ["required", "positive", "isolated"])
 row("example_ruddsh_hello", "ToEn", "руддщ", "const ", " = 1;", U,
     ["negative", "code"])
 row("example_ruddsh_hello", "ToEn", "руддщ", "Он написал слово «", "»", U,
@@ -610,7 +614,6 @@ example_ghbdtn_privet-011
 example_ghbdtn_privet-012
 example_ghbdtn_privet-015
 example_ghbdtn_privet-016
-example_ruddsh_hello-009
 example_ruddsh_hello-010
 example_ghvdtn_typo-001
 example_ghvdtn_typo-002

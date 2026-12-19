@@ -12,7 +12,7 @@ module access in the test harness.
 
 | File | Purpose |
 | --- | --- |
-| `tests/v10_acceptance.tsv` | 290 authored acceptance rows with explicit metadata |
+| `tests/v10_acceptance.tsv` | 293 authored acceptance rows with explicit metadata |
 | `crates/lng-core/tests/v10_acceptance.rs` | Rust integration test reading the TSV |
 | `tools/v10_eval/build_acceptance.py` | Reproducible authoring script for the TSV |
 | `tools/v10_eval/timing_harness.rs` | Generic timing/count harness (no dataset rows) |
@@ -44,8 +44,8 @@ UTF-8 TSV with `#` header:
 
 ## Composition
 
-290 rows across 23 semantic categories: 100 positive/target rows, 187 negative
-rows, and 3 ambiguity-guard rows; 38 rows carry the `required` flag.
+293 rows across 23 semantic categories: 102 positive/target rows, 188 negative
+rows, and 3 ambiguity-guard rows; 40 rows carry the `required` flag.
 
 | Category | Rows |
 | --- | ---: |
@@ -53,9 +53,9 @@ rows, and 3 ambiguity-guard rows; 38 rows carry the `required` flag.
 | `example_cfg_sap` | 14 |
 | `example_ye_nu` | 11 |
 | `example_apostrophe_n_et` | 9 |
-| `example_bracket_p_hz` | 8 |
-| `example_jr_ok` | 10 |
-| `example_ghbdtn_privet` | 16 |
+| `example_bracket_p_hz` | 9 |
+| `example_jr_ok` | 11 |
+| `example_ghbdtn_privet` | 17 |
 | `example_ruddsh_hello` | 12 |
 | `example_ghvdtn_typo` | 9 |
 | `layout_typo_correction` | 13 |
@@ -84,6 +84,44 @@ ambiguous negative twins, wrong-layout+typo operations (omission, adjacent
 substitution, transposition, extra letter), and same-layout typo/name/slang/
 elongation negatives. `'n` uses ASCII U+0027 (asserted by the builder).
 
+Isolated ordinary chat input and ambiguous isolated tokens are tested separately
+(see the adjudication note below): unambiguous isolated `руддщ -> hello` and
+`ghbdtn -> привет` are positive/required rows; isolated ambiguous `рш`, `ye`,
+`jr`, `'n`, `[p` remain negative rows, and isolated `ghvdtn` remains an
+alternative guard (`прмвет` literal or abstain, never hallucinated typo fix).
+
+
+## Isolated-token adjudication (follow-up)
+
+The user mandate lists `руддщ -> hello` and `ghbdtn -> привет` as ordinary chat
+input and requires isolated ordinary chat input to be tested separately from
+ambiguous contexts. v9.0.1 baseline converts both isolated tokens on the
+unambiguous physical mapping (`руддщ -> hello`, `ghbdtn -> привет`, verified
+with the v9 `lng-eval` binary and the acceptance harness). Therefore row
+`example_ruddsh_hello-009` was adjudicated from a negative to a required
+positive (`expected=hello`, flags `required,positive,isolated`, no
+`baseline_v9_known_miss`), and an isolated required positive
+`example_ghbdtn_privet-017` (`ghbdtn -> привет`) was added. Missing isolated
+ambiguous negative rows for `jr` and `[p` were also added (v9 abstains on both).
+
+Principled boundary:
+
+- **Unambiguous isolated wrong-layout words** (`руддщ -> hello`,
+  `ghbdtn -> привет`): physical map yields a common target-language word and
+  the source string is not a valid source-language word/name/abbreviation;
+  context-free correction is expected.
+- **Isolated ambiguous tokens stay negatives**: `рш` (short Cyrillic letters /
+  `ms` vs `hi`), `ye`/`Ye` (English archaic article/name), `jr` (English name
+  suffix `Jr`/`jr`), `'n` (apostrophe / `Rock 'n' roll`), `[p` (punctuation-key
+  bracket/code fragment), and `ghvdtn` (literal map `прмвет` is a nonword typo;
+  correction to `привет` requires strong Russian context). v9 abstains on all
+  of these, so they pass baseline as unchanged negatives.
+
+This adjudication is not a magic isolated-target floor for one token: the
+dev regression `фдерщ -> altho` can and should be fixed by the same general
+criterion (confident lexicon/physical-map target, not a protected source word),
+while ambiguous short/name/punctuation-key isolated tokens remain guarded.
+
 ## Running
 
 ```sh
@@ -95,14 +133,14 @@ CARGO_TARGET_DIR=/tmp/opencode/target-eval-owner cargo test --locked \
 
 Baseline run (fresh-session semantics; sequential groups via `Session`):
 
-- **290 total, 233 passed, 57 failed — all 57 are metadata-flagged
+- **293 total, 237 passed, 56 failed — all 56 are metadata-flagged
   `baseline_v9_known_miss`; 0 unflagged regressions.**
-- Positive/target rows: 66 passed, 34 failed. Negative rows: 164 passed, 23
+- Positive/target rows: 68 passed, 34 failed. Negative rows: 166 passed, 22
   failed. The `baseline_v9_known_miss` flag is reporting metadata only; the test
   never exempts it and fails until every row passes.
 - The baseline test therefore exits non-zero by design on v9.0.1 (0 test
   functions passed, 1 failed). After v10 fixes all rows, the same test passes
-  with 290/290 and no edits to expectations.
+  with 293/293 and no edits to expectations.
 
 Failure breakdown by category (failed/total):
 
@@ -110,11 +148,11 @@ Failure breakdown by category (failed/total):
 | --- | ---: |
 | `example_cfg_sap` | 5 / 14 |
 | `example_apostrophe_n_et` | 4 / 9 |
-| `example_bracket_p_hz` | 4 / 8 |
+| `example_bracket_p_hz` | 4 / 9 |
 | `example_ghvdtn_typo` | 4 / 9 |
 | `layout_typo_correction` | 10 / 13 |
-| `example_ghbdtn_privet` | 5 / 16 |
-| `example_ruddsh_hello` | 2 / 12 |
+| `example_ghbdtn_privet` | 5 / 17 |
+| `example_ruddsh_hello` | 1 / 12 |
 | `example_rsh_hi` | 1 / 10 |
 | `example_ye_nu` | 1 / 11 |
 | `guards_code_config` | 7 / 15 |
@@ -132,10 +170,12 @@ greeting context is blocked by a static protected-identifier entry; `'n` and
 `[p` are not corrected in casual Russian context; `ghvdtn`/wrong-layout+typo
 rows map literally (`прмвет`, `привеь`, `привте`, `приветт`, `приет`) instead
 of correcting to exact spelling under strong Russian context; shell-prose,
-URL/prose, JSON/SQL code, and ToEn code/secret guards still rewrite; isolated
-`руддщ` and English-meta `ghbdtn` rewrite; ToEn code/secret guards and
-URL/path guards are missing; `xl -> чд`, `g; -> пж`, `,k -> бл`, and `ак -> fr`
+URL/prose, JSON/SQL code, and ToEn code/secret guards still rewrite; English-
+meta `ghbdtn` still rewrites (isolated `руддщ -> hello` and isolated
+`ghbdtn -> привет` are correctly converted by v9 and pass as positives; isolated
+ambiguous `рш`/`ye`/`jr`/`'n`/`[p` abstain and pass as negatives); ToEn
+code/secret guards and URL/path guards are missing; `xl -> чд`, `g; -> пж`, `,k -> бл`, and `ак -> fr`
 are missed; sentence-boundary English-after guard, caret-truncated prefixes,
 and isolated session-prior `jr` are missed; `ghbdtn` in terminal/shell prose
 and after a URL still rewrites. Unchanged negatives already protected by v9
-(164 of 187) pass unchanged in the same run.
+(166 of 188) pass unchanged in the same run.

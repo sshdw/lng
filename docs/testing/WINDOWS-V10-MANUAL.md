@@ -238,7 +238,7 @@ Host files and preferences:
 
 | Check | Status | Notes |
 | --- | --- | --- |
-| Pure feedback/custody helpers (stamp/day monotonicity, two-stamp atomicity/exhaustion, reversion, correction Keep+Prefer dual-record flow, unchanged/next-word, changed prefix, sliding bounded context, injected/pasted/stale/disabled, same-HWND different element identity, missing element identity, barrier epoch mismatch, sensitive/forbidden flags, duplicate stamp, outer punctuation/quote/bracket normalization, rejected internal/code/identifier/mixed-script tokens, full 512-entry mutex-wrapped lookup performance, redacted debug/no raw tokens in encoded store, real bias mapping, effective preference gate) | simulated | 32 tests in `src/personal_host.rs`; run on Linux with `rustc --test src/personal_host.rs --extern lng_core=<liblng_core.rlib>`. This standalone build includes only the pure section; the `#[cfg(windows)]` host section (DPAPI, UIA runtime-id extraction, tray/registry) is excluded and covered by Windows-target compile only. |
+| Pure feedback/custody helpers (stamp/day monotonicity, two-stamp atomicity/exhaustion, reversion, correction Keep+Prefer dual-record and skip-Prefer collision flow, unchanged/next-word, changed prefix, sliding bounded context, injected/pasted/stale/disabled, same-HWND different element identity, missing element identity, barrier epoch mismatch, sensitive/forbidden flags, duplicate stamp, injective canonical typed keys for layout punctuation tokens (``to` ``, `ghbdtn;`, `k.,k.`, `cgfcb,j`), script-validated candidate keys, 32-char bounds, real capture->observe->record->bias->engine flow, rejected internal/code/identifier/mixed-script tokens, full 512-entry mutex-wrapped lookup performance, redacted debug/no raw tokens in encoded store, real bias mapping, effective preference gate) | simulated | 35 tests in `src/personal_host.rs`; run on Linux with `rustc --test src/personal_host.rs --extern lng_core=<liblng_core.rlib>`. This standalone build includes only the pure section; the `#[cfg(windows)]` host section (DPAPI, UIA runtime-id extraction, tray/registry) is excluded and covered by Windows-target compile only. |
 | Windows-target typecheck including tests and non-test | simulated (compile only) | `cargo check --locked --target x86_64-pc-windows-msvc [--tests]`; compiles the `cfg(windows)` host/key/UIA code but does not link or run it; no runtime proof of DPAPI/UIA behavior |
 | Live DPAPI/key custody, tray toggles, store persistence, feedback capture in real apps | blocked | Requires interactive Windows 10 1809+/11 x64 desktop |
 
@@ -255,7 +255,7 @@ data behind on a shared machine: use **Reset learned corrections** and remove
 | Tray enable/disable | Uncheck **Learn my corrections locally**: preference DWORD becomes 1, in-memory store is dropped from lookup immediately, pending feedback is revoked, no new events/saves occur; `personal.dat` remains on disk until reset. Re-check: store reloads from disk and learning resumes. Uncheck **Auto-correct**: learning stops, pending feedback is revoked, and the Learn item appears unchecked/greyed (not togglable) while Auto-correct is off; re-check Auto-correct and learning reloads. Verify Learn is checked only when Auto-correct=1 and `DisablePersonalization`!=1. | untested |
 | Tray reset | With learned entries/pending feedback, choose **Reset learned corrections** (tray only; no window). Verify `personal.dat` is replaced by an empty keyed store (key/fingerprint retained), stamp high-water mark and feedback snapshot are cleared, and the next accepted event uses stamp 1. Verify this explicit reset is the only way a WrongKey file is overwritten. | untested |
 | Reversion (Keep), two independent edits | AutoCorrect on, Learn on, fresh state. In a disposable prose field type `ghbdtn ` in EN → verified edit to `привет `. Select/delete `привет` (not paste), type `ghbdtn` back, and trigger a later user check on the reverted token (manual Pause on the word, or type the next word + Space). Repeat independently a second time. Verify two distinct explicit Reversion events are recorded (stamp strictly increases; duplicate/replay stamp rejected); after two events host lookup bias is active Keep. Typing the next normal word after untouched `привет` must NOT record a reversion/correction. | untested |
-| Correction (Keep + Prefer), two independent edits | Same setup; after verified auto edit, replace the output with a different alphabetic token (e.g. `пока`) without pasting, then trigger a later user check (on that token or after typing the next word). Repeat independently a second time. Verify each Correction records both Keep evidence for the typed token and Prefer evidence for the corrected candidate (keyed to the typed form that can generate it), consumes two monotonic stamps, and saves once; one correction stays below threshold; two independent corrections activate Keep bias for the engine output (suppressing a marginal known-target conversion, never a high-margin one) and Prefer bias for the corrected candidate when later generated; a Reversion records Keep only. Case-only change (`Привет`) is NoChange; outer sentence punctuation/quotes/brackets are normalized away (e.g. `ghbdtn.`/`привет.`), while internal punctuation, code/identifiers, digits, mixed scripts, other scripts, or over-long tokens are rejected and never learn; typing the next normal word is NoChange. | untested |
+| Correction (Keep + Prefer), two independent edits | Same setup; after verified auto edit, replace the output with a different alphabetic token (e.g. `пока`, `спасибо`, `люблю`, `приветю`) without pasting, then trigger a later user check (on that token or after typing the next word). Repeat independently a second time. Verify each Correction records Keep evidence for the typed token and, when a distinct valid reverse-layout source key exists, Prefer evidence for the corrected candidate: two monotonic stamps and one save for two records (one stamp/save when Prefer is skipped, e.g. collision with the Keep key or out-of-bounds key). One correction stays below threshold; two independent corrections activate Keep bias for the original engine output (suppressing a marginal known-target conversion, never a high-margin one) and Prefer bias for the corrected candidate when later generated; a Reversion records Keep only. Case-only change (`Привет`) is NoChange; canonical typed keys map the full ToRu layout key sequence injectively (so `ghbdtn.` maps the `.`/ю key and differs from `ghbdtn`, ``to` `` differs from `to`, `ghbdtn;` differs from `ghbdtn`, and `k.,k.`/`cgfcb,j` remain learnable), while candidate/output keys strip only outer real sentence punctuation/quotes/brackets and preserve target letters; candidate script must match the direction (ToRu Cyrillic, ToEn Latin). Code/identifier forms with unsupported internal punctuation/underscores/digits, mixed scripts, other scripts, or over-long tokens are rejected and never learn; typing the next normal word is NoChange. | untested |
 | No sensitive/code learning | Repeat attempted edits in password/secret fields, terminals/consoles (do not execute commands), and code editors/IDEs that are default-denied. Verify no snapshot capture, no event, no `personal.dat` update, and no raw token/context/password in the store file or any LNG log/output. | untested |
 | Two fields sharing one HWND (Chrome/Electron DOM) | AutoCorrect and Learn on. In field A (initially empty, e.g. chat composer) type `ghbdtn ` → verified edit to `привет ` (snapshot captures field A's hashed UIA element identity). Click field B in the same window/HWND (e.g. another empty input/textarea) and type `hello ` so a check runs on field B. Verify **no** Correction/Prefer (ghbdtn→hello) or Reversion event is recorded and field A's snapshot is revoked/ignored (different UIA element identity). Return to field A, revert `привет` to `ghbdtn`, and trigger a check: the old snapshot must not fire. Repeat within the same field: revert/correct on the same field still records once per explicit edit. On a provider without a usable runtime id, verify no snapshot/learning occurs (fail closed). | untested |
 | Paste/injected input ignored | Capture the barrier epoch before write/readback, then replace output via `Ctrl+V`, `Shift+Insert`, or synthetic/injected keyboard input (including during the readback window), then trigger a check. Verify the epoch mismatch invalidates the snapshot (no event). Note limitation: clipboard paste invoked only from a mouse/context menu with no keyboard event may be indistinguishable from typing; do not count it as live evidence in either direction. | untested |
@@ -275,16 +275,34 @@ data behind on a shared machine: use **Reset learned corrections** and remove
 - **Engine wiring is bounded and simulated-tested only**: `auto_edit` checks
   effective learning once, derives the coarse context bucket, and calls the
   core personal API with a closure using `personal_host::bias_for` (cached
-  effective gate plus a brief HOST lock and in-memory normalized store lookup;
-  no per-candidate registry/disk I/O). Bias deltas are clamped to core caps,
-  run only after all hard guards, and are limited to post-guard marginal
-  known-target collision/short-exact/typo thresholds. Positive Prefer may
-  rescue a marginal generated known-target candidate; negative Keep may veto
-  only a marginal accepted candidate whose adjusted margin falls below the
-  acceptance floor (high-margin conversions are unchanged legacy decisions);
-  the unknown-target trigram/floor branch is closed to bias in both
-  directions. Live Windows verification of the end-to-end auto-edit feedback
-  loop remains untested.
+  effective gate refreshed on startup/refresh/reset/learning_effective plus a
+  brief HOST lock and in-memory canonical-key store lookup; no per-candidate
+  registry/disk I/O). Bias deltas are clamped to core caps, run only after all
+  hard guards, and are limited to post-guard marginal known-target
+  collision/short-exact/typo thresholds. Positive Prefer may rescue a marginal
+  generated known-target candidate; negative Keep may veto only a marginal
+  accepted candidate whose adjusted margin falls below the acceptance floor
+  (high-margin conversions are unchanged legacy decisions); the unknown-target
+  trigram/floor branch is closed to bias in both directions. Live Windows
+  verification of the end-to-end auto-edit feedback loop remains untested.
+- **Canonical host keys and Prefer reverse-key semantics**: host learning
+  stores only canonical Cyrillic letters-only keys (a `я`-tagged typed key or
+  a target-language candidate key; no raw tokens persisted/logged). ToRu typed
+  keys map every physical layout key, including punctuation keys (`;`, `'`,
+  `,`, `.`, `` ` ``, `[`, `]`), so they are injective and support
+  punctuation-key words (``to` ``, `k.,k.`, `cgfcb,j`). Prefer evidence derives
+  its typed key by reverse physical layout mapping the corrected target
+  candidate; if reverse mapping fails, the candidate script does not match the
+  direction, the result exceeds the 32-char core limit (including the tag), or
+  it equals the Keep key, Prefer is skipped rather than falling back to or
+  cancelling Keep. Non-layout corrections may therefore contribute only Keep
+  evidence, and `ghbdtn.` is intentionally distinct from `ghbdtn` (the dot is
+  a layout key). For typo repairs the corrected candidate may not be the
+  literal layout image of the typed token: Prefer is keyed to the candidate's
+  reverse-layout source key (applying only if/when the engine proposes that
+  candidate from that key), while Keep for the original typed token is still
+  recorded separately. Typed keys over 31 layout characters (tag + 32-char
+  limit) are rejected for learning/lookup.
 - Field identity uses the focused UIA element's hashed integer runtime id.
   If a provider fails/returns a malformed runtime id (direct or via the
   RuntimeId property), capture is skipped and observations revoke/ignore

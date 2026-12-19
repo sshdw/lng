@@ -105,10 +105,16 @@ fn cfg_casual_russian_vs_config_code_domain() {
         ("Слушай, ", "сап"),
         ("Привет — ", "сап"),
         ("Привет... ", "сап"),
+        ("Ну, ", "сап"),
+        ("Да, ", "сап"),
+        ("Ок, ", "сап"),
+        ("Спасибо, ", "сап"),
+        ("Хорошо, ", "сап"),
     ] {
         assert_replace("cfg", Direction::ToRu, ctx, want);
     }
     assert_replace("cfg!", Direction::ToRu, "Привет, ", "сап!");
+    assert_replace("cfg,", Direction::ToRu, "Привет, ", "сап,");
     // Capitalized short forms are not casual lowercase slang.
     assert_keep("Cfg", Direction::ToRu, "Привет, ", 0.0);
 
@@ -116,6 +122,14 @@ fn cfg_casual_russian_vs_config_code_domain() {
         "Use ",
         "Поправь ",
         "Открой ",
+        "Поправь, ",
+        "Открой, ",
+        "Проверь! ",
+        "Сохрани... ",
+        "Сделай — ",
+        "Я обновил, ",
+        "Мы исправили? ",
+        "Просто поправь, ",
         "We use ",
         "В файле укажи ",
         "Проверь параметр ",
@@ -123,15 +137,19 @@ fn cfg_casual_russian_vs_config_code_domain() {
         "const ",
         "docker run -- ",
         "The parser reads the ",
+        ", ",
+        "— ",
+        "... ",
         "",
     ] {
         assert_keep("cfg", Direction::ToRu, ctx, 0.0);
     }
+    assert_keep("cfg,", Direction::ToRu, "Поправь ", 0.0);
     assert_keep("cfg", Direction::ToRu, "", 0.0);
     assert_keep("Cfg", Direction::ToRu, "", 0.0);
     assert_keep("Cfg", Direction::ToRu, "Привет, ", 0.0);
-    // Productive casual/greeting contexts generalize via lexical stems and
-    // structural punctuation shape; technical contexts still stay blocked.
+    // Productive casual/greeting contexts generalize via lexical stems;
+    // technical contexts still stay blocked.
     for ctx in [
         "Здарова, ",
         "Йоу, ",
@@ -699,7 +717,7 @@ fn two_letter_mappings_are_exact_plausible_and_bounded() {
             }
         }
     }
-    assert!(flips <= 145, "too many two-letter flips: {flips}");
+    assert!(flips <= 140, "too many two-letter flips: {flips}");
 
     // `ок` is a valid Russian slang word; do not flip it to rare `jr` in
     // English context. Valid short ToEn positives remain, including lower

@@ -563,35 +563,11 @@ fn is_casual_address_word(word: &str) -> bool {
             .any(|stem| word.starts_with(stem))
 }
 
-fn is_punctuated_short_utterance(active: &str) -> bool {
-    let trimmed = active.trim_end();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let ends_with_ellipsis = trimmed.ends_with("...");
-    let last = trimmed.chars().last().unwrap_or('\0');
-    let punctuated =
-        matches!(last, ',' | '—' | '–' | '!' | '?') || ends_with_ellipsis;
-    if !punctuated {
-        return false;
-    }
-    let clause = trimmed.trim_end_matches(|c: char| {
-        matches!(c, ',' | '—' | '–' | '!' | '?' | '.' | ' ' | '\t')
-    });
-    let words: Vec<&str> = clause.split_whitespace().collect();
-    if words.is_empty() || words.len() > 3 {
-        return false;
-    }
-    words
-        .iter()
-        .all(|w| w.chars().all(|c| c.is_alphabetic() || c == '-'))
-}
-
 /// True when the immediately preceding social/casual address or greeting
 /// context supports a short slang target (e.g. greeting + abbreviation).
-/// Uses lexicon/stem-based social words plus a punctuation-shape casual
-/// utterance check so productive greetings/address forms are recognized
-/// without enumerating every spelling.
+/// Recognition is lexical/social-word based (with productive greeting stems)
+/// rather than punctuation-shape-only, so imperative or ordinary prose with
+/// commas/dashes/exclamations does not become a casual cue.
 pub(crate) fn casual_address_cue(context_before: &str) -> bool {
     if context_before.is_empty() {
         return false;
@@ -604,13 +580,9 @@ pub(crate) fn casual_address_cue(context_before: &str) -> bool {
     {
         return true;
     }
-    if recent
+    recent
         .last()
         .is_some_and(|last| is_casual_address_word(last))
-    {
-        return true;
-    }
-    is_punctuated_short_utterance(active)
 }
 
 /// True when the active sentence or current structural context carries any

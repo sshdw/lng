@@ -4,8 +4,8 @@
 
 use lng_core::context::analyze_context;
 use lng_core::{
-    correction_context, decide_context, decide_prefix, decide_with_context, Action, Direction,
-    Trigger,
+    correction_context, decide_context, decide_prefix, decide_with_context, tables, Action,
+    Direction, Lang, Trigger,
 };
 
 fn assert_keep(token: &str, dir: Direction, ctx: &str, prior: f32) {
@@ -127,8 +127,31 @@ fn cfg_casual_russian_vs_config_code_domain() {
     ] {
         assert_keep("cfg", Direction::ToRu, ctx, 0.0);
     }
+    assert_keep("cfg", Direction::ToRu, "", 0.0);
     assert_keep("Cfg", Direction::ToRu, "", 0.0);
     assert_keep("Cfg", Direction::ToRu, "Привет, ", 0.0);
+    // Productive casual/greeting contexts generalize via lexical stems and
+    // structural punctuation shape; technical contexts still stay blocked.
+    for ctx in [
+        "Здарова, ",
+        "Йоу, ",
+        "Как дела, ",
+        "Чувак, ",
+        "Бро, ",
+        "Приветик, ",
+        "Окей, ",
+        "Здорово, ",
+    ] {
+        assert_replace("cfg", Direction::ToRu, ctx, "сап");
+    }
+    for ctx in [
+        "Здарова, в файле ",
+        "Чувак, конфиг ",
+        "Окей, параметр ",
+        "Привет, токен ",
+    ] {
+        assert_keep("cfg", Direction::ToRu, ctx, 0.0);
+    }
     for token in [
         "CFG",
         "config.cfg",
@@ -191,10 +214,16 @@ fn short_context_words_recall_and_isolated_ambiguity() {
     ] {
         assert_replace(token, Direction::ToRu, ctx, want);
     }
-    // Unknown two-letter targets are rejected by the exact-target rule even
-    // when an old slang-focused probe expected them.
-    assert_keep(",k", Direction::ToRu, "Ну ", 0.0);
-    assert_keep("xl", Direction::ToRu, "Ну ", 0.0);
+    // Unknown two-letter targets are rejected by the exact-target rule; once
+    // the data workstream adds these slang entries to the lexicon the exact
+    // target path must convert them without any token-specific engine branch.
+    for (token, ctx, target) in [(",k", "Ну ", "бл"), ("xl", "Ну ", "чд")] {
+        if tables::lexicon(Lang::Ru).lookup(target).is_some() {
+            assert_replace(token, Direction::ToRu, ctx, target);
+        } else {
+            assert_keep(token, Direction::ToRu, ctx, 0.0);
+        }
+    }
     for (token, ctx) in [
         ("[p", "$ echo "),
         ("[p", "Use "),
@@ -308,8 +337,12 @@ fn bounded_typo_search_positives_negatives_and_guards() {
             None
         );
     }
-    // Malformed punctuation keys are not typo-repaired.
+    // Malformed punctuation keys are not typo-repaired; valid rare literal
+    // inflections are not turned into common words by punct-key insertion.
     assert_keep("ghb'dtn", Direction::ToRu, "Я хочу сказать ", 0.0);
+    let vt_ctx = correction_context("vt;e", Direction::ToRu, "Хребтом разногласий ", 0.0);
+    assert_ne!(vt_ctx.as_deref(), Some("между"));
+    assert!(vt_ctx.is_none() || vt_ctx.as_deref() == Some("межу"));
 
     // Caret-truncated / partial prefixes abstain instead of emitting a stem
     // or completing the word at the boundary.
@@ -435,11 +468,22 @@ fn code_shell_config_meta_url_quotes_guards() {
     assert_replace("ghbdtn", Direction::ToRu, "Он ушёл. ", "привет");
     assert_replace("ghbdtn", Direction::ToRu, "Привет! ", "привет");
     assert_keep("ghbdtn", Direction::ToRu, "I went home. ", 0.0);
-    // Local command scope: a shell cue earlier in the sentence does not block
-    // prose after intervening reporting words.
+    // Local command scope: a launch/script cue earlier in the sentence does
+    // not block prose after intervening reporting words, while terminal/
+    // command-entry cues stay authoritative.
     assert_replace("ghbdtn", Direction::ToRu, "Я запустил скрипт и сказал ", "привет");
     assert_keep("ghbdtn", Direction::ToRu, "Мы запустили ssh ", 0.0);
     assert_keep("ghbdtn", Direction::ToRu, "Мы запустили cat ", 0.0);
+    assert_keep(
+        "ghbdtn",
+        Direction::ToRu,
+        "В терминале введи команду cat файл ",
+        0.0,
+    );
+    // `ofc` is a common known source collision with strong current Russian
+    // evidence and a common exact target; it must not be over-protected.
+    assert_replace("ofc", Direction::ToRu, "я ", "щас");
+    assert_keep("ок", Direction::ToEn, "She said ", 0.0);
     // Russian dialogue inside quotes converts; literal short punctuation-key
     // tokens immediately at an opening quote stay protected.
     assert_replace("[p", Direction::ToRu, "Он сказал: « Ну ", "хз");
@@ -648,20 +692,23 @@ fn two_letter_mappings_are_exact_plausible_and_bounded() {
                     !matches!(mapped.chars().next(), Some('ь' | 'ы' | 'ъ')),
                     "{tok}->{out} impossible initial"
                 );
-                assert!(analysis.score >= -6.3, "{tok}->{out} too rare");
+                assert!(analysis.score >= -6.4, "{tok}->{out} too rare");
             }
         }
     }
-    assert!(flips <= 140, "too many two-letter flips: {flips}");
+    assert!(flips <= 145, "too many two-letter flips: {flips}");
 
     // `ок` is a valid Russian slang word; do not flip it to rare `jr` in
-    // English context. Valid short ToEn positives remain.
+    // English context. Valid short ToEn positives remain, including lower
+    // frequency exact targets with strong target context and implausible source.
     assert_keep("ок", Direction::ToEn, "She said ", 0.0);
     assert_keep("ок", Direction::ToEn, "", 0.0);
     assert_keep("ок", Direction::ToEn, "I know. ", 0.0);
     assert_replace("ак", Direction::ToEn, "He nodded: ", "fr");
     assert_replace("пп", Direction::ToEn, "She wrote ", "gg");
     assert_replace("ем", Direction::ToEn, "I watch ", "tv");
+    assert_replace("рз", Direction::ToEn, "this boss has way too much ", "hp");
+    assert_replace("уя", Direction::ToEn, "gg ", "ez");
 }
 
 #[test]
@@ -711,6 +758,15 @@ fn confidence_uses_signed_evidence() {
     let cmd_info = analyze_context("Мы запустили ssh ");
     assert_eq!(
         decide_with_context("ghbdtn", Direction::ToRu, &cmd_info, 0.0),
+        None
+    );
+    let dialogue_quote = analyze_context("Он сказал: « Ну ");
+    assert_eq!(
+        decide_with_context("[p", Direction::ToRu, &dialogue_quote, 0.0).as_deref(),
+        Some("хз")
+    );
+    assert_eq!(
+        decide_with_context("'n", Direction::ToRu, &quote_info, 0.0),
         None
     );
 }

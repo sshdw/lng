@@ -30,8 +30,8 @@ pub struct ContextInfo {
     pub code_or_shell_context: bool,
     /// Generic config/technical domain cue in the current sentence.
     pub technical_domain_cue: bool,
-    /// Unclosed quote span before the caret in the current line.
-    pub unclosed_quote: bool,
+    /// Caret is at an unclosed opening-quote boundary in the current line.
+    pub open_quote_boundary: bool,
     /// Previous token is a command/identifier argument context.
     pub command_argument: bool,
     /// Immediate social/casual address or greeting cue preceding the caret.
@@ -427,7 +427,7 @@ pub fn analyze_context(context: &str) -> ContextInfo {
     let cur_conf = cur_den.min(4.0);
     let code_or_shell_context = crate::guard::context_pre_guard(context);
     let technical_domain_cue = crate::guard::technical_domain_cue(context);
-    let unclosed_quote = crate::guard::context_unclosed_quote(context);
+    let open_quote_boundary = crate::guard::context_open_quote_boundary(context);
     let command_argument = crate::guard::context_command_argument(context);
     let casual_address_cue = crate::guard::casual_address_cue(context);
     let sentence_technical_cue = crate::guard::sentence_technical_cue(context);
@@ -441,7 +441,7 @@ pub fn analyze_context(context: &str) -> ContextInfo {
             current_words: current_has_words,
             code_or_shell_context,
             technical_domain_cue,
-            unclosed_quote,
+            open_quote_boundary,
             command_argument,
             casual_address_cue,
             sentence_technical_cue,
@@ -456,7 +456,7 @@ pub fn analyze_context(context: &str) -> ContextInfo {
         current_words: current_has_words,
         code_or_shell_context,
         technical_domain_cue,
-        unclosed_quote,
+        open_quote_boundary,
         command_argument,
         casual_address_cue,
         sentence_technical_cue,

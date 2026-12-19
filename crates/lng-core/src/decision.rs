@@ -41,7 +41,7 @@ pub(crate) fn replace_confidence(
     let margin_term = (margin.max(0.0) / 6.0).min(1.5);
     let logit = -0.15 + 0.75 * evidence + 0.85 * current + 0.42 * margin_term
         - if typo { 0.35 } else { 0.0 };
-    logistic(logit).clamp(0.05, 0.995)
+    logistic(logit).clamp(0.35, 0.995)
 }
 
 pub(crate) fn keep_confidence(guarded: bool, evidence: f64) -> f32 {
@@ -119,9 +119,9 @@ pub fn decide(token: &str, dir: Direction) -> Decision {
 
 /// Decision using precomputed context information. Raw text is not retained by
 /// [`ContextInfo`]: token-level guards and structural summary flags (code/
-/// shell/prompt/URL/meta, technical domain, open quote, command argument,
-/// casual-address cue) are shared with the context-aware pipeline, but
-/// token-specific wrappers or exact quote/identifier characters that depend on
+/// shell/prompt/URL/meta, technical domain, open-quote boundary, command
+/// argument, casual-address cue) are shared with the context-aware pipeline,
+/// but token-specific wrappers or exact identifier characters that depend on
 /// raw context/spelling require [`decide_context`].
 pub fn decide_with_info(
     token: &str,

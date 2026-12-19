@@ -70,6 +70,9 @@ const PLAUSIBLE_TYPO_MIN_TARGET_SCORE: f64 = -4.4;
 /// Plausible transposition/substitution repairs are considered only when the
 /// literal mapped form is less word-like than this trigram average.
 const PLAUSIBLE_TYPO_LITERAL_AVG_FLOOR: f64 = -1.5;
+/// Punctuation-key insertion repairs without an impossible local trigram or
+/// stretched form need a very strong gain over the literal rare word.
+const PUNCT_TYPO_INSERTION_MIN_GAIN: f64 = 6.0;
 /// Short two-letter mappings require an exact lexicon target above a
 /// calibrated commonness floor and a Russian-valid word initial.
 const SHORT_TARGET_MIN_SCORE: f64 = -6.3;
@@ -568,14 +571,25 @@ fn maybe_typo(
     if raw_avg > TYPO_MAX_SRC_AVG {
         return None;
     }
+    let gain = candidate.lex_score - alt.score;
+    let local_floor = tables::trigram(dir.target())
+        .min_step_logp(&m.alt)
+        .unwrap_or(0.0);
+    let literal_avg = alt
+        .model
+        .map(|model| model / (m.alt.chars().count() as f64 + 1.0))
+        .unwrap_or(0.0);
+    if !alt.normalized && candidate.op == typo::TypoOp::Insertion && m.punct_keys {
+        // Punctuation-key insertion can accidentally turn a valid rare
+        // inflection ("межу") into a common word ("между"). Require either
+        // impossible local trigram evidence or a very large frequency gain.
+        let nonword_evidence = local_floor <= TYPO_IMPOSSIBLE_LOCAL_STEP;
+        let strong_gain = gain >= PUNCT_TYPO_INSERTION_MIN_GAIN;
+        if !(nonword_evidence || strong_gain) {
+            return None;
+        }
+    }
     if !alt.normalized && candidate.op != typo::TypoOp::Insertion {
-        let local_floor = tables::trigram(dir.target())
-            .min_step_logp(&m.alt)
-            .unwrap_or(0.0);
-        let literal_avg = alt
-            .model
-            .map(|model| model / (m.alt.chars().count() as f64 + 1.0))
-            .unwrap_or(0.0);
         let plausible_op = matches!(
             candidate.op,
             typo::TypoOp::Transposition | typo::TypoOp::Substitution
@@ -586,7 +600,6 @@ fn maybe_typo(
             return None;
         }
     }
-    let gain = candidate.lex_score - alt.score;
     if gain < TYPO_MIN_GAIN_OVER_LITERAL {
         return None;
     }
@@ -715,10 +728,17 @@ fn evaluate(
     // common target with a valid word initial; reject unknown/nonword targets
     // and short sentence-dot wrappers.
     if n == 2 {
-        if !alt.known || !alt.exact || alt.score < SHORT_TARGET_MIN_SCORE {
+        if !alt.known || !alt.exact || !valid_word_initial(dir.target(), &m.alt) {
             return None;
         }
-        if !valid_word_initial(dir.target(), &m.alt) {
+        // Lower-frequency exact targets are allowed under strong current
+        // target-language evidence when the source is implausible and the
+        // target has a clear margin over the literal reading.
+        let low_exact_ok = strong_current_target
+            && !raw.known
+            && alt.score >= UNKNOWN_ALT_FLOOR
+            && margin >= 0.5;
+        if alt.score < SHORT_TARGET_MIN_SCORE && !low_exact_ok {
             return None;
         }
         if m.punct_keys
@@ -915,7 +935,8 @@ fn evaluate(
             if !single_toen_word_letter && !single_toru_word_letter {
                 // A valid known common source word is not flipped to a rarer
                 // target without an explicit casual/social address cue.
-                if raw.score >= COMMON_KNOWN_SOURCE_FLOOR
+                if n == 2
+                    && raw.score >= COMMON_KNOWN_SOURCE_FLOOR
                     && alt.score < COMMON_SOURCE_TARGET_FLOOR
                     && alt.score < raw.score
                     && !info.casual_address_cue
@@ -1356,7 +1377,7 @@ fn decide_parts(
             return keep(reason, true, base_features);
         }
     }
-    if context_before.is_none() && info.unclosed_quote {
+    if context_before.is_none() && info.open_quote_boundary {
         let bare_len = token
             .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '…' | '—'))
             .chars()

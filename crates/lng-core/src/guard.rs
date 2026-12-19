@@ -71,13 +71,22 @@ const META_CUE_STEMS: &[&str] = &["layout", "typed", "typing", "literally"];
 /// complete words (not prefixes) so ordinary verbs/nouns do not trigger.
 const CASUAL_ADDRESS_WORDS: &[&str] = &[
     "привет",
+    "приветик",
     "здравствуй",
     "здравствуйте",
+    "здарова",
+    "здорово",
     "доброе",
     "добрый",
     "доброго",
+    "здаров",
+    "здоров",
     "хай",
     "салют",
+    "йоу",
+    "чувак",
+    "бро",
+    "окей",
     "слушай",
     "слушайте",
     "слышь",
@@ -108,6 +117,45 @@ const CASUAL_ADDRESS_WORDS: &[&str] = &[
     "hi",
     "hey",
     "hello",
+];
+
+const CASUAL_ADDRESS_STEMS: &[&str] = &[
+    "привет",
+    "здравств",
+    "слушай",
+    "слышь",
+    "спасиб",
+    "извин",
+    "подожд",
+    "погод",
+];
+
+const CASUAL_GREETING_COMPLEMENTS: &[&str] = &[
+    "дела",
+    "ты",
+    "вы",
+    "сам",
+    "сама",
+    "оно",
+    "жизнь",
+    "настроение",
+    "делишки",
+    "поживаешь",
+    "поживаете",
+];
+
+/// Terminal/command-entry cues strong enough to indicate shell context even
+/// when a few argument words separate them from the caret. Launch/script
+/// words stay local-window-only so ordinary reporting prose still corrects.
+const STRONG_SHELL_CONTEXT_STEMS: &[&str] = &[
+    "терминал",
+    "консол",
+    "шелл",
+    "terminal",
+    "console",
+    "shell",
+    "набери",
+    "введи",
 ];
 
 const SHELL_CUE_STEMS: &[&str] = &[
@@ -497,25 +545,72 @@ const LOCAL_COMMAND_WINDOW: usize = 2;
 fn recent_shell_cue(context_before: &str) -> bool {
     let line = current_line(context_before);
     let recent = recent_words(line, LOCAL_COMMAND_WINDOW);
-    recent.iter().any(|word| {
+    if recent.iter().any(|word| {
         SHELL_CUE_STEMS
             .iter()
             .any(|cue| word.starts_with(cue))
-    })
+    }) {
+        return true;
+    }
+    let active_low = active_sentence(context_before).to_lowercase();
+    has_cue(&active_low, STRONG_SHELL_CONTEXT_STEMS)
+}
+
+fn is_casual_address_word(word: &str) -> bool {
+    CASUAL_ADDRESS_WORDS.contains(&word)
+        || CASUAL_ADDRESS_STEMS
+            .iter()
+            .any(|stem| word.starts_with(stem))
+}
+
+fn is_punctuated_short_utterance(active: &str) -> bool {
+    let trimmed = active.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ends_with_ellipsis = trimmed.ends_with("...");
+    let last = trimmed.chars().last().unwrap_or('\0');
+    let punctuated =
+        matches!(last, ',' | '—' | '–' | '!' | '?') || ends_with_ellipsis;
+    if !punctuated {
+        return false;
+    }
+    let clause = trimmed.trim_end_matches(|c: char| {
+        matches!(c, ',' | '—' | '–' | '!' | '?' | '.' | ' ' | '\t')
+    });
+    let words: Vec<&str> = clause.split_whitespace().collect();
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+    words
+        .iter()
+        .all(|w| w.chars().all(|c| c.is_alphabetic() || c == '-'))
 }
 
 /// True when the immediately preceding social/casual address or greeting
 /// context supports a short slang target (e.g. greeting + abbreviation).
+/// Uses lexicon/stem-based social words plus a punctuation-shape casual
+/// utterance check so productive greetings/address forms are recognized
+/// without enumerating every spelling.
 pub(crate) fn casual_address_cue(context_before: &str) -> bool {
     if context_before.is_empty() {
         return false;
     }
     let active = active_sentence(context_before);
     let recent = recent_words(active, 2);
-    let Some(last) = recent.last() else {
-        return false;
-    };
-    CASUAL_ADDRESS_WORDS.contains(&last.as_str())
+    if recent.len() >= 2
+        && recent[recent.len() - 2] == "как"
+        && CASUAL_GREETING_COMPLEMENTS.contains(&recent[recent.len() - 1].as_str())
+    {
+        return true;
+    }
+    if recent
+        .last()
+        .is_some_and(|last| is_casual_address_word(last))
+    {
+        return true;
+    }
+    is_punctuated_short_utterance(active)
 }
 
 /// True when the active sentence or current structural context carries any
@@ -572,36 +667,14 @@ pub(crate) fn at_open_quote_boundary(line: &str) -> bool {
     !chars[pos + 1..].iter().any(|c| c.is_alphanumeric())
 }
 
-/// Quote-context summary stored in ContextInfo for precomputed-context calls.
-pub(crate) fn context_unclosed_quote(context_before: &str) -> bool {
+/// True when the caret is at an unclosed opening-quote boundary. Stored in
+/// ContextInfo so precomputed-context calls match raw context quote guards.
+pub(crate) fn context_open_quote_boundary(context_before: &str) -> bool {
     if context_before.is_empty() {
         return false;
     }
     let line = current_line(context_before);
-    unclosed_quote_before(line)
-}
-
-fn unclosed_quote_before(line: &str) -> bool {
-    let chars: Vec<char> = line.chars().collect();
-    let mut double_open = false;
-    let mut guillemet_open = false;
-    let mut curly_open = false;
-    for (i, &c) in chars.iter().enumerate() {
-        match c {
-            '"' => {
-                let escaped = i > 0 && chars[i - 1] == '\\';
-                if !escaped {
-                    double_open = !double_open;
-                }
-            }
-            '«' => guillemet_open = true,
-            '»' => guillemet_open = false,
-            '“' => curly_open = true,
-            '”' => curly_open = false,
-            _ => {}
-        }
-    }
-    double_open || guillemet_open || curly_open
+    at_open_quote_boundary(line)
 }
 
 fn token_starts_with_punct_key(token: &str) -> bool {

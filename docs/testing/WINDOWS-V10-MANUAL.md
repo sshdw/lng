@@ -197,3 +197,90 @@ grouping, clipboard sentinel, cue only after verified text + layout.
   long-text fallback, or failure/quarantine cases.
 - Quarantine is in-memory for the current enabled session only; restarting
   LNG or toggling AutoCorrect clears it.
+
+## F. Local personalization (host custody, explicit feedback, tray controls)
+
+Status: **untested live**; pure helper tests and Windows-target compile checks
+only. Engine scoring is not wired to personalization yet (see limitations), so
+these checks verify custody, persistence, preferences, and feedback recording,
+not a changed correction output.
+
+Host files and preferences:
+
+- Key: `%LOCALAPPDATA%\LNG\personal.key` — DPAPI user-scope protected 16-byte
+  key generated with `BCryptGenRandom` (`BCRYPT_USE_SYSTEM_PREFERRED_RNG`).
+  Raw key bytes must never appear on disk or in logs.
+- Store: `%LOCALAPPDATA%\LNG\personal.dat` — core schema v3 keyed store via
+  `PersonalStore::load_or_recover` / `save_atomic` (keyed identifiers only,
+  no raw tokens/context). Written only after an accepted feedback event.
+- Preferences under `HKCU\Software\LngPill` (DWORD): `AutoCorrect` (existing)
+  and `DisablePersonalization` (missing/0 = learning allowed, 1 = disabled).
+  Effective learning requires AutoCorrect=1 **and** DisablePersonalization!=1
+  (D7 default: enabled with AutoCorrect, disabled when AutoCorrect is off).
+- Tray: checkable **Learn my corrections locally** toggles
+  `DisablePersonalization`; **Reset learned corrections** clears the store.
+  No new settings window or hotkeys; existing menu/focus behavior is kept.
+
+### Pure/compile evidence for this slice
+
+| Check | Status | Notes |
+| --- | --- | --- |
+| Pure feedback/custody helpers (stamp/day monotonicity and exhaustion, reversion, correction, unchanged/next-word, changed prefix, sliding bounded context, injected/pasted/stale/disabled, sensitive/forbidden flags, duplicate stamp, redacted debug/no raw tokens in encoded store, real bias mapping) | simulated | 17 tests in `src/personal_host.rs`; run on Linux with `rustc --test src/personal_host.rs --extern lng_core=<liblng_core.rlib>` |
+| Windows-target typecheck including tests and non-test | simulated (compile only) | `cargo check --locked --target x86_64-pc-windows-msvc [--tests]`; no link/runtime |
+| Live DPAPI/key custody, tray toggles, store persistence, feedback capture in real apps | blocked | Requires interactive Windows 10 1809+/11 x64 desktop |
+
+### Manual checklist
+
+Use disposable prose content only; follow the safety rules above. Never test
+in terminals, password/secret fields, or real documents. Do not leave learned
+data behind on a shared machine: use **Reset learned corrections** and remove
+`%LOCALAPPDATA%\LNG\personal.key` / `personal.dat` when finished as needed.
+
+| Case | Steps / expected behavior | Status |
+| --- | --- | --- |
+| D7 default and first key creation | Fresh profile, AutoCorrect off: verify no-learning state (no events, no key use required, no `personal.dat` writes). Enable AutoCorrect with Learn checked and missing `DisablePersonalization` DWORD (or 0): verify `personal.key` is created once as a DPAPI blob (not 16 raw bytes), `personal.dat` appears only after an accepted feedback event; `DisablePersonalization` missing reads as enabled. | untested |
+| Tray enable/disable | Uncheck **Learn my corrections locally**: preference DWORD becomes 1, in-memory store is dropped from lookup immediately, pending feedback is revoked, no new events/saves occur; `personal.dat` remains on disk until reset. Re-check: store reloads from disk and learning resumes. Uncheck **Auto-correct**: learning stops even while Learn is checked; re-check Auto-correct and learning reloads. | untested |
+| Tray reset | With learned entries/pending feedback, choose **Reset learned corrections** (tray only; no window). Verify `personal.dat` is replaced by an empty keyed store (key/fingerprint retained), stamp high-water mark and feedback snapshot are cleared, and the next accepted event uses stamp 1. Verify this explicit reset is the only way a WrongKey file is overwritten. | untested |
+| Reversion (Keep), two independent edits | AutoCorrect on, Learn on, fresh state. In a disposable prose field type `ghbdtn ` in EN → verified edit to `привет `. Select/delete `привет` (not paste), type `ghbdtn` back, and trigger a later user check on the reverted token (manual Pause on the word, or type the next word + Space). Repeat independently a second time. Verify two distinct explicit Reversion events are recorded (stamp strictly increases; duplicate/replay stamp rejected); after two events host lookup bias is active Keep. Typing the next normal word after untouched `привет` must NOT record a reversion/correction. | untested |
+| Correction (Prefer), two independent edits | Same setup; after verified auto edit, replace the output with a different alphabetic token (e.g. `пока`) without pasting, then trigger a later user check (on that token or after typing the next word). Repeat independently a second time. Verify Prefer requires two events to become active; case-only change (`Привет`), punctuation-bearing/non-Latin/Cyrillic replacements, or over-long tokens do not create active bias; typing next normal word is NoChange. | untested |
+| No sensitive/code learning | Repeat attempted edits in password/secret fields, terminals/consoles (do not execute commands), and code editors/IDEs that are default-denied. Verify no snapshot capture, no event, no `personal.dat` update, and no raw token/context/password in the store file or any LNG log/output. | untested |
+| Paste/injected input ignored | After a verified auto edit, replace the output via `Ctrl+V`, `Shift+Insert`, or synthetic/injected keyboard input, then trigger a check. Verify paste/injection barrier invalidates the snapshot (no event). Note limitation: clipboard paste invoked only from a mouse/context menu with no keyboard event may be indistinguishable from typing; do not count it as live evidence in either direction. | untested |
+| Stale/changed/threshold guards | Leave >120 s, type/change preceding text (different doc prefix), switch field/window, or add enough text that bounded context slides ambiguously before the next check. Verify snapshot is stale/ignored/revoked and no event is recorded. Verify empty-context (document-start) snapshots require the later read to still reach document start. | untested |
+| Store corruption recovery | Close LNG; append bytes or flip a byte in `personal.dat` (keep `personal.key`). Start LNG: verify it does not crash, original is preserved as a uniquely named `personal.dat.corrupt[.N]` sibling per core contract, host starts from an empty usable store (or disabled on I/O error), and next accepted event writes a fresh valid `personal.dat`. For an unknown schema version verify `.unsupported-v{N}[.N]` quarantine; if quarantine fails, host must stay disabled rather than overwrite the original. | untested |
+| Key loss / wrong key | Close LNG; keep `personal.dat`, remove/replace `personal.key` with a newly generated key. Start LNG: verify `WrongKey` disables host personalization cleanly (no crash, no unkeyed fallback, no overwrite of `personal.dat`, no new saves/events). Restore the original key and restart: verify entries recover. Alternatively use tray **Reset learned corrections** to explicitly replace the unreadable store with an empty keyed store. Corrupt `personal.key` (not missing): verify clean disable without overwriting the corrupt key; remove/repair it manually to regenerate. | untested |
+| Key unavailability | Simulate missing/denied `LOCALAPPDATA` or DPAPI failure (e.g. restricted profile/ACL in a disposable VM). Verify personalization disables cleanly with no crash and no unkeyed store or plaintext key fallback. | untested |
+| DWORD toggle externally | Close LNG; set `HKCU\Software\LngPill\DisablePersonalization` DWORD to 1, restart: verify Learn unchecked and learning/lookup inactive while AutoCorrect still corrects. Set to 0 (or delete value), restart (or toggle via tray): verify learning reloads from disk. Set `AutoCorrect` to 0 while Learn remains allowed: verify learning is inactive despite `DisablePersonalization=0`. | untested |
+
+### Personalization limitations to record honestly
+
+- No live Windows verification has been run for this host slice; DPAPI,
+  `BCryptGenRandom`, `MoveFileExW` atomic replacement, tray toggles, and real
+  app feedback capture are covered only by compile checks and pure tests.
+- **Engine wiring is deferred**: `personal_host::bias_for` (and pure
+  `bias_from_store`) are implemented and tested, but `crates/lng-core` engine
+  scoring does not yet call personalization. Learned events are persisted and
+  host lookup returns real active bias only; they do **not** yet change
+  candidate correction output. Remaining wiring: engine accepts/applies an
+  `Option<f64>`/`PersonalBias` after all hard safety guards, and `auto_edit`
+  supplies direction, typed token, candidate, and bounded context bucket.
+- Feedback snapshot (`context_tail` up to 160 chars, typed/output tokens,
+  surface hashes, timestamps, flags) lives only in process memory; it is
+  consumed/revoked on the next same-surface check, manual verified edit,
+  failed readback, disable, reset, or exit. It is never written to the store
+  or logs, but process memory is not zeroized beyond normal drop.
+- Paste/injection detection is hook-based (`Ctrl+V`, `Shift+Insert`, non-LNG
+  injected keydowns via a lock-free barrier). Menu-initiated paste with no
+  keyboard event and other apps typing/injecting without key events cannot be
+  distinguished from ordinary user typing; matching remains conservative
+  (changed prefix, extra tokens, ambiguity, over-long text, and >120 s age are
+  ignored).
+- Recovery from `WrongKey` requires restoring the original key and restarting,
+  or the explicit tray reset (which overwrites the unreadable store). A corrupt
+  key file is intentionally not overwritten: remove/repair it manually.
+- Reset keeps the key/fingerprint (no key rotation); it clears entries and the
+  global stamp high-water mark and restarts the host stamp at 1. At 32-bit
+  stamp exhaustion learning disables cleanly without wrapping until reset.
+- Shared Windows profile/session users who can run LNG as the same account
+  share the DPAPI-protected key and store; DPAPI protects at rest, not against
+  same-user malware. Low-entropy tokens remain dictionary-attackable if both
+  file and key are compromised (core threat model).

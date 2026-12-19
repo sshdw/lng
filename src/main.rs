@@ -18,6 +18,7 @@ mod edit_guard;
 mod practice;
 mod layout_codes;
 mod pill_geom;
+mod personal_host;
 mod present;
 mod switch_layout;
 mod tray;
@@ -70,6 +71,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         };
 
+        personal_host::startup();
         let code = tray::run(mutex, tray_hwnd, pill_hwnd);
         CoUninitialize();
         code

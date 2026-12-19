@@ -221,6 +221,7 @@ pub fn enable(on: bool) {
         quarantine.clear();
     }
     if !on {
+        crate::personal_host::revoke_feedback();
         if let Ok(mut g) = SESSION.lock() {
             *g = None;
         }
@@ -274,6 +275,15 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         let mods = current_mods();
         let combo = mods & (MOD_CTRL | MOD_ALT | MOD_WIN) != 0;
+        // Feedback barrier: paste shortcuts and non-LNG injected input can
+        // change text without an explicitly typed replacement. Lock-free
+        // atomic only; the hook never blocks or stores text.
+        if (vk == 0x56 && mods & MOD_CTRL != 0)
+            || (vk == 0x2d && mods & MOD_SHIFT != 0)
+            || event.flags.contains(LLKHF_INJECTED)
+        {
+            crate::personal_host::note_paste_or_injection();
+        }
         let serial = bump_serial();
         // Every keydown consumes the count, so only the arms below preserve or
         // update it. Arrows, Enter/Tab/Esc/Delete, IME keys and modifier
@@ -674,7 +684,7 @@ pub fn apply(auto: &IUIAutomation, wire: usize) {
         if !c.valid() {
             return;
         }
-        match unsafe { attempt(auto, c, dir, native) } {
+        match unsafe { attempt(auto, c, dir, native, &key) } {
             Attempt::Retry => continue,
             Attempt::Declined => break,
             Attempt::TextVerified { manual: manual_edit } => {
@@ -705,6 +715,7 @@ pub fn apply(auto: &IUIAutomation, wire: usize) {
             Attempt::TextUnverified => {
                 // Readback mismatch/unavailability: never send a second
                 // destructive write; quarantine this surface for the session.
+                crate::personal_host::revoke_feedback();
                 if let Ok(mut quarantine) = QUARANTINE.lock() {
                     quarantine.insert(key.clone());
                 }
@@ -768,8 +779,16 @@ unsafe fn attempt(
     c: Check,
     dir: correction::Direction,
     native: bool,
+    surface: &SurfaceKey,
 ) -> Attempt {
     unsafe {
+        let feedback_surface = crate::personal_host::surface_id(
+            c.root,
+            c.input,
+            &surface.root_class,
+            &surface.input_class,
+            &surface.process,
+        );
         let Ok(e) = a.GetFocusedElement() else {
             return Attempt::Retry;
         };
@@ -871,6 +890,27 @@ unsafe fn attempt(
         {
             return Attempt::Declined;
         }
+        // Explicit feedback: evaluate the previous verified automatic edit
+        // against this later user-driven, valid check before deciding any new
+        // correction. This cannot alter readback/layout/cue behavior.
+        if c.valid() {
+            crate::personal_host::observe_check(
+                &feedback_surface,
+                context,
+                word,
+                at_doc_start,
+                c.serial,
+                now_ms(),
+                &crate::personal_host::CheckFlags {
+                    check_valid: true,
+                    user_driven: true,
+                    pasted: false,
+                    lng_injected: false,
+                    sensitive_surface: false,
+                    command_or_code: false,
+                },
+            );
+        }
         let prior = session_prior();
         let Some(corrected) = corrected_word(context, word, dir, prior) else {
             observe(context, word);
@@ -913,6 +953,16 @@ unsafe fn attempt(
             match native_readback(a, &p, c, start, end, &out) {
                 ReadbackVerdict::Confirmed => {
                     observe(context, &corrected);
+                    crate::personal_host::capture_verified_edit(
+                        &feedback_surface,
+                        context,
+                        word,
+                        &corrected,
+                        dir,
+                        !c.manual,
+                        c.serial,
+                        now_ms(),
+                    );
                     Attempt::TextVerified { manual: c.manual }
                 }
                 // Context abort (serial/focus/foreground changed) is not a
@@ -921,11 +971,13 @@ unsafe fn attempt(
                 ReadbackVerdict::Aborted => {
                     collapse_if_selected(c, start, end);
                     observe(context, word);
+                    crate::personal_host::revoke_feedback();
                     Attempt::Declined
                 }
                 ReadbackVerdict::Mismatch | ReadbackVerdict::Unavailable => {
                     collapse_if_selected(c, start, end);
                     observe(context, word);
+                    crate::personal_host::revoke_feedback();
                     Attempt::TextUnverified
                 }
             }
@@ -948,16 +1000,28 @@ unsafe fn attempt(
             match verdict {
                 ReadbackVerdict::Confirmed => {
                     observe(context, &corrected);
+                    crate::personal_host::capture_verified_edit(
+                        &feedback_surface,
+                        context,
+                        word,
+                        &corrected,
+                        dir,
+                        !c.manual,
+                        c.serial,
+                        now_ms(),
+                    );
                     Attempt::TextVerified { manual: c.manual }
                 }
                 // Stale context during readback: no retry write, no cue, no
                 // quarantine (there is no observed wrong text).
                 ReadbackVerdict::Aborted => {
                     observe(context, word);
+                    crate::personal_host::revoke_feedback();
                     Attempt::Declined
                 }
                 ReadbackVerdict::Mismatch | ReadbackVerdict::Unavailable => {
                     observe(context, word);
+                    crate::personal_host::revoke_feedback();
                     Attempt::TextUnverified
                 }
             }

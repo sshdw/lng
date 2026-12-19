@@ -143,9 +143,10 @@ Additional rules:
   engine is an independent implementation.
 - **Tatoeba CC BY 2.0 FR / CC0:** documented in `THIRD-PARTY-NOTICES.txt`,
   `docs/PROVENANCE.md`, `docs/benchmarks/NOTICE.md`.
-- **Rust crates in `Cargo.lock`:** 15 registry crates, all MIT OR Apache-2.0
-  (unicode-ident additionally Unicode-3.0), verified offline with full texts
-  in `THIRD-PARTY-NOTICES.txt`. No crate ships a NOTICE file.
+- **Rust crates in `Cargo.lock`:** 15 registry crates; 14 are
+  `MIT OR Apache-2.0` and `unicode-ident 1.0.27` is
+  `(MIT OR Apache-2.0) AND Unicode-3.0`. Verified offline with full texts in
+  `THIRD-PARTY-NOTICES.txt`. No crate ships a NOTICE file.
 - **Original LNG material:** v9/v10 engine code, `tools/slang_en.txt`,
   `tools/slang_ru.txt`, authored special/informal benchmarks and docs.
 

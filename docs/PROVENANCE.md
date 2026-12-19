@@ -60,16 +60,19 @@ Committed artifacts in `crates/lng-core/src/data/`:
    (`[А-Яа-яЁё]+`) words of length at most 32.
 3. Lexicon: top 45,000 English / 75,000 Russian train words plus LNG's original
    curated slang lists (Section 3), stored as sorted 64-bit FNV-1a hashes with
-   quantized `log10` word probabilities (`LXL1`).
+   quantized `log10` word probabilities (`LXL1`). Final embedded lexicon totals
+   include slang: 46,041 English entries (45,000 corpus + 1,041 slang
+   additions) and 78,541 Russian entries (75,000 corpus + 3,541 slang
+   additions).
 4. Trigram model: quantized smoothed character-trigram conditional `log10`
    probabilities with shared start/end sentinels (`TRI1`).
 5. Build statistics from `build_stats.txt`:
    - English: 1,634,714 train sentences, 12,624,344 tokens, 74,890 types,
-     46,041 lexicon entries (45,000 corpus + 1,041 slang additions), 19,683
-     trigram bytes.
+     46,041 total lexicon entries including slang (45,000 corpus + 1,041 slang
+     additions), 19,683 trigram bytes.
    - Russian: 996,485 train sentences, 5,697,190 tokens, 147,505 types,
-     78,541 lexicon entries (75,000 corpus + 3,541 slang additions), 39,304
-     trigram bytes.
+     78,541 total lexicon entries including slang (75,000 corpus + 3,541 slang
+     additions), 39,304 trigram bytes.
 6. No sentence text is stored in the embedded tables; they contain only hashes
    and quantized statistics. Attribution/change notice for the derived tables
    is in `THIRD-PARTY-NOTICES.txt`.

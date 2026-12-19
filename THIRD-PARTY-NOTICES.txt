@@ -15,20 +15,6 @@ outbound license for LNG's own original code, data, documentation or assets.
 See docs/PROVENANCE.md for data provenance and docs/research/CLEAN_ROOM.md for
 contribution and review rules.
 
-Attribution and provenance record for third-party components, data and license
-texts used by LNG (version 10.0.0-rc.1). This file is a factual notice record,
-not legal advice, and it is NOT an outbound license for LNG.
-
-Outbound license status (D5)
-----------------------------
-LNG currently has no top-level LICENSE file, and Cargo.toml / the crate
-manifests declare no outbound license. Project-wide outbound licensing remains
-an unresolved owner decision that must be made before stable distribution.
-Nothing in this third-party notices file grants, implies, or selects an
-outbound license for LNG's own original code, data, documentation or assets.
-See docs/PROVENANCE.md for data provenance and docs/research/CLEAN_ROOM.md for
-contribution and review rules.
-
 Switch Please · detector profiles, scoring and development corpus adapted from
 https://github.com/marrakesh/switch-please/tree/64e18f24a8e706cddde22a52a6eaa9445381c914
 
@@ -91,6 +77,9 @@ Changes made by LNG (generator: tools/build_language_tables.py):
   to build the 45,000-word English and 75,000-word Russian frequency
   lexicons, plus LNG's original curated slang entries (1,041 English and 3,541
   Russian entries not already present in the corpus top lists).
+- Final embedded lexicon totals include slang: 46,041 English entries (45,000
+  corpus + 1,041 slang additions) and 78,541 Russian entries (75,000 corpus +
+  3,541 slang additions).
 - The tables store 64-bit FNV-1a hashes of words with quantized log10 word
   probabilities, and quantized smoothed character-trigram conditional log10
   probabilities with shared start/end sentinels. No sentence text is
@@ -126,17 +115,6 @@ v9, not copied from third-party slang dictionaries. A trailing "*" marks a
 common form with a higher prior in tools/build_language_tables.py. Entries
 are compiled into crates/lng-core/src/data/en.lex and ru.lex as described
 above.
-
-Benchmark data and committed output excerpts
---------------------------------------------
-Benchmark suites and committed evaluator outputs under docs/benchmarks/
-include: Tatoeba-derived material from the main suite (CC BY 2.0 FR,
-attribution Tatoeba Association and Tatoeba contributors), original authored
-special/informal fixtures, and original LNG work. See
-docs/benchmarks/NOTICE.md for the attribution and change notice for committed
-output excerpts, and docs/PROVENANCE.md for the full data pipeline, hashes and
-exclusions. The final v9 sealed evaluation is non-blind (see
-docs/benchmarks/evaluation.md and docs/benchmarks/NOTICE.md).
 
 Benchmark data and committed output excerpts
 --------------------------------------------
@@ -200,13 +178,14 @@ Project URLs (from crate Cargo.toml repository fields):
   windows-threading 0.1.0: https://github.com/microsoft/windows-rs
 
 --------------------------------------------------------------------------
-MIT License text (as published in the crate LICENSE-MIT / license-mit files)
+MIT License texts (each block is labeled with the crates it covers)
 --------------------------------------------------------------------------
-The windows-* crates ship the Microsoft MIT license text below (Copyright (c)
-Microsoft Corporation.). The proc-macro2, quote, syn and unicode-ident crates
-ship the same MIT terms as the 23-line text that follows (no copyright line is
-present in their LICENSE-MIT files; their authors are listed in the table
-above).
+MIT License text as published in the `license-mit` file of each windows-*
+crate (windows 0.61.3, windows-collections 0.2.0, windows-core 0.61.2,
+windows-future 0.2.1, windows-implement 0.60.2, windows-interface 0.59.3,
+windows-link 0.1.3, windows-numerics 0.2.0, windows-result 0.3.4,
+windows-strings 0.4.2, windows-threading 0.1.0; identical across the family;
+Copyright (c) Microsoft Corporation.):
 
     MIT License
 
@@ -230,8 +209,10 @@ above).
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
-The MIT text published by proc-macro2 1.0.107, quote 1.0.47, syn 2.0.119 and
-unicode-ident 1.0.27 (identical across those four crates):
+MIT License text as published in the `LICENSE-MIT` file of proc-macro2
+1.0.107, quote 1.0.47, syn 2.0.119 and unicode-ident 1.0.27 (identical across
+those four crates; no copyright line is present in those files; authors are
+listed in the table above):
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

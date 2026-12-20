@@ -149,10 +149,12 @@ jobs:
           $output = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed' }
           $actual = ($output | Out-String).Trim()
-          if ($actual -cne $env:EXPECTED_SHA) {
-            throw "Checked out commit $actual does not match expected $($env:EXPECTED_SHA)"
+          $expectedSha = ([string]$env:EXPECTED_SHA).Trim()
+          if ($actual -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') { throw "Invalid checked out commit SHA: '$actual'" }
+          if ($actual -cne $expectedSha) {
+            throw "Checked out commit $actual does not match expected $expectedSha"
           }
-          "commit=$actual" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "commit=$actual`n", [Text.UTF8Encoding]::new($false))
           Write-Host "Checked out expected commit $actual"
       - name: Select stable Rust
         run: rustup default stable-x86_64-pc-windows-msvc
@@ -176,7 +178,7 @@ jobs:
           if ($checksumLines.Count -ne 1) { throw "Expected one checksum line from package.ps1, found $($checksumLines.Count)" }
           $zipSha256 = $checksumLines[0].Substring(0, 64)
           if ($zipSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw "Invalid zip SHA-256 output: '$zipSha256'" }
-          "zip_sha256=$zipSha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "zip_sha256=$zipSha256`n", [Text.UTF8Encoding]::new($false))
           Write-Host "Packaged zip SHA-256: $zipSha256"
       - name: Verify packaged archive and source commit
         shell: pwsh
@@ -184,11 +186,17 @@ jobs:
           EXPECTED_SHA: ${{ steps.source.outputs.commit }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $expectedSha = ([string]$env:EXPECTED_SHA).Trim()
+          $expectedVersion = ([string]$env:EXPECTED_VERSION).Trim()
+          if ($expectedSha -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') {
+            throw "Missing or invalid expected commit SHA: '$expectedSha'"
+          }
+          if ([string]::IsNullOrWhiteSpace($expectedVersion)) { throw 'Missing EXPECTED_VERSION' }
           $zips = @(Get-ChildItem -LiteralPath target/dist -Filter '*.zip' -File)
           if ($zips.Count -ne 1) { throw "Expected exactly one zip in target/dist, found $($zips.Count)" }
           $zipPath = $zips[0].FullName
           $shaPath = "$zipPath.sha256"
-          pwsh -NoProfile -File ./scripts/verify_package.ps1 -ZipPath $zipPath -ShaPath $shaPath -ExpectedCommit $env:EXPECTED_SHA -ExpectedVersion $env:EXPECTED_VERSION -RepoRoot .
+          pwsh -NoProfile -File ./scripts/verify_package.ps1 -ZipPath $zipPath -ShaPath $shaPath -ExpectedCommit $expectedSha -ExpectedVersion $expectedVersion -RepoRoot .
           if ($LASTEXITCODE -ne 0) { throw "verify_package.ps1 failed with exit code $LASTEXITCODE" }
       - name: Upload Windows release candidate artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -222,11 +230,19 @@ jobs:
           $output = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed' }
           $actual = ($output | Out-String).Trim()
-          if ($actual -cne $env.TESTED_SHA) {
-            throw "Checked out commit $actual does not match tested artifact commit $($env.TESTED_SHA)"
+          $testedSha = ([string]$env:TESTED_SHA).Trim()
+          $expectedSha = ([string]$env:EXPECTED_SHA).Trim()
+          if ($testedSha -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') {
+            throw "Missing or invalid tested commit SHA from windows-x64 job: '$testedSha'"
           }
-          if ($actual -cne $env.EXPECTED_SHA) {
-            throw "Checked out commit $actual does not match workflow target commit $($env.EXPECTED_SHA)"
+          if ($expectedSha -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') {
+            throw "Missing or invalid workflow target commit SHA: '$expectedSha'"
+          }
+          if ($actual -cne $testedSha) {
+            throw "Checked out commit $actual does not match tested artifact commit $testedSha"
+          }
+          if ($actual -cne $expectedSha) {
+            throw "Checked out commit $actual does not match workflow target commit $expectedSha"
           }
           Write-Host "Checked out tested commit $actual"
       - name: Download Windows release candidate artifact
@@ -241,6 +257,16 @@ jobs:
           EXPECTED_ZIP_SHA256: ${{ needs.windows-x64.outputs.zip_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $expectedSha = ([string]$env:EXPECTED_SHA).Trim()
+          $expectedVersion = ([string]$env:EXPECTED_VERSION).Trim()
+          $expectedZipSha256 = ([string]$env:EXPECTED_ZIP_SHA256).Trim()
+          if ($expectedSha -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') {
+            throw "Missing or invalid tested commit SHA from windows-x64 job: '$expectedSha'"
+          }
+          if ([string]::IsNullOrWhiteSpace($expectedVersion)) { throw 'Missing EXPECTED_VERSION' }
+          if ($expectedZipSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw "Missing or invalid tested zip SHA-256 from windows-x64 job: '$expectedZipSha256'"
+          }
           $zips = @(Get-ChildItem -LiteralPath downloaded-artifact -Filter '*.zip' -File)
           if ($zips.Count -ne 1) { throw "Expected exactly one zip in downloaded-artifact, found $($zips.Count)" }
           $zipPath = $zips[0].FullName
@@ -248,20 +274,17 @@ jobs:
           if (-not (Test-Path -LiteralPath $shaPath -PathType Leaf)) { throw "Missing external checksum $shaPath" }
           $sourceCommitPath = Join-Path $zips[0].DirectoryName 'SOURCE-COMMIT.txt'
           if (-not (Test-Path -LiteralPath $sourceCommitPath -PathType Leaf)) { throw "Missing $sourceCommitPath" }
-          if ($env:EXPECTED_ZIP_SHA256 -cnotmatch '\A[0-9a-f]{64}\z') {
-            throw "Missing or invalid tested zip SHA-256 from windows-x64 job: '$($env:EXPECTED_ZIP_SHA256)'"
-          }
           $actualZipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualZipHash -cne $env:EXPECTED_ZIP_SHA256) {
-            throw "Downloaded archive SHA-256 $actualZipHash does not match tested zip SHA-256 $($env:EXPECTED_ZIP_SHA256)"
+          if ($actualZipHash -cne $expectedZipSha256) {
+            throw "Downloaded archive SHA-256 $actualZipHash does not match tested zip SHA-256 $expectedZipSha256"
           }
-          pwsh -NoProfile -File ./scripts/verify_package.ps1 -ZipPath $zipPath -ShaPath $shaPath -ExpectedCommit $env:EXPECTED_SHA -ExpectedVersion $env:EXPECTED_VERSION -RepoRoot .
+          pwsh -NoProfile -File ./scripts/verify_package.ps1 -ZipPath $zipPath -ShaPath $shaPath -ExpectedCommit $expectedSha -ExpectedVersion $expectedVersion -RepoRoot .
           if ($LASTEXITCODE -ne 0) { throw "verify_package.ps1 failed with exit code $LASTEXITCODE" }
           $lines = [IO.File]::ReadAllLines($sourceCommitPath, [Text.Encoding]::ASCII)
           $commitLines = @($lines | Where-Object { $_ -like 'commit=*' })
           if ($commitLines.Count -ne 1) { throw "SOURCE-COMMIT.txt must contain exactly one commit= line" }
           $actualCommit = $commitLines[0].Substring('commit='.Length)
-          if ($actualCommit -cne $env:EXPECTED_SHA) {
-            throw "SOURCE-COMMIT.txt commit $actualCommit does not match tested SHA $($env:EXPECTED_SHA)"
+          if ($actualCommit -cne $expectedSha) {
+            throw "SOURCE-COMMIT.txt commit $actualCommit does not match tested SHA $expectedSha"
           }
           Write-Host "Downloaded artifact verified for commit $actualCommit"

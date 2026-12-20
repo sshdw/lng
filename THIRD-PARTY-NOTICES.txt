@@ -1,6 +1,20 @@
 LNG third-party notices
 =======================
 
+Attribution and provenance record for third-party components, data and license
+texts used by LNG (version 10.0.0-rc.1). This file is a factual notice record,
+not legal advice, and it is NOT an outbound license for LNG.
+
+Outbound license status (D5)
+----------------------------
+LNG currently has no top-level LICENSE file, and Cargo.toml / the crate
+manifests declare no outbound license. Project-wide outbound licensing remains
+an unresolved owner decision that must be made before stable distribution.
+Nothing in this third-party notices file grants, implies, or selects an
+outbound license for LNG's own original code, data, documentation or assets.
+See docs/PROVENANCE.md for data provenance and docs/research/CLEAN_ROOM.md for
+contribution and review rules.
+
 Switch Please · detector profiles, scoring and development corpus adapted from
 https://github.com/marrakesh/switch-please/tree/64e18f24a8e706cddde22a52a6eaa9445381c914
 
@@ -30,13 +44,14 @@ LNG's 8.1 detector profiles, bigram/vowel/suffix scoring and development
 corpus were adapted from Switch Please. The 8.1 baseline implementation is
 preserved in crates/lng-core/src/v81.rs with profiles_v81.rs, eng.bin and
 rus.bin for baseline evaluation and rollback reference; legacy tracked copies
-of the tables and profiles remain under src/correction/. The v9 engine is an
+of the tables and profiles remain under src/correction/. The v9/v10 engine is an
 independent implementation; its research notes are in docs/research/.
 
-Tatoeba sentence data (v9 language tables)
-------------------------------------------
-LNG v9 embeds compact statistical tables derived from Tatoeba sentence
-exports:
+Tatoeba sentence data (v9/v10 language tables)
+----------------------------------------------
+LNG v9/v10 embed compact statistical tables derived from Tatoeba sentence
+exports (v10 rebuilt the lexicon tables by adding original curated slang
+vocabulary only; raw source exports and trigram tables are unchanged from v9):
   crates/lng-core/src/data/en.lex
   crates/lng-core/src/data/ru.lex
   crates/lng-core/src/data/en.tri
@@ -61,13 +76,26 @@ Changes made by LNG (generator: tools/build_language_tables.py):
   excluded from the embedded tables.
 - Text was lowercased and tokenized into English/Russian words (length <= 32)
   to build the 45,000-word English and 75,000-word Russian frequency
-  lexicons, plus LNG's original curated slang entries (1,041 English and 3,541
-  Russian entries not already present in the corpus top lists).
+  lexicons, plus LNG's original curated slang entries (1,076 English and 3,658
+  Russian entries not already present in the corpus top lists; v10 adds 35
+  English and 117 Russian absent-from-corpus entries to the v9 counts of 1,041
+  and 3,541).
+- Final embedded lexicon totals include slang: 46,076 English entries (45,000
+  corpus + 1,076 slang additions) and 78,658 Russian entries (75,000 corpus +
+  3,658 slang additions).
 - The tables store 64-bit FNV-1a hashes of words with quantized log10 word
   probabilities, and quantized smoothed character-trigram conditional log10
   probabilities with shared start/end sentinels. No sentence text is
   redistributed.
 - Build statistics are recorded in crates/lng-core/src/data/build_stats.txt.
+- v10 derived artifact SHA-256 (2026-12-19):
+  en.lex 891cbb81378652338a41b01e6d174467828f94328e31adabb19eea93728b7a96
+  ru.lex 985658a18df8d0b6537f6702e92632b5fb3c95b291a48df97f1b07b7444ac3c2
+  en.tri 96d94632105d2cdc5f8e0c2aeb72fbc695c416a8dad2d4fe42d4c722468d7343 (unchanged)
+  ru.tri 0784a921de2fff172e03ccca99016d2c642322d233855df2b7a3813245218824 (unchanged)
+  build_stats.txt 28899515dd4d2f38b847e2621b85fa6d80eee75b25102dab09dc76207016c6d0
+  The raw source hashes below are unchanged; no new Tatoeba source data was
+  used for the v10 table rebuild.
 
 Source file SHA-256 (decompressed TSV):
   English: 39080818f25ad6d79294348dc7e62ab37d385daab3d953579d7fd417f3dad7a9
@@ -93,27 +121,419 @@ Russian c6dd1bd81d48d56e1a832e5d435273e1f9246289f9ced0d4196fa866dcae3b9c).
 
 Curated slang lists
 -------------------
-tools/slang_en.txt and tools/slang_ru.txt are original LNG work created for
-v9, not copied from third-party slang dictionaries. A trailing "*" marks a
-common form with a higher prior in tools/build_language_tables.py. Entries
-are compiled into crates/lng-core/src/data/en.lex and ru.lex as described
-above.
+tools/slang_en.txt (15,750 bytes, 2,218 lines including comments and blank
+lines; SHA-256 b86b3c1a80e983a8b5668b8a5eac7cb855ba59c30e6e16c4086ff507952b575a)
+and tools/slang_ru.txt (74,241 bytes, 4,969 lines including comments and blank
+lines; SHA-256 b0c1c116fff4b52da48956867c37e577f7c54a34f9a7486e6269877ddf8e53b5)
+are original LNG work: the v9 base lists made for LNG, not copied from
+third-party slang dictionaries, plus 176 original v10 curated entries (+55
+English / +121 Russian token lines, plus 2 comment lines plus a blank separator per file). The v10
+additions include short forms чд*, бл*, эт* and contemporary slang, gaming,
+internet and developer loanwords; 35 English and 117 Russian additions were
+absent from the corpus top lists and were compiled into en.lex/ru.lex. The
+v10 entries are original LNG authorship based only on public usage
+observations (behavioral research recorded in docs/research/REFERENCES.md). No
+definitions were copied, no third-party dictionary or CC BY-SA vocabulary list
+was ingested, and no sealed/evaluation/holdout rows were used. A trailing "*"
+marks a common form with a higher prior in tools/build_language_tables.py.
+Entries are compiled into crates/lng-core/src/data/en.lex and ru.lex as
+described above.
+
+Benchmark data and committed output excerpts
+--------------------------------------------
+Benchmark suites and committed evaluator outputs under docs/benchmarks/
+include: Tatoeba-derived material from the main suite (CC BY 2.0 FR,
+attribution Tatoeba Association and Tatoeba contributors), original authored
+special/informal fixtures, and original LNG work. See
+docs/benchmarks/NOTICE.md for the attribution and change notice for committed
+output excerpts, and docs/PROVENANCE.md for the full data pipeline, hashes and
+exclusions. The final v9 sealed evaluation is non-blind (see
+docs/benchmarks/evaluation.md and docs/benchmarks/NOTICE.md). v10 public
+acceptance rows (tests/v10_acceptance.tsv) are original authored LNG fixtures.
+The external v10 validation split sealed_v10 (now non-blind development) and
+final holdout final_v10 (evaluated first and only once after code freeze on
+final-v10 code commit 42aed76) are not committed or redistributed;
+docs/benchmarks/v10-evaluation.md reports aggregates only. sealed_v10 was built
+from fresh Tatoeba CC BY 2.0 FR exports (attribution Tatoeba Association and
+Tatoeba contributors), Project Gutenberg public-domain English texts, 600
+Russian Wikipedia articles used only for internal evaluation under CC BY-SA
+4.0 (not redistributed), public slang research terms, and authored fixtures;
+final_v10 was built from strict-disjoint novel/rare/archaic sources with seed
+20261220; see docs/PROVENANCE.md and docs/benchmarks/v10-evaluation.md.
 
 Rust dependencies (Windows build)
 ---------------------------------
 The Windows executable and plugin are built from the Rust dependencies pinned
-in Cargo.lock. The Microsoft Windows crate family is licensed under
-MIT OR Apache-2.0:
-  windows 0.61.3, windows-collections 0.2.0, windows-core 0.61.2,
-  windows-future 0.2.1, windows-implement 0.60.2, windows-interface 0.59.3,
-  windows-link 0.1.3, windows-numerics 0.2.0, windows-result 0.3.4,
-  windows-strings 0.4.2, windows-threading 0.1.0
-(https://github.com/microsoft/windows-rs).
-Transitive build/runtime crates are licensed under MIT OR Apache-2.0, except
-unicode-ident 1.0.27 which is (MIT OR Apache-2.0) AND Unicode-3.0:
-  proc-macro2 1.0.107, quote 1.0.47, syn 2.0.119, unicode-ident 1.0.27.
-See the respective crates for the full license texts. The portable lng-core
-crate has no third-party Rust dependencies.
+in Cargo.lock. Workspace members lng 10.0.0-rc.1 and lng-core 10.0.0-rc.1 are
+first-party LNG crates, not third-party components; the portable lng-core crate
+has no third-party Rust dependencies.
+
+The 15 registry crates pinned in Cargo.lock were verified offline on 2026-12-19
+against local cargo registry sources: each crate's Cargo.toml license metadata
+and bundled license files were read, and each .crate archive SHA-256 matched
+its Cargo.lock checksum. None of these crates ships a NOTICE file. Full license
+texts are reproduced below.
+
+Per-crate attribution and license mapping (all crates pinned in Cargo.lock):
+
+Crate / version           | SPDX license (Cargo.toml)           | Copyright / author attribution
+------------------------- | ----------------------------------- | ------------------------------------------
+proc-macro2 1.0.107       | MIT OR Apache-2.0                   | David Tolnay <dtolnay@gmail.com>, Alex Crichton <alex@alexcrichton.com>
+quote 1.0.47              | MIT OR Apache-2.0                   | David Tolnay <dtolnay@gmail.com>
+syn 2.0.119               | MIT OR Apache-2.0                   | David Tolnay <dtolnay@gmail.com>
+unicode-ident 1.0.27      | (MIT OR Apache-2.0) AND Unicode-3.0 | David Tolnay <dtolnay@gmail.com>
+windows 0.61.3            | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+windows-collections 0.2.0 | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+windows-core 0.61.2       | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+windows-future 0.2.1      | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+windows-implement 0.60.2  | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+windows-interface 0.59.3  | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+windows-link 0.1.3        | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+windows-numerics 0.2.0    | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+windows-result 0.3.4      | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+windows-strings 0.4.2     | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+windows-threading 0.1.0   | MIT OR Apache-2.0                   | Copyright (c) Microsoft Corporation.
+
+Project URLs (from crate Cargo.toml repository fields):
+  proc-macro2 1.0.107: https://github.com/dtolnay/proc-macro2
+  quote 1.0.47: https://github.com/dtolnay/quote
+  syn 2.0.119: https://github.com/dtolnay/syn
+  unicode-ident 1.0.27: https://github.com/dtolnay/unicode-ident
+  windows 0.61.3: https://github.com/microsoft/windows-rs
+  windows-collections 0.2.0: https://github.com/microsoft/windows-rs
+  windows-core 0.61.2: https://github.com/microsoft/windows-rs
+  windows-future 0.2.1: https://github.com/microsoft/windows-rs
+  windows-implement 0.60.2: https://github.com/microsoft/windows-rs
+  windows-interface 0.59.3: https://github.com/microsoft/windows-rs
+  windows-link 0.1.3: https://github.com/microsoft/windows-rs
+  windows-numerics 0.2.0: https://github.com/microsoft/windows-rs
+  windows-result 0.3.4: https://github.com/microsoft/windows-rs
+  windows-strings 0.4.2: https://github.com/microsoft/windows-rs
+  windows-threading 0.1.0: https://github.com/microsoft/windows-rs
+
+--------------------------------------------------------------------------
+MIT License texts (each block is labeled with the crates it covers)
+--------------------------------------------------------------------------
+MIT License text as published in the `license-mit` file of each windows-*
+crate (windows 0.61.3, windows-collections 0.2.0, windows-core 0.61.2,
+windows-future 0.2.1, windows-implement 0.60.2, windows-interface 0.59.3,
+windows-link 0.1.3, windows-numerics 0.2.0, windows-result 0.3.4,
+windows-strings 0.4.2, windows-threading 0.1.0; identical across the family;
+Copyright (c) Microsoft Corporation.):
+
+    MIT License
+
+    Copyright (c) Microsoft Corporation.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE
+
+MIT License text as published in the `LICENSE-MIT` file of proc-macro2
+1.0.107, quote 1.0.47, syn 2.0.119 and unicode-ident 1.0.27 (identical across
+those four crates; no copyright line is present in those files; authors are
+listed in the table above):
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+The MIT license for Switch Please (Copyright (c) 2026 Oleksii Ozerov) is
+reproduced in full in the Switch Please section above.
+
+--------------------------------------------------------------------------
+Apache License, Version 2.0
+--------------------------------------------------------------------------
+The windows-* crates ship the full Apache-2.0 text below, including the
+APPENDIX with the Microsoft Corporation copyright line. proc-macro2, quote, syn
+and unicode-ident ship the identical Apache-2.0 terms without the APPENDIX
+(their LICENSE-APACHE files end at "END OF TERMS AND CONDITIONS").
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright (c) Microsoft Corporation.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+--------------------------------------------------------------------------
+Unicode License V3 (unicode-ident 1.0.27 under its Unicode-3.0 option)
+--------------------------------------------------------------------------
+unicode-ident 1.0.27 is licensed under (MIT OR Apache-2.0) AND Unicode-3.0.
+The Unicode-3.0 text below is reproduced from its LICENSE-UNICODE file.
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2023 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+--------------------------------------------------------------------------
+End of Rust dependency license texts
+--------------------------------------------------------------------------
 
 Build and research tools
 ------------------------
@@ -127,5 +547,5 @@ tools/render_preview/** is an internal offline preview harness: it compiles this
 repository's own src/glass.rs and src/backdrop.rs (and extracts the repository's
 own v8.1 src/glass.rs from git history for comparison) against a minimal stub
 of Windows API imports, using Python 3 standard library only. It adds no
-third-party code, data or assets. The generated PNGs in v9-evidence/ are
-synthetic offline renders, not Windows desktop captures.
+third-party code, data or assets. The generated PNGs in v9-evidence/ and
+v10-evidence/ are synthetic offline renders, not Windows desktop captures.

@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW,
     LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-    HCURSOR, HICON, HMENU, ICONINFO, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR,
+    HCURSOR, HICON, HMENU, ICONINFO, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, WNDCLASSW, WNDCLASS_STYLES,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
@@ -58,6 +58,8 @@ const CMD_COLOR_LAST: usize = CMD_COLOR + 3;
 const CMD_AUTO: usize = 14;
 const CMD_PRACTICE: usize = 15;
 const CMD_GLASS: usize = 16;
+const CMD_PERSONAL: usize = 17;
+const CMD_RESET_PERSONAL: usize = 18;
 const LIGHT_PILL: (u8, u8, u8) = (0xF4, 0xF4, 0xF5);
 
 pub static TRAY_HWND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -90,6 +92,17 @@ unsafe extern "system" {
         lpname: *const u16,
     ) -> *mut c_void;
 }
+
+// Session-lock/unlock broadcasts require registering the top-level tray
+// window with WTS. Declared directly so no Cargo feature changes are needed.
+#[link(name = "wtsapi32")]
+unsafe extern "system" {
+    fn WTSRegisterSessionNotification(hwnd: HWND, flags: u32) -> BOOL;
+    fn WTSUnRegisterSessionNotification(hwnd: HWND) -> BOOL;
+}
+
+/// `NOTIFY_FOR_THIS_SESSION`.
+const NOTIFY_FOR_THIS_SESSION: u32 = 0;
 
 pub unsafe fn create_mutex() -> MutexStatus {
     unsafe {
@@ -129,6 +142,9 @@ pub unsafe fn create_tray_window(instance: HINSTANCE) -> Option<HWND> {
             None,
         )
         .ok()?;
+        // Best-effort: WM_WTSSESSION_CHANGE is only delivered after a
+        // successful registration; WM_POWERBROADCAST is broadcast regardless.
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         TRAY_HWND.store(hwnd.0, Ordering::Release);
         Some(hwnd)
     }
@@ -140,6 +156,7 @@ pub unsafe fn abandon_tray_window(hwnd: HWND) {
             return;
         }
         TRAY_HWND.store(std::ptr::null_mut(), Ordering::Release);
+        let _ = WTSUnRegisterSessionNotification(hwnd);
         let _ = DestroyWindow(hwnd);
     }
 }
@@ -247,6 +264,14 @@ unsafe extern "system" fn tray_wnd_proc(
             present::on_display_change();
             return LRESULT(0);
         }
+        if msg == present::WM_POWERBROADCAST_RAW {
+            present::on_power_session_change(msg, wparam.0);
+            return LRESULT(1);
+        }
+        if msg == present::WM_WTSSESSION_CHANGE_RAW {
+            present::on_power_session_change(msg, wparam.0);
+            return LRESULT(0);
+        }
         if msg == WM_TRAYICON {
             let event = (lparam.0 as u32) & 0xFFFF;
             if event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_CONTEXTMENU {
@@ -320,8 +345,17 @@ unsafe fn open_menu(session: *mut Session, x: i32, y: i32) {
                 let current = crate::glass::preference(crate::glass::AUTO);
                 if crate::glass::save(crate::glass::AUTO,u32::from(current!=1)) {
                     crate::auto_edit::enable(current!=1);
+                    crate::personal_host::refresh();
+                    present::clear_edit_cue();
                 }
             }
+            CMD_PERSONAL => {
+                if crate::glass::preference(crate::glass::AUTO) == 1 {
+                    let enabled = crate::personal_host::learning_enabled_preference();
+                    let _ = crate::personal_host::set_learning_enabled(!enabled);
+                }
+            }
+            CMD_RESET_PERSONAL => crate::personal_host::reset_learning(),
             CMD_GLASS => {
                 let disabled = crate::glass::preference(crate::glass::FLAT)==1;
                 if crate::glass::save(crate::glass::FLAT,u32::from(!disabled)) {
@@ -339,12 +373,19 @@ unsafe fn fill_menu(menu: HMENU) -> bool {
     unsafe {
         let selected=crate::glass::preference(crate::glass::PALETTE);
         let flags=|checked| if checked {MF_STRING | MF_CHECKED} else {MF_STRING};
+        let personal_flags = if crate::glass::preference(crate::glass::AUTO) != 1 {
+            MF_STRING | MF_GRAYED
+        } else {
+            flags(crate::personal_host::learning_effective())
+        };
         for (index,name) in [w!("Glacier"),w!("Jade"),w!("Iris"),w!("Windows accent")].into_iter().enumerate(){
             if AppendMenuW(menu,flags(selected==index as u32),CMD_COLOR+index,name).is_err(){return false}
         }
         if AppendMenuW(menu,flags(crate::glass::preference(crate::glass::FLAT)!=1),CMD_GLASS,w!("Glass refraction")).is_err()
             || AppendMenuW(menu,MF_SEPARATOR,0,PCWSTR::null()).is_err()
             || AppendMenuW(menu,flags(crate::glass::preference(crate::glass::AUTO)==1),CMD_AUTO,w!("Auto-correct EN ↔ RU across apps")).is_err()
+            || AppendMenuW(menu,personal_flags,CMD_PERSONAL,w!("Learn my corrections locally")).is_err()
+            || AppendMenuW(menu,MF_STRING,CMD_RESET_PERSONAL,w!("Reset learned corrections")).is_err()
             || AppendMenuW(menu,MF_STRING,CMD_PRACTICE,w!("Typing test…")).is_err()
             || AppendMenuW(menu,MF_SEPARATOR,0,PCWSTR::null()).is_err(){return false}
         let run_flags = if autostart_checked() {
@@ -435,6 +476,7 @@ unsafe fn shutdown(session: *mut Session) {
         if !tray.is_invalid() {
             TRAY_HWND.store(std::ptr::null_mut(), Ordering::Release);
             (*session).tray = HWND::default();
+            let _ = WTSUnRegisterSessionNotification(tray);
             let _ = SetWindowLongPtrW(tray, GWLP_USERDATA, 0);
             let _ = DestroyWindow(tray);
         }

@@ -2,18 +2,21 @@
 """Render honest offline Liquid Glass before/after previews on Linux.
 
 Compiles the repository's real `src/glass.rs` and `src/backdrop.rs` against a
-tiny stub for the Windows APIs they mention, plus v8.1's `src/glass.rs`
-extracted from a git revision (default `main`). No Windows desktop capture or
-DirectWrite rendering is involved: backgrounds and text are synthetic.
+tiny stub for the Windows APIs they mention, plus baseline `src/glass.rs`
+revisions extracted from pinned git refs: v8.1 (default `--before-ref v8.1`)
+and v9 (default `--v9-ref v9.0.1`). No Windows desktop capture or DirectWrite
+rendering is involved: backgrounds and text are synthetic.
 
 Usage:
     python3 tools/render_preview/render_preview.py
-    python3 tools/render_preview/render_preview.py --out v9-evidence --before-ref main
+    python3 tools/render_preview/render_preview.py --out v10-evidence
+    python3 tools/render_preview/render_preview.py --before-ref v8.1 --v9-ref v9.0.1
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import struct
@@ -25,6 +28,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = Path(__file__).resolve().parent
+# Pinned baseline refs: `main` tracks v9 HEAD, so it cannot serve as the v8.1
+# baseline. Explicit tags keep v8.1-vs-current and v9-vs-current non-zero.
+DEFAULT_BEFORE_REF = "v8.1"
+DEFAULT_V9_REF = "v9.0.1"
 
 BG = (20, 22, 28)
 TITLE = (250, 252, 255)
@@ -336,19 +343,40 @@ def render_board(
     return width, height
 
 
-def run_harness(repo: Path, before_ref: str, panel_dir: Path, work_dir: Path):
+def resolve_commit(repo: Path, ref: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def show_glass(repo: Path, commit: str) -> bytes:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{commit}:src/glass.rs"],
+        check=True,
+        capture_output=True,
+    )
+    if not proc.stdout:
+        raise SystemExit(f"empty src/glass.rs at {commit}")
+    return proc.stdout
+
+
+def run_harness(repo: Path, before_ref: str, v9_ref: str, panel_dir: Path, work_dir: Path):
+    before_commit = resolve_commit(repo, before_ref)
+    v9_commit = resolve_commit(repo, v9_ref)
+    if before_commit == v9_commit:
+        raise SystemExit("baseline and v9 refs resolve to the same commit")
     stub_src = TOOL / "stub-windows"
     shutil.copytree(stub_src, work_dir / "stub-windows")
     (work_dir / "src").mkdir()
     shutil.copy2(TOOL / "driver_lib.rs", work_dir / "src" / "lib.rs")
     shutil.copy2(repo / "src" / "glass.rs", work_dir / "src" / "glass.rs")
     shutil.copy2(repo / "src" / "backdrop.rs", work_dir / "src" / "backdrop.rs")
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{before_ref}:src/glass.rs"],
-        check=True,
-        capture_output=True,
-    )
-    (work_dir / "src" / "v81_glass.rs").write_bytes(proc.stdout)
+    (work_dir / "src" / "v81_glass.rs").write_bytes(show_glass(repo, before_commit))
+    (work_dir / "src" / "v9_glass.rs").write_bytes(show_glass(repo, v9_commit))
     (work_dir / "Cargo.toml").write_text(
         """[package]
 name = "lng-preview"
@@ -376,14 +404,82 @@ windows = { path = "stub-windows" }
     sys.stderr.write(result.stderr)
     if result.returncode != 0:
         raise SystemExit(f"preview harness failed with exit code {result.returncode}")
-    return (panel_dir / "measurements.txt").read_text()
+    text = (panel_dir / "measurements.txt").read_text()
+    text = (
+        f"baseline_ref={before_ref} baseline_commit={before_commit}\n"
+        f"v9_ref={v9_ref} v9_commit={v9_commit}\n" + text
+    )
+    return text
+
+
+def parse_measurements(text: str):
+    values = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or "=" not in line:
+            continue
+        key, rest = line.split("=", 1)
+        values[key.strip()] = rest.strip()
+    return values
+
+
+def first_int(values, key: str) -> int:
+    if key not in values:
+        raise SystemExit(f"missing measurement {key}")
+    try:
+        return int(values[key].split()[0])
+    except (ValueError, IndexError) as exc:
+        raise SystemExit(f"malformed measurement {key}: {values[key]!r}") from exc
+
+
+def validate_measurements(text: str):
+    values = parse_measurements(text)
+    positive = [
+        "refraction_diff_pixels_dark",
+        "refraction_diff_pixels_light",
+        "v81_vs_v10_diff_pixels_dark",
+        "v81_vs_v10_diff_pixels_light",
+        "v9_vs_v10_diff_pixels_dark",
+        "v9_vs_v10_diff_pixels_light",
+        "fresh_vs_expired_diff_pixels",
+        "stale_vs_live_changed_bg_diff_pixels",
+    ]
+    for name in ("colorful", "patterned"):
+        for tone in ("dark", "light"):
+            positive.extend(
+                [
+                    f"{name}_refraction_diff_pixels_{tone}",
+                    f"{name}_v9_vs_v10_diff_pixels_{tone}",
+                    f"{name}_v81_vs_v10_diff_pixels_{tone}",
+                ]
+            )
+    for key in positive:
+        if first_int(values, key) <= 0:
+            raise SystemExit(f"{key} must be non-zero (baseline/optics regression)")
+    if first_int(values, "expired_fallback_vs_live_changed_bg_diff_pixels") != 0:
+        raise SystemExit("TTL fallback must be byte-identical to live material")
+    if first_int(values, "deterministic_mismatches") != 0:
+        raise SystemExit("non-deterministic render detected")
+    if first_int(values, "deterministic_panels_checked") < 12:
+        raise SystemExit("too few deterministic render checks")
+    if first_int(values, "frame_ttl_ms") != 480:
+        raise SystemExit("unexpected frame TTL")
+    for dpi, factor in [(96, 2), (120, 2), (144, 2), (168, 1), (192, 1)]:
+        if first_int(values, f"supersample_dpi_{dpi}") != factor:
+            raise SystemExit(f"unexpected sample factor at {dpi} dpi")
+    if first_int(values, "preview_render_mean_us") <= 0:
+        raise SystemExit("missing render timing")
+    if first_int(values, "frame_map_bytes") <= 0 or first_int(values, "window_dib_bytes") <= 0:
+        raise SystemExit("missing memory-bound measurements")
+    return values
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, default=ROOT)
-    parser.add_argument("--out", type=Path, default=ROOT / "v9-evidence")
-    parser.add_argument("--before-ref", default="main")
+    parser.add_argument("--out", type=Path, default=ROOT / "v10-evidence")
+    parser.add_argument("--before-ref", default=DEFAULT_BEFORE_REF)
+    parser.add_argument("--v9-ref", default=DEFAULT_V9_REF)
     parser.add_argument("--keep-work", type=Path, default=None)
     args = parser.parse_args()
 
@@ -397,20 +493,35 @@ def main():
         wd.mkdir(parents=True)
         panel_dir = wd / "panels"
         panel_dir.mkdir()
-        measurements = run_harness(args.repo, args.before_ref, panel_dir, wd)
+        measurements = run_harness(args.repo, args.before_ref, args.v9_ref, panel_dir, wd)
         panels = read_panels(panel_dir)
+        validate_measurements(measurements)
         created = build_boards(args.out, panels)
     else:
         with tempfile.TemporaryDirectory(prefix="lng-preview-") as tmp:
             wd = Path(tmp)
             panel_dir = wd / "panels"
             panel_dir.mkdir()
-            measurements = run_harness(args.repo, args.before_ref, panel_dir, wd)
+            measurements = run_harness(args.repo, args.before_ref, args.v9_ref, panel_dir, wd)
             panels = read_panels(panel_dir)
+            validate_measurements(measurements)
             created = build_boards(args.out, panels)
+    # Deterministic PNG output: rebuilding the same boards from the same raw
+    # panels must yield byte-identical PNGs.
+    with tempfile.TemporaryDirectory(prefix="lng-preview-png-") as tmp:
+        again = build_boards(Path(tmp), panels)
+        if len(again) != len(created):
+            raise SystemExit("non-deterministic board count")
+        for (path, _, _), (other, _, _) in zip(created, again):
+            if path.read_bytes() != other.read_bytes():
+                raise SystemExit(f"non-deterministic PNG output for {path.name}")
     print(measurements)
     for path, w, h in created:
-        print(f"wrote {path.relative_to(args.repo) if path.is_relative_to(args.repo) else path}: {w}x{h}, {path.stat().st_size} bytes")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        print(
+            f"wrote {path.relative_to(args.repo) if path.is_relative_to(args.repo) else path}: "
+            f"{w}x{h}, {path.stat().st_size} bytes, sha256={digest}"
+        )
 
 
 def build_boards(out: Path, panels):
@@ -422,81 +533,106 @@ def build_boards(out: Path, panels):
         created.append((path, w, h))
 
     board(
-        "refraction-off-vs-on-v9.png",
-        "LNG V9 - REFRACTION OFF VS ON",
-        "OFFLINE PREVIEW - SYNTHETIC STRIPE - 150% DPI - 2X2 SUPERSAMPLING - SYNTHETIC GLYPHS",
+        "refraction-off-vs-on-v10.png",
+        "LNG V10 - REFRACTION OFF VS ON",
+        "OFFLINE PREVIEW - SYNTHETIC STRIPE - 150% DPI - PRODUCTION SAMPLING - GLYPHS",
         [
             (
                 "DARK SYNTHETIC STRIPE",
                 [
-                    ("REFRACTION OFF (LIVE FALLBACK)", panels["v9_off_dark"]),
-                    ("REFRACTION ON (FRESH BACKDROP)", panels["v9_on_dark"]),
+                    ("REFRACTION OFF (LIVE FALLBACK)", panels["v10_off_dark"]),
+                    ("REFRACTION ON (FRESH BACKDROP)", panels["v10_on_dark"]),
                 ],
             ),
             (
                 "LIGHT SYNTHETIC STRIPE",
                 [
-                    ("REFRACTION OFF (LIVE FALLBACK)", panels["v9_off_light"]),
-                    ("REFRACTION ON (FRESH BACKDROP)", panels["v9_on_light"]),
+                    ("REFRACTION OFF (LIVE FALLBACK)", panels["v10_off_light"]),
+                    ("REFRACTION ON (FRESH BACKDROP)", panels["v10_on_light"]),
                 ],
             ),
         ],
     )
-    board(
-        "refraction-v81-vs-v9-dark.png",
-        "LNG - V8.1 VS V9 GLASS - DARK SYNTHETIC STRIPE",
-        "OFFLINE PREVIEW - REFRACTION ON - 150% DPI - 2X2 SUPERSAMPLING - SYNTHETIC GLYPHS",
-        [
-            (
-                None,
-                [
-                    ("V8.1 GLASS (MAIN)", panels["v81_on_dark"]),
-                    ("V9 GLASS (CURRENT)", panels["v9_on_dark"]),
-                ],
+    for tone, label in [("dark", "DARK"), ("light", "LIGHT")]:
+        board(
+            f"v81-vs-v10-{tone}.png",
+            f"LNG V8.1 VS V10 - {label} SYNTHETIC STRIPE",
+            "OFFLINE PREVIEW - REFRACTION ON - 150% DPI - 2X2 SUPERSAMPLING - SYNTHETIC GLYPHS",
+            [
+                (
+                    None,
+                    [
+                        ("V8.1 GLASS (TAG V8.1)", panels[f"v81_on_{tone}"]),
+                        ("V10 GLASS (CURRENT)", panels[f"v10_on_{tone}"]),
+                    ],
+                )
+            ],
+        )
+        board(
+            f"v9-vs-v10-{tone}.png",
+            f"LNG V9 VS V10 - {label} SYNTHETIC STRIPE",
+            "OFFLINE PREVIEW - REFRACTION ON - 150% DPI - 2X2 SUPERSAMPLING - SYNTHETIC GLYPHS",
+            [
+                (
+                    None,
+                    [
+                        ("V9 GLASS (TAG V9.0.1)", panels[f"v9_on_{tone}"]),
+                        ("V10 GLASS (CURRENT)", panels[f"v10_on_{tone}"]),
+                    ],
+                )
+            ],
+        )
+    for name, title in [
+        ("colorful", "COLORFUL GRADIENT"),
+        ("patterned", "BUSY PATTERNED"),
+    ]:
+        rows = []
+        for tone, label in [("dark", "DARK PALETTE"), ("light", "LIGHT PALETTE")]:
+            rows.append(
+                (
+                    f"{label} OVER {title}",
+                    [
+                        ("LIVE FALLBACK", panels[f"{name}_off_{tone}"]),
+                        ("V9 GLASS", panels[f"{name}_v9_{tone}"]),
+                        ("V10 GLASS", panels[f"{name}_v10_{tone}"]),
+                    ],
+                )
             )
-        ],
-    )
-    board(
-        "refraction-v81-vs-v9-light.png",
-        "LNG - V8.1 VS V9 GLASS - LIGHT SYNTHETIC STRIPE",
-        "OFFLINE PREVIEW - REFRACTION ON - 150% DPI - 2X2 SUPERSAMPLING - SYNTHETIC GLYPHS",
-        [
-            (
-                None,
-                [
-                    ("V8.1 GLASS (MAIN)", panels["v81_on_light"]),
-                    ("V9 GLASS (CURRENT)", panels["v9_on_light"]),
-                ],
-            )
-        ],
-    )
+        board(
+            f"{name}-backdrop-v10.png",
+            f"LNG V10 - {title} SYNTHETIC BACKDROP",
+            "OFFLINE PREVIEW - REFRACTION ON - 150% DPI - 2X2 SUPERSAMPLING - SYNTHETIC GLYPHS",
+            rows,
+        )
 
     dpi_specs = [
-        (96, "dpi_96", "100% DPI - 64 PX HIGH"),
-        (120, "dpi_120", "125% DPI - 80 PX HIGH"),
-        (144, "dpi_144", "150% DPI - 96 PX HIGH"),
-        (192, "dpi_192", "200% DPI - 128 PX HIGH"),
+        (96, "dpi_96", "100% DPI"),
+        (120, "dpi_120", "125% DPI"),
+        (144, "dpi_144", "150% DPI"),
+        (168, "dpi_168", "175% DPI"),
+        (192, "dpi_192", "200% DPI"),
     ]
     native_cells = []
     crop_cells = []
-    for dpi, key, caption in dpi_specs:
+    for dpi, key, label in dpi_specs:
         panel = panels[key]
+        caption = f"{label} - {px(32, dpi)} PX HIGH"
         native_cells.append((caption, panel))
         crop = crop_left_bevel(panel, dpi)
-        crop_cells.append((f"{caption.split(' - ')[0]} - 4X CROP", crop))
+        crop_cells.append((f"{label} - 4X CROP", crop))
     board(
-        "dpi-edges-v9.png",
-        "LNG V9 - DPI EDGE AND ANTIALIASING",
-        "OFFLINE PREVIEW - DARK SYNTHETIC STRIPE - 2X2 SUPERSAMPLING - CROPS 4X NEAREST NEIGHBOR",
+        "dpi-edges-v10.png",
+        "LNG V10 - DPI EDGE AND ANTIALIASING",
+        "OFFLINE PREVIEW - DARK SYNTHETIC STRIPE - PRODUCTION SAMPLING POLICY (2X2 <=150%, 1X >=175%) - CROPS 4X NEAREST NEIGHBOR",
         [
             (None, native_cells),
             ("4X MAGNIFIED CROPS - LEFT ENDPOINT AND BEVEL", crop_cells),
         ],
     )
     board(
-        "fallback-after-ttl.png",
-        "LNG V9 - BACKDROP TTL FALLBACK",
-        "OFFLINE PREVIEW - 150% DPI - TTL 480 MS - EXPIRED FALLBACK IS BYTE-IDENTICAL TO LIVE MATERIAL",
+        "fallback-after-ttl-v10.png",
+        "LNG V10 - BACKDROP TTL FALLBACK",
+        "OFFLINE PREVIEW - 150% DPI - TTL 480 MS - EXPIRED FALLBACK EQUALS LIVE MATERIAL",
         [
             (
                 "CAPTURED BACKGROUND (SYNTHETIC STRIPE)",

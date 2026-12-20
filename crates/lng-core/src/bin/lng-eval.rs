@@ -1,6 +1,6 @@
 //! Dataset evaluator for LNG language correction engines.
 //!
-//! Usage: lng-eval --engine v81|v9 --data file.tsv [--split dev]
+//! Usage: lng-eval --engine v81|v9|v10 --data file.tsv [--split dev]
 //!                  [--fresh-session] [--errors 20]
 //!
 //! TSV columns:
@@ -111,6 +111,19 @@ fn run_engine(engine: &str, row: &Row, session: &mut lng_core::Session) -> Optio
             session.observe(&row.before, observed);
             out
         }
+        "v10" => {
+            let dir = if row.dir == "ToRu" {
+                lng_core::Direction::ToRu
+            } else {
+                lng_core::Direction::ToEn
+            };
+            let decision =
+                lng_core::decide_context(&row.token, dir, &row.before, session.prior());
+            let out = decision.replacement().map(str::to_string);
+            let observed = out.as_deref().unwrap_or(&row.token);
+            session.observe(&row.before, observed);
+            out
+        }
         _ => None,
     }
 }
@@ -188,7 +201,7 @@ fn main() {
     }
     if data.is_empty() {
         eprintln!(
-            "usage: lng-eval --engine v81|v9 --split dev [--fresh-session] [--errors N] file.tsv..."
+            "usage: lng-eval --engine v81|v9|v10 --split dev [--fresh-session] [--errors N] file.tsv..."
         );
         std::process::exit(2);
     }

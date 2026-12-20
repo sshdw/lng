@@ -67,6 +67,327 @@ const UIA_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1000);
 const V_NEG: u8 = 0;
 const V_POS: u8 = 1;
 const V_MAYBE: u8 = 2;
+// Bounded requeue budget for transient provider/identity failures on an
+// event-driven focus/caret/layout job. No timer, sleep, or polling loop is
+// added; each requeue is a fresh UIA resolve with a new start timestamp.
+const MAX_TRANSIENT_RETRIES: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevealPath {
+    // Full classification for a newly focused epoch. SPEC allows the pill to
+    // show on ordinary focus of a password field.
+    OrdinaryFocus,
+    // Same-focus caret move/refinement.
+    Refine,
+    // External layout-change recovery while hidden/hiding.
+    External,
+    // Native caret recovery after dismissal or while hidden/hiding.
+    Recovery,
+}
+
+/// Canonical password representation is always the raw UIA IsPassword value:
+/// `Some(true)` = password, `Some(false)` = explicitly non-password,
+/// `None` = unknown/unsupported. Only an explicit non-password may re-show a
+/// hidden/hiding pill; ordinary initial focus may still show a password pill.
+fn reveal_allowed(
+    path: RevealPath,
+    hidden_or_hiding: bool,
+    explicit_password: Option<bool>,
+    ordinary_focus: bool,
+) -> bool {
+    match path {
+        RevealPath::External => explicit_password == Some(false),
+        RevealPath::OrdinaryFocus => {
+            !hidden_or_hiding || ordinary_focus || explicit_password == Some(false)
+        }
+        RevealPath::Refine | RevealPath::Recovery => {
+            !hidden_or_hiding || explicit_password == Some(false)
+        }
+    }
+}
+
+/// Recovery is a dismissed/hidden re-show path even when the 80 ms hide timer
+/// has not yet run and `present::needs_reveal()` is still false. An armed
+/// recovery therefore counts as hidden for password/unknown gating.
+fn reveal_hidden_gate(path: RevealPath, hidden_or_hiding: bool, recovery_armed: bool) -> bool {
+    hidden_or_hiding || (path == RevealPath::Recovery && recovery_armed)
+}
+
+fn reveal_gate(
+    path: RevealPath,
+    hidden_or_hiding: bool,
+    recovery_armed: bool,
+    explicit_password: Option<bool>,
+    ordinary_focus: bool,
+) -> bool {
+    reveal_allowed(
+        path,
+        reveal_hidden_gate(path, hidden_or_hiding, recovery_armed),
+        explicit_password,
+        ordinary_focus,
+    )
+}
+
+/// Raw UIA IsPassword is already the canonical password boolean; never negate
+/// it at the resolve boundary.
+fn canonical_password_evidence(raw_is_password: Option<bool>) -> Option<bool> {
+    raw_is_password
+}
+
+fn ordinary_focus_after_focus(generation: u64) -> u64 {
+    generation
+}
+
+fn ordinary_focus_after_arm_hide(token: u64, may_observe_same_input: bool) -> u64 {
+    if may_observe_same_input {
+        token
+    } else {
+        0
+    }
+}
+
+fn ordinary_focus_after_consume(token: u64, generation: u64) -> u64 {
+    if token == generation {
+        0
+    } else {
+        token
+    }
+}
+
+fn ordinary_focus_after_revoke(token: u64, old_generation: u64, new_generation: u64) -> u64 {
+    if old_generation != 0 && token == old_generation {
+        new_generation
+    } else {
+        0
+    }
+}
+
+fn external_evidence_allowed(explicit_password: Option<bool>) -> bool {
+    explicit_password == Some(false)
+}
+
+fn external_rect_filter(
+    external: bool,
+    rect: Option<Rect>,
+    explicit_password: Option<bool>,
+) -> Option<Rect> {
+    if external && !external_evidence_allowed(explicit_password) {
+        None
+    } else {
+        rect
+    }
+}
+
+fn external_reveal_anchor(
+    explicit_password: Option<bool>,
+    anchor: Option<(Rect, AnchorSource)>,
+) -> Option<(Rect, AnchorSource)> {
+    if external_evidence_allowed(explicit_password) {
+        anchor
+    } else {
+        None
+    }
+}
+
+fn native_style_password(style: isize) -> Option<bool> {
+    if style == 0 || style & ES_READONLY as isize != 0 {
+        return None;
+    }
+    Some(style & ES_PASSWORD as isize != 0)
+}
+
+fn transient_retry_allowed(
+    stopped: bool,
+    same_generation: bool,
+    same_input: bool,
+    observer_ok: bool,
+    verdict: u8,
+    has_anchor: bool,
+    anchor_required: bool,
+    attempt: u8,
+) -> bool {
+    if stopped || !same_generation || !same_input || !observer_ok {
+        return false;
+    }
+    if attempt >= MAX_TRANSIENT_RETRIES {
+        return false;
+    }
+    match verdict {
+        V_NEG => false,
+        V_MAYBE => true,
+        V_POS => anchor_required && !has_anchor,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UiaEnv {
+    stopped: bool,
+    same_generation: bool,
+    same_input: bool,
+    observer_ok: bool,
+    hidden: bool,
+    has_text_focus: bool,
+    ordinary_focus: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiaDispatch {
+    Ignore,
+    Hide,
+    Retry,
+    RevealExternal {
+        rect: Rect,
+        source: AnchorSource,
+    },
+    RevealRefine {
+        rect: Rect,
+        source: AnchorSource,
+    },
+    ShowFull,
+    FallbackNative,
+}
+
+fn uia_dispatch(pod: &UiaPod, env: UiaEnv) -> UiaDispatch {
+    if env.stopped || !env.same_generation || !env.same_input {
+        return UiaDispatch::Ignore;
+    }
+    if pod.external_focus != 0 {
+        if pod.verdict == V_NEG {
+            return UiaDispatch::Hide;
+        }
+        if !env.observer_ok {
+            return UiaDispatch::Ignore;
+        }
+        if pod.verdict == V_MAYBE {
+            return if transient_retry_allowed(
+                env.stopped,
+                env.same_generation,
+                env.same_input,
+                env.observer_ok,
+                pod.verdict,
+                pod.has_rect == 1,
+                true,
+                pod.attempt,
+            ) {
+                UiaDispatch::Retry
+            } else {
+                UiaDispatch::Ignore
+            };
+        }
+        let current_input = hwnd_from(pod.input);
+        let external_input = hwnd_from(pod.external_focus);
+        if pod.verdict != V_POS
+            || !external_reveal_allowed(
+                Some(current_input),
+                external_input,
+                pod.explicit_password,
+            )
+            || !(!env.has_text_focus || env.hidden)
+        {
+            return UiaDispatch::Ignore;
+        }
+        let Some((rect, source)) =
+            external_reveal_anchor(pod.explicit_password, pod_anchor(pod))
+        else {
+            return if transient_retry_allowed(
+                env.stopped,
+                env.same_generation,
+                env.same_input,
+                env.observer_ok,
+                pod.verdict,
+                pod.has_rect == 1,
+                true,
+                pod.attempt,
+            ) {
+                UiaDispatch::Retry
+            } else {
+                UiaDispatch::Ignore
+            };
+        };
+        return UiaDispatch::RevealExternal { rect, source };
+    }
+    if pod.refine == 1 {
+        if pod.verdict == V_NEG {
+            return UiaDispatch::Hide;
+        }
+        // Refine needs the live observation witness just like external
+        // recovery and retry; a definite negative above may still hide.
+        if !env.observer_ok {
+            return UiaDispatch::Ignore;
+        }
+        if pod.verdict == V_POS {
+            let Some((rect, source)) = pod_anchor(pod) else {
+                if env.hidden && pod.explicit_password != Some(false) {
+                    return UiaDispatch::Ignore;
+                }
+                return if transient_retry_allowed(
+                    env.stopped,
+                    env.same_generation,
+                    env.same_input,
+                    env.observer_ok,
+                    pod.verdict,
+                    false,
+                    true,
+                    pod.attempt,
+                ) {
+                    UiaDispatch::Retry
+                } else {
+                    UiaDispatch::Ignore
+                };
+            };
+            if !reveal_allowed(
+                RevealPath::Refine,
+                env.hidden,
+                pod.explicit_password,
+                false,
+            ) {
+                return UiaDispatch::Ignore;
+            }
+            return UiaDispatch::RevealRefine { rect, source };
+        }
+        return if transient_retry_allowed(
+            env.stopped,
+            env.same_generation,
+            env.same_input,
+            env.observer_ok,
+            pod.verdict,
+            pod.has_rect == 1,
+            true,
+            pod.attempt,
+        ) {
+            UiaDispatch::Retry
+        } else {
+            UiaDispatch::Ignore
+        };
+    }
+    match pod.verdict {
+        V_POS => {
+            if env.hidden && !env.ordinary_focus && pod.explicit_password == Some(true) {
+                UiaDispatch::Ignore
+            } else {
+                UiaDispatch::ShowFull
+            }
+        }
+        V_NEG => UiaDispatch::Hide,
+        _ => {
+            if transient_retry_allowed(
+                env.stopped,
+                env.same_generation,
+                env.same_input,
+                env.observer_ok,
+                pod.verdict,
+                pod.has_rect == 1,
+                false,
+                pod.attempt,
+            ) {
+                UiaDispatch::Retry
+            } else {
+                UiaDispatch::FallbackNative
+            }
+        }
+    }
+}
 
 #[link(name = "oleaut32")]
 unsafe extern "system" {
@@ -115,6 +436,7 @@ struct Job {
     hwnd: isize,
     refine: bool,
     external_focus: isize,
+    attempt: u8,
 }
 
 struct Slot {
@@ -137,12 +459,16 @@ struct UiaPod {
     h: i32,
     started_ms: u64,
     source: Option<AnchorSource>,
-    non_password: Option<bool>,
+    explicit_password: Option<bool>,
+    job_hwnd: isize,
+    attempt: u8,
 }
 
+#[derive(Clone, Copy)]
 struct CaretRead {
     positive: bool,
     rect: Option<Rect>,
+    explicit_password: Option<bool>,
 }
 
 static EVENTS: Mutex<EventQueue> = Mutex::new(EventQueue {
@@ -177,6 +503,10 @@ static WITNESS: Mutex<Option<Witness>> = Mutex::new(None);
 static RECOVERY_SINCE: AtomicU64 = AtomicU64::new(0);
 static TEXT_KNOWN: AtomicBool = AtomicBool::new(false);
 static GEN: AtomicU64 = AtomicU64::new(0);
+// Generation of the ordinary initial focus that has not yet performed its
+// first reveal. Once consumed, a hidden/hiding re-show in the same epoch must
+// carry explicit non-password evidence. Zero means no fresh focus token.
+static ORDINARY_FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
 static LABELS_FOR: AtomicU64 = AtomicU64::new(0);
 static UIA_TID: AtomicU32 = AtomicU32::new(0);
 static STOPPED: AtomicBool = AtomicBool::new(false);
@@ -234,43 +564,94 @@ fn invalidate_backdrop_on_ui() {
     crate::present::invalidate_backdrop();
 }
 
+fn fresh_ordinary_focus(generation: u64) -> bool {
+    generation != 0 && ORDINARY_FOCUS_GEN.load(Ordering::Acquire) == generation
+}
+
+fn consume_ordinary_focus(generation: u64) {
+    let token = ORDINARY_FOCUS_GEN.load(Ordering::Acquire);
+    let next = ordinary_focus_after_consume(token, generation);
+    if next != token {
+        let _ = ORDINARY_FOCUS_GEN.compare_exchange(
+            token,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+fn enqueue_retry(pod: &UiaPod) {
+    if STOPPED.load(Ordering::Acquire) {
+        return;
+    }
+    enqueue(Job {
+        generation: pod.generation,
+        hwnd: pod.job_hwnd,
+        refine: pod.refine != 0,
+        external_focus: pod.external_focus,
+        attempt: pod.attempt.saturating_add(1),
+    });
+}
+
 pub fn on_uia() {
     let Some(pod) = UIA_RESULT.lock().ok().and_then(|mut slot| slot.take()) else {
         return;
     };
-    if STOPPED.load(Ordering::Acquire) || pod.generation != GEN.load(Ordering::Acquire) {
-        return;
-    }
+    let stopped = STOPPED.load(Ordering::Acquire);
+    let same_generation = pod.generation == GEN.load(Ordering::Acquire);
     let target = switch_layout::target_hwnd();
-    if pod.input == 0 || foreground_input(target) != Some(hwnd_from(pod.input)) { return; }
-    if pod.external_focus != 0 {
-        if pod.verdict == V_NEG { arm_hide(false); return; }
-        if let Some(owner) = observation_owner() {
-            if external_reveal_allowed(
-                foreground_input(owner.window()),
-                hwnd_from(pod.external_focus),
-                pod.non_password,
-            ) && (!has_text_focus() || present::needs_reveal()) {
-                if let Some((rect, source)) = pod_anchor(&pod) {
-                    let _ = reveal(rect, source, pod.started_ms, true, pod.generation);
-                }
-            }
+    let same_input = !stopped
+        && same_generation
+        && pod.input != 0
+        && foreground_input(target) == Some(hwnd_from(pod.input));
+    let observer_ok = if stopped || !same_generation || !same_input {
+        false
+    } else if pod.external_focus != 0 || pod.refine == 1 {
+        observation_owner().is_some()
+    } else {
+        true
+    };
+    let env = UiaEnv {
+        stopped,
+        same_generation,
+        same_input,
+        observer_ok,
+        hidden: present::needs_reveal(),
+        has_text_focus: has_text_focus(),
+        ordinary_focus: fresh_ordinary_focus(pod.generation),
+    };
+    match uia_dispatch(&pod, env) {
+        UiaDispatch::Ignore => {}
+        UiaDispatch::Hide => {
+            cancel_pending();
+            arm_hide(false);
         }
-        return;
-    }
-    if pod.refine == 1 {
-        if pod.verdict == V_NEG { arm_hide(false); return; }
-        if pod.verdict == V_POS {
-            if let Some((rect, source)) = pod_anchor(&pod) {
-                let _ = reveal(rect, source, pod.started_ms, true, pod.generation);
-            }
+        UiaDispatch::Retry => enqueue_retry(&pod),
+        UiaDispatch::RevealExternal { rect, source } => {
+            let _ = reveal(
+                rect,
+                source,
+                pod.started_ms,
+                true,
+                pod.generation,
+                RevealPath::External,
+                pod.explicit_password,
+            );
         }
-        return;
-    }
-    match pod.verdict {
-        V_POS => show_classified(&pod),
-        V_NEG => arm_hide(false),
-        _ => {
+        UiaDispatch::RevealRefine { rect, source } => {
+            let _ = reveal(
+                rect,
+                source,
+                pod.started_ms,
+                true,
+                pod.generation,
+                RevealPath::Refine,
+                pod.explicit_password,
+            );
+        }
+        UiaDispatch::ShowFull => show_classified(&pod),
+        UiaDispatch::FallbackNative => {
             let caret = read_caret(target);
             if caret.positive {
                 place_native_caret(&caret, pod.generation);
@@ -401,6 +782,7 @@ fn apply_batch(items: VecDeque<Queued>, moved: Option<Moved>) -> bool {
                     && foreground_input(target).is_some()
                 {
                     GEN.fetch_add(1, Ordering::AcqRel);
+                    ORDINARY_FOCUS_GEN.store(0, Ordering::Release);
                     cancel_pending();
                     arm_hide(true);
                     if observation_owner().is_some() {
@@ -429,7 +811,15 @@ fn refresh_live_caret() {
     let Some(input) = foreground_input(owner.window()) else { return; };
     let caret = read_caret(owner.window());
     if let Some(rect) = caret.rect {
-        let _ = reveal(rect, AnchorSource::NativeCaret, present::ticks(), true, owner.epoch);
+        let _ = reveal(
+            rect,
+            AnchorSource::NativeCaret,
+            present::ticks(),
+            true,
+            owner.epoch,
+            RevealPath::Recovery,
+            caret.explicit_password,
+        );
     } else if class_matches(input) {
         arm_hide(true);
     }
@@ -447,6 +837,7 @@ fn on_focus(hwnd: isize, foreground: bool, time: u32) -> bool {
         // Our own tray/menu takes foreground: dismiss the pill immediately.
         LAST_FOCUS_TIME.store(time, Ordering::Release);
         GEN.fetch_add(1, Ordering::AcqRel);
+        ORDINARY_FOCUS_GEN.store(0, Ordering::Release);
         cancel_pending();
         let _ = observation_owner();
         arm_hide(false);
@@ -460,6 +851,7 @@ fn on_focus(hwnd: isize, foreground: bool, time: u32) -> bool {
         if relevant {
             LAST_FOCUS_TIME.store(time, Ordering::Release);
             GEN.fetch_add(1, Ordering::AcqRel);
+            ORDINARY_FOCUS_GEN.store(0, Ordering::Release);
             cancel_pending();
             let _ = observation_owner();
             arm_hide(false);
@@ -476,6 +868,7 @@ fn on_focus(hwnd: isize, foreground: bool, time: u32) -> bool {
     present::cancel_interaction();
     RECOVERY_SINCE.store(0, Ordering::Release);
     let generation = GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    ORDINARY_FOCUS_GEN.store(ordinary_focus_after_focus(generation), Ordering::Release);
     TEXT_KNOWN.store(false, Ordering::Release);
     update_layout_polling(false);
     FOCUS_HWND.store(input.0 as isize, Ordering::Release);
@@ -494,6 +887,7 @@ fn on_focus(hwnd: isize, foreground: bool, time: u32) -> bool {
         hwnd,
         refine: false,
         external_focus: 0,
+        attempt: 0,
     });
     true
 }
@@ -511,8 +905,32 @@ fn on_gone(hwnd: isize, id_object: i32, child: i32, time: u32) {
             // instead of treating the child event as native focus loss.
             reclassify_current();
         }
+        GoneAction::ReclassifyRevoke => {
+            // `OBJID_CLIENT child==0` and `OBJID_WINDOW` events on a live
+            // same input/root used to drop the only layout witness forever.
+            // Revoke paint authorization immediately (the existing 80 ms hide
+            // timer/fade still governs pixels), invalidate in-flight
+            // generations and reclassify: a positive same-focus result may
+            // recover, while a definite non-text result still hides and drops
+            // observation. Carry a still-unconsumed ordinary-focus allowance
+            // to the new generation so a password field's initial focus is
+            // not turned into a hidden re-show by early Chromium/Electron
+            // churn; a consumed token stays clear.
+            let old_generation = GEN.fetch_add(1, Ordering::AcqRel);
+            let new_generation = old_generation.wrapping_add(1);
+            let token = ORDINARY_FOCUS_GEN.load(Ordering::Acquire);
+            ORDINARY_FOCUS_GEN.store(
+                ordinary_focus_after_revoke(token, old_generation, new_generation),
+                Ordering::Release,
+            );
+            RECOVERY_SINCE.store(0, Ordering::Release);
+            cancel_pending();
+            arm_hide(true);
+            reclassify_current();
+        }
         GoneAction::Hide => {
             GEN.fetch_add(1, Ordering::AcqRel);
+            ORDINARY_FOCUS_GEN.store(0, Ordering::Release);
             RECOVERY_SINCE.store(0, Ordering::Release);
             cancel_pending();
             arm_hide(false);
@@ -524,6 +942,7 @@ fn on_gone(hwnd: isize, id_object: i32, child: i32, time: u32) {
 enum GoneAction {
     Ignore,
     Reclassify,
+    ReclassifyRevoke,
     Hide,
 }
 
@@ -534,10 +953,13 @@ fn gone_action(id_object: i32, child: i32, same_focus: bool, live_root: bool) ->
     if !same_focus {
         return GoneAction::Ignore;
     }
-    if id_object == OBJID_CLIENT.0 && child != 0 && live_root {
+    if !live_root {
+        return GoneAction::Hide;
+    }
+    if id_object == OBJID_CLIENT.0 && child != 0 {
         GoneAction::Reclassify
     } else {
-        GoneAction::Hide
+        GoneAction::ReclassifyRevoke
     }
 }
 
@@ -565,6 +987,7 @@ fn reclassify_current() {
             hwnd,
             refine: false,
             external_focus: 0,
+            attempt: 0,
         });
     }
 }
@@ -584,7 +1007,15 @@ fn apply_move(moved: Moved) {
     }
     let caret = read_caret(owner.window());
     if let Some(rect) = caret.rect {
-        let _ = reveal(rect, AnchorSource::NativeCaret, present::ticks(), true, owner.epoch);
+        let _ = reveal(
+            rect,
+            AnchorSource::NativeCaret,
+            present::ticks(),
+            true,
+            owner.epoch,
+            RevealPath::Refine,
+            caret.explicit_password,
+        );
     } else if class_matches(input) {
         arm_hide(true);
     }
@@ -593,6 +1024,7 @@ fn apply_move(moved: Moved) {
         hwnd: input.0 as isize,
         refine: true,
         external_focus: 0,
+        attempt: 0,
     });
 }
 
@@ -622,7 +1054,15 @@ fn recover_on_caret(moved: Moved) {
         )
         .is_some()
     }) {
-        let _ = reveal(rect, AnchorSource::NativeCaret, present::ticks(), true, owner.epoch);
+        let _ = reveal(
+            rect,
+            AnchorSource::NativeCaret,
+            present::ticks(),
+            true,
+            owner.epoch,
+            RevealPath::Recovery,
+            caret.explicit_password,
+        );
     } else {
         // Same revalidation as layout-triggered reveal: a virtual editor
         // must provide a fresh active rect, with no element/cursor fallback.
@@ -654,7 +1094,15 @@ fn show_classified(pod: &UiaPod) {
         )
         .is_some()
         {
-            let _ = reveal(rect, source, pod.started_ms, true, pod.generation);
+            let _ = reveal(
+                rect,
+                source,
+                pod.started_ms,
+                true,
+                pod.generation,
+                RevealPath::OrdinaryFocus,
+                pod.explicit_password,
+            );
             return;
         }
     }
@@ -662,7 +1110,15 @@ fn show_classified(pod: &UiaPod) {
     // reveal the pill. Never fall back to the mouse cursor.
     let caret = read_caret(target);
     if let Some(rect) = caret.rect {
-        let _ = reveal(rect, AnchorSource::NativeCaret, present::ticks(), true, pod.generation);
+        let _ = reveal(
+            rect,
+            AnchorSource::NativeCaret,
+            present::ticks(),
+            true,
+            pod.generation,
+            RevealPath::OrdinaryFocus,
+            caret.explicit_password,
+        );
         return;
     }
     arm_hide(true);
@@ -670,7 +1126,15 @@ fn show_classified(pod: &UiaPod) {
 
 fn place_native_caret(caret: &CaretRead, generation: u64) {
     if let Some(rect) = caret.rect {
-        let _ = reveal(rect, AnchorSource::NativeCaret, present::ticks(), true, generation);
+        let _ = reveal(
+            rect,
+            AnchorSource::NativeCaret,
+            present::ticks(),
+            true,
+            generation,
+            RevealPath::OrdinaryFocus,
+            caret.explicit_password,
+        );
     } else {
         // Blinking/positive caret without usable geometry is unreliable:
         // hide instead of painting at the pointer.
@@ -684,11 +1148,23 @@ fn reveal(
     started_ms: u64,
     identity_checked: bool,
     generation: u64,
+    path: RevealPath,
+    explicit_password: Option<bool>,
 ) -> bool {
     if STOPPED.load(Ordering::Acquire) {
         return false;
     }
     if generation == 0 || generation != GEN.load(Ordering::Acquire) {
+        return false;
+    }
+    let recovery_armed = RECOVERY_SINCE.load(Ordering::Acquire) != 0;
+    if !reveal_gate(
+        path,
+        present::needs_reveal(),
+        recovery_armed,
+        explicit_password,
+        fresh_ordinary_focus(generation),
+    ) {
         return false;
     }
     let target = switch_layout::target_hwnd();
@@ -725,6 +1201,10 @@ fn reveal(
     }
     update_layout_polling(true);
     present::show_at(anchor, false);
+    // The first authorized reveal of this epoch spent its ordinary-focus
+    // allowance; any later hidden/hiding re-show needs explicit non-password
+    // evidence.
+    consume_ordinary_focus(generation);
     true
 }
 
@@ -750,7 +1230,10 @@ pub fn reveal_after_layout(owner: switch_layout::FocusOwner, input: HWND) {
     }
     if class_matches(input) {
         let style = unsafe { GetWindowLongPtrW(input, GWL_STYLE) };
-        if style == 0 || style & (ES_PASSWORD | ES_READONLY) as isize != 0 {
+        let Some(explicit_password) = native_style_password(style) else {
+            return;
+        };
+        if !external_evidence_allowed(Some(explicit_password)) {
             return;
         }
         let thread = unsafe { GetWindowThreadProcessId(input, None) };
@@ -769,7 +1252,15 @@ pub fn reveal_after_layout(owner: switch_layout::FocusOwner, input: HWND) {
                 .is_some()
             })
         {
-            let _ = reveal(rect, AnchorSource::NativeCaret, present::ticks(), true, owner.epoch);
+            let _ = reveal(
+                rect,
+                AnchorSource::NativeCaret,
+                present::ticks(),
+                true,
+                owner.epoch,
+                RevealPath::External,
+                Some(explicit_password),
+            );
             return;
         }
     }
@@ -781,16 +1272,26 @@ pub fn reveal_after_layout(owner: switch_layout::FocusOwner, input: HWND) {
         hwnd: owner.hwnd,
         refine: true,
         external_focus: input.0 as isize,
+        attempt: 0,
     });
 }
 
-fn external_reveal_allowed(current: Option<HWND>, input: HWND, is_password: Option<bool>) -> bool {
-    current == Some(input) && is_password == Some(false)
+fn external_reveal_allowed(
+    current: Option<HWND>,
+    input: HWND,
+    explicit_password: Option<bool>,
+) -> bool {
+    current == Some(input) && external_evidence_allowed(explicit_password)
 }
 
 fn arm_hide(may_observe_same_input: bool) {
     present::cancel_interaction();
     TEXT_KNOWN.store(false, Ordering::Release);
+    let token = ORDINARY_FOCUS_GEN.load(Ordering::Acquire);
+    let next_token = ordinary_focus_after_arm_hide(token, may_observe_same_input);
+    if next_token != token {
+        ORDINARY_FOCUS_GEN.store(next_token, Ordering::Release);
+    }
     update_layout_polling(false);
     if !may_observe_same_input || observation_owner().is_none() { drop_witness(); }
     let tray = tray_hwnd();
@@ -842,6 +1343,7 @@ fn read_caret(root: HWND) -> CaretRead {
     let empty = CaretRead {
         positive: false,
         rect: None,
+        explicit_password: None,
     };
     if root.0.is_null() {
         return empty;
@@ -858,7 +1360,11 @@ fn read_caret(root: HWND) -> CaretRead {
 }
 
 fn classify_native_caret(input: HWND, info: &GUITHREADINFO) -> CaretRead {
-    const EMPTY: CaretRead = CaretRead { positive: false, rect: None };
+    const EMPTY: CaretRead = CaretRead {
+        positive: false,
+        rect: None,
+        explicit_password: None,
+    };
     if !native_caret_matches(input, info.hwndFocus, info.hwndCaret) || gui_blocks_caret(info) {
         return EMPTY;
     }
@@ -866,9 +1372,9 @@ fn classify_native_caret(input: HWND, info: &GUITHREADINFO) -> CaretRead {
         return EMPTY;
     }
     let style = unsafe { GetWindowLongPtrW(input, GWL_STYLE) };
-    if style == 0 || style & ES_READONLY as isize != 0 {
+    let Some(explicit_password) = native_style_password(style) else {
         return EMPTY;
-    }
+    };
     let root = ancestor_root(input);
     if !window_visible_ready(root) || !unsafe { IsWindowVisible(input) }.as_bool() {
         return EMPTY;
@@ -889,6 +1395,7 @@ fn classify_native_caret(input: HWND, info: &GUITHREADINFO) -> CaretRead {
     CaretRead {
         positive: rect.is_some() || blinking,
         rect,
+        explicit_password: Some(explicit_password),
     }
 }
 
@@ -1595,15 +2102,45 @@ fn empty_pod(job: &Job) -> UiaPod {
         h: 0,
         started_ms: 0,
         source: None,
-        non_password: None,
+        explicit_password: None,
+        job_hwnd: job.hwnd,
+        attempt: job.attempt,
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScintillaRead {
     NotScintilla,
     Caret(Rect),
     ReadOnly,
     Unavailable,
+}
+
+/// Apply a Scintilla probe result to a pod. Caret geometry from an
+/// unobstructed, writable Scintilla control is explicitly non-password
+/// (`Some(false)` in the canonical raw-IsPassword convention); read-only is a
+/// definite negative and unavailable is an uncertain retryable result.
+fn apply_scintilla_read(pod: &mut UiaPod, read: ScintillaRead) -> bool {
+    match read {
+        ScintillaRead::Caret(rect) => {
+            pod.verdict = V_POS;
+            pod.source = Some(AnchorSource::Scintilla);
+            pod.explicit_password = Some(false);
+            write_rect(pod, Some(rect));
+            true
+        }
+        ScintillaRead::ReadOnly => {
+            pod.verdict = V_NEG;
+            pod.explicit_password = None;
+            true
+        }
+        ScintillaRead::Unavailable => {
+            pod.verdict = V_MAYBE;
+            pod.explicit_password = None;
+            true
+        }
+        ScintillaRead::NotScintilla => false,
+    }
 }
 
 // Scintilla frequently has no native caret or UIA text range. Query only
@@ -1671,6 +2208,22 @@ fn native_edit_read_only(input: HWND) -> bool {
     style == 0 || style & ES_READONLY as isize != 0
 }
 
+fn apply_classified_evidence(
+    pod: &mut UiaPod,
+    external: bool,
+    verdict: u8,
+    rect: Option<Rect>,
+    source: Option<AnchorSource>,
+    explicit_password: Option<bool>,
+) {
+    pod.verdict = verdict;
+    pod.explicit_password = explicit_password;
+    if verdict == V_POS {
+        pod.source = source;
+        write_rect(pod, external_rect_filter(external, rect, explicit_password));
+    }
+}
+
 fn resolve(auto: &IUIAutomation, job: &Job) -> UiaPod {
     let mut pod = empty_pod(job);
     let root = ancestor_root(hwnd_from(job.hwnd));
@@ -1684,41 +2237,17 @@ fn resolve(auto: &IUIAutomation, job: &Job) -> UiaPod {
     }
     let scintilla = scintilla_caret(input);
     if foreground_input(root) != Some(input) { return pod; }
-    match scintilla {
-        ScintillaRead::Caret(rect) => {
-            pod.verdict = V_POS;
-            pod.source = Some(AnchorSource::Scintilla);
-            pod.non_password = Some(false);
-            write_rect(&mut pod, Some(rect));
-            return pod;
-        }
-        ScintillaRead::ReadOnly => {
-            pod.verdict = V_NEG;
-            pod.non_password = Some(true);
-            return pod;
-        }
-        ScintillaRead::Unavailable => {
-            pod.verdict = V_MAYBE;
-            return pod;
-        }
-        ScintillaRead::NotScintilla => {}
-    }
+    if apply_scintilla_read(&mut pod, scintilla) { return pod; }
     let Ok(element) = (unsafe { auto.GetFocusedElement() }) else { return pod; };
     let host = hwnd_from(element_host(auto, &element));
     if !native_related(host, input) || ancestor_root(host) != root { return pod; }
     let external = job.external_focus != 0;
     let (verdict, rect, source) = classify(auto, &element, external);
-    let non_password = explicit_password(&element).map(|password| !password);
-    let rect = if external && non_password != Some(false) { None } else { rect };
+    let explicit_password = canonical_password_evidence(explicit_password(&element));
     // Provider queries can cross a virtual button/editor change within one HWND.
     if !unsafe { auto.GetFocusedElement().and_then(|now| auto.CompareElements(&now, &element)) }
         .is_ok_and(|same| same.as_bool()) || foreground_input(root) != Some(input) { return pod; }
-    pod.verdict = verdict;
-    pod.non_password = non_password;
-    if verdict == V_POS {
-        pod.source = source;
-        write_rect(&mut pod, rect);
-    }
+    apply_classified_evidence(&mut pod, external, verdict, rect, source, explicit_password);
     pod
 }
 
@@ -1988,7 +2517,474 @@ use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, Tra
 
 #[cfg(test)]
 mod tests {
-    use super::{external_reveal_allowed, first_positive, hide_due, hwnd_from, nearest_native_root, supersedes};
+    use super::*;
+
+    fn sample_pod(verdict: u8, explicit_password: Option<bool>) -> UiaPod {
+        UiaPod {
+            generation: 7,
+            verdict,
+            refine: 0,
+            input: 11,
+            external_focus: 0,
+            has_rect: 0,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            started_ms: 1,
+            source: None,
+            explicit_password,
+            job_hwnd: 10,
+            attempt: 0,
+        }
+    }
+
+    fn anchored_pod(verdict: u8, explicit_password: Option<bool>) -> UiaPod {
+        let mut pod = sample_pod(verdict, explicit_password);
+        pod.source = Some(AnchorSource::UiaCaret);
+        write_rect(&mut pod, Some(Rect { x: 10, y: 20, w: 1, h: 18 }));
+        pod
+    }
+
+    fn base_env() -> UiaEnv {
+        UiaEnv {
+            stopped: false,
+            same_generation: true,
+            same_input: true,
+            observer_ok: true,
+            hidden: true,
+            has_text_focus: false,
+            ordinary_focus: true,
+        }
+    }
+
+    #[test]
+    fn external_password_truth_table_traverses_rect_filter_and_dispatch() {
+        use super::*;
+        let rect = Rect { x: 10, y: 20, w: 1, h: 18 };
+        for (explicit_password, allowed) in [
+            (Some(false), true),
+            (Some(true), false),
+            (None, false),
+        ] {
+            assert_eq!(external_evidence_allowed(explicit_password), allowed);
+            let filtered = external_rect_filter(true, Some(rect), explicit_password);
+            assert_eq!(filtered.is_some(), allowed);
+            // Non-external classification may use a password field's rect for
+            // ordinary focus; only external evidence is filtered.
+            assert_eq!(external_rect_filter(false, Some(rect), explicit_password), Some(rect));
+            assert_eq!(
+                external_reveal_anchor(explicit_password, Some((rect, AnchorSource::UiaCaret)))
+                    .is_some(),
+                allowed
+            );
+
+            let mut pod = sample_pod(V_MAYBE, None);
+            pod.external_focus = pod.input;
+            for source in [None, Some(AnchorSource::UiaCaret)] {
+                let mut applied = pod;
+                apply_classified_evidence(
+                    &mut applied,
+                    true,
+                    V_POS,
+                    Some(rect),
+                    source,
+                    explicit_password,
+                );
+                assert_eq!(applied.explicit_password, explicit_password);
+                assert_eq!(applied.has_rect == 1, allowed);
+                assert_eq!(pod_anchor(&applied).is_some(), allowed);
+                let mut env = base_env();
+                env.hidden = true;
+                env.has_text_focus = false;
+                env.ordinary_focus = true;
+                let expected = if allowed {
+                    UiaDispatch::RevealExternal {
+                        rect,
+                        source: source.unwrap_or(AnchorSource::UiaCaret),
+                    }
+                } else {
+                    UiaDispatch::Ignore
+                };
+                assert_eq!(uia_dispatch(&applied, env), expected);
+            }
+
+            let current = hwnd_from(pod.input);
+            assert_eq!(external_reveal_allowed(Some(current), current, explicit_password), allowed);
+            assert!(!external_reveal_allowed(None, current, explicit_password));
+            assert!(!external_reveal_allowed(
+                Some(hwnd_from(pod.input + 1)),
+                current,
+                explicit_password
+            ));
+
+            // Non-external classification retains the ordinary-focus rect
+            // (password fields are allowed to show on ordinary focus).
+            let mut ordinary = sample_pod(V_MAYBE, None);
+            apply_classified_evidence(
+                &mut ordinary,
+                false,
+                V_POS,
+                Some(rect),
+                Some(AnchorSource::UiaCaret),
+                explicit_password,
+            );
+            assert_eq!(ordinary.has_rect, 1);
+            assert_eq!(ordinary.explicit_password, explicit_password);
+        }
+    }
+
+    #[test]
+    fn hidden_reshow_requires_explicit_nonpassword_unless_fresh_ordinary_focus() {
+        use super::*;
+        let rect = Rect { x: 10, y: 20, w: 1, h: 18 };
+        for explicit_password in [Some(false), Some(true), None] {
+            let proven = explicit_password == Some(false);
+            assert!(reveal_allowed(RevealPath::OrdinaryFocus, false, explicit_password, false));
+            // Ordinary initial focus of a password field may show the pill.
+            assert!(reveal_allowed(RevealPath::OrdinaryFocus, true, explicit_password, true));
+            // Once that epoch's ordinary token is spent, hidden re-show
+            // requires explicit non-password evidence.
+            assert_eq!(
+                reveal_allowed(RevealPath::OrdinaryFocus, true, explicit_password, false),
+                proven
+            );
+            assert!(reveal_allowed(RevealPath::Refine, false, explicit_password, false));
+            assert_eq!(
+                reveal_allowed(RevealPath::Refine, true, explicit_password, true),
+                proven
+            );
+            assert_eq!(
+                reveal_allowed(RevealPath::Recovery, true, explicit_password, true),
+                proven
+            );
+            assert!(reveal_allowed(RevealPath::Recovery, false, explicit_password, false));
+            // External layout recovery always requires Some(false), even if
+            // another path says ordinary focus.
+            assert_eq!(
+                reveal_allowed(RevealPath::External, true, explicit_password, true),
+                proven
+            );
+            assert_eq!(
+                reveal_allowed(RevealPath::External, false, explicit_password, true),
+                proven
+            );
+
+            let mut refine = anchored_pod(V_POS, explicit_password);
+            refine.refine = 1;
+            let mut env = base_env();
+            env.hidden = true;
+            env.ordinary_focus = true;
+            assert_eq!(
+                uia_dispatch(&refine, env),
+                if proven {
+                    UiaDispatch::RevealRefine { rect, source: AnchorSource::UiaCaret }
+                } else {
+                    UiaDispatch::Ignore
+                }
+            );
+            env.hidden = false;
+            assert_eq!(
+                uia_dispatch(&refine, env),
+                UiaDispatch::RevealRefine { rect, source: AnchorSource::UiaCaret }
+            );
+
+            let full = anchored_pod(V_POS, explicit_password);
+            let mut env = base_env();
+            env.hidden = true;
+            env.ordinary_focus = true;
+            assert_eq!(uia_dispatch(&full, env), UiaDispatch::ShowFull);
+            env.ordinary_focus = false;
+            assert_eq!(
+                uia_dispatch(&full, env),
+                if explicit_password == Some(true) {
+                    UiaDispatch::Ignore
+                } else {
+                    UiaDispatch::ShowFull
+                }
+            );
+
+            let mut external = anchored_pod(V_POS, explicit_password);
+            external.external_focus = external.input;
+            let mut env = base_env();
+            env.hidden = true;
+            env.ordinary_focus = true;
+            assert_eq!(
+                uia_dispatch(&external, env),
+                if proven {
+                    UiaDispatch::RevealExternal { rect, source: AnchorSource::UiaCaret }
+                } else {
+                    UiaDispatch::Ignore
+                }
+            );
+        }
+        assert_eq!(native_style_password(0), None);
+        assert_eq!(native_style_password(ES_READONLY as isize), None);
+        assert_eq!(native_style_password((ES_READONLY | ES_PASSWORD) as isize), None);
+        assert_eq!(native_style_password(ES_PASSWORD as isize), Some(true));
+        assert_eq!(native_style_password(0x100), Some(false));
+    }
+
+    #[test]
+    fn reclassify_revoke_preserves_only_unconsumed_ordinary_focus_token() {
+        use super::*;
+        let generation = 7;
+        // on_focus stores the fresh ordinary token for the new generation.
+        let fresh = ordinary_focus_after_focus(generation);
+        assert_eq!(fresh, generation);
+        // arm_hide(true) during revocation preserves that unconsumed token.
+        let after_arm = ordinary_focus_after_arm_hide(fresh, true);
+        assert_eq!(after_arm, generation);
+        let revoked = 8;
+        let carried = ordinary_focus_after_revoke(after_arm, generation, revoked);
+        assert_eq!(carried, revoked);
+
+        // Initial hidden password focus remains ordinary focus after early
+        // Chromium/Electron churn.
+        let password = anchored_pod(V_POS, Some(true));
+        let mut env = base_env();
+        env.hidden = true;
+        env.ordinary_focus = carried == revoked;
+        assert_eq!(uia_dispatch(&password, env), UiaDispatch::ShowFull);
+        assert!(reveal_gate(
+            RevealPath::OrdinaryFocus,
+            true,
+            false,
+            Some(true),
+            carried == revoked
+        ));
+
+        // Once revealed/consumed, a later revocation must not re-arm it.
+        let consumed = ordinary_focus_after_consume(carried, revoked);
+        assert_eq!(consumed, 0);
+        let after_arm_again = ordinary_focus_after_arm_hide(consumed, true);
+        assert_eq!(after_arm_again, 0);
+        let after_second_revoke =
+            ordinary_focus_after_revoke(after_arm_again, revoked, revoked + 1);
+        assert_eq!(after_second_revoke, 0);
+        assert!(!reveal_gate(
+            RevealPath::OrdinaryFocus,
+            true,
+            false,
+            Some(true),
+            after_second_revoke == revoked + 1
+        ));
+        env.ordinary_focus = after_second_revoke == revoked + 1;
+        assert_eq!(uia_dispatch(&password, env), UiaDispatch::Ignore);
+
+        // A token already consumed before revocation stays clear, and a stale
+        // token from a previous generation is never carried.
+        assert_eq!(ordinary_focus_after_revoke(0, generation, revoked), 0);
+        assert_eq!(ordinary_focus_after_revoke(generation + 99, generation, revoked), 0);
+        // arm_hide(false) clears an unconsumed ordinary token.
+        assert_eq!(ordinary_focus_after_arm_hide(fresh, false), 0);
+    }
+
+    #[test]
+    fn refine_reveal_requires_observer_witness_but_negative_still_hides() {
+        use super::*;
+        let rect = Rect { x: 10, y: 20, w: 1, h: 18 };
+        let mut refine = anchored_pod(V_POS, Some(false));
+        refine.refine = 1;
+        let mut env = base_env();
+        env.hidden = false;
+        env.observer_ok = false;
+        assert_eq!(uia_dispatch(&refine, env), UiaDispatch::Ignore);
+        env.observer_ok = true;
+        assert_eq!(
+            uia_dispatch(&refine, env),
+            UiaDispatch::RevealRefine { rect, source: AnchorSource::UiaCaret }
+        );
+        env.observer_ok = false;
+        let mut negative = sample_pod(V_NEG, None);
+        negative.refine = 1;
+        assert_eq!(uia_dispatch(&negative, env), UiaDispatch::Hide);
+    }
+
+    #[test]
+    fn recovery_armed_counts_as_hidden_even_before_hide_timer() {
+        use super::*;
+        // present::needs_reveal() can still be false when WM_APP_WAKE beats
+        // the hide timer, but an armed recovery is already a dismissed path.
+        assert!(reveal_hidden_gate(RevealPath::Recovery, false, true));
+        assert!(!reveal_gate(RevealPath::Recovery, false, true, Some(true), false));
+        assert!(!reveal_gate(RevealPath::Recovery, false, true, None, false));
+        assert!(reveal_gate(RevealPath::Recovery, false, true, Some(false), false));
+        assert!(reveal_gate(RevealPath::Recovery, false, false, Some(true), false));
+        assert!(!reveal_hidden_gate(RevealPath::Refine, false, true));
+    }
+
+    #[test]
+    fn evidence_mapping_seam_preserves_raw_is_password_and_filters_external_rect() {
+        use super::*;
+        let rect = Rect { x: 10, y: 20, w: 1, h: 18 };
+        for raw_is_password in [Some(true), Some(false), None] {
+            let mapped = canonical_password_evidence(raw_is_password);
+            assert_eq!(mapped, raw_is_password);
+
+            let mut external = sample_pod(V_MAYBE, None);
+            external.external_focus = external.input;
+            apply_classified_evidence(
+                &mut external,
+                true,
+                V_POS,
+                Some(rect),
+                Some(AnchorSource::UiaCaret),
+                mapped,
+            );
+            assert_eq!(external.explicit_password, raw_is_password);
+            assert_eq!(external.has_rect == 1, raw_is_password == Some(false));
+            let mut env = base_env();
+            env.hidden = true;
+            env.has_text_focus = false;
+            assert_eq!(
+                uia_dispatch(&external, env),
+                if raw_is_password == Some(false) {
+                    UiaDispatch::RevealExternal { rect, source: AnchorSource::UiaCaret }
+                } else {
+                    UiaDispatch::Ignore
+                }
+            );
+
+            let mut ordinary = sample_pod(V_MAYBE, None);
+            apply_classified_evidence(
+                &mut ordinary,
+                false,
+                V_POS,
+                Some(rect),
+                Some(AnchorSource::UiaCaret),
+                mapped,
+            );
+            assert_eq!(ordinary.explicit_password, raw_is_password);
+            assert_eq!(ordinary.has_rect, 1);
+        }
+    }
+
+    #[test]
+    fn hidden_ordinary_show_full_once_token_spent_denies_in_reveal_path() {
+        use super::*;
+        for explicit_password in [Some(true), None] {
+            let pod = anchored_pod(V_POS, explicit_password);
+            let mut env = base_env();
+            env.hidden = true;
+            env.ordinary_focus = false;
+            let dispatched = uia_dispatch(&pod, env);
+            if explicit_password == Some(true) {
+                assert_eq!(dispatched, UiaDispatch::Ignore);
+            } else {
+                // Unknown evidence may still dispatch ShowFull, but reveal()
+                // must deny it once the ordinary-focus token is spent.
+                assert_eq!(dispatched, UiaDispatch::ShowFull);
+            }
+            assert!(!reveal_gate(
+                RevealPath::OrdinaryFocus,
+                true,
+                false,
+                explicit_password,
+                false
+            ));
+            assert!(reveal_gate(
+                RevealPath::OrdinaryFocus,
+                true,
+                false,
+                explicit_password,
+                true
+            ));
+        }
+        assert!(reveal_gate(
+            RevealPath::OrdinaryFocus,
+            true,
+            false,
+            Some(false),
+            false
+        ));
+    }
+
+    #[test]
+    fn transient_retry_is_bounded_and_scintilla_evidence_is_canonical() {
+        use super::*;
+        let retry = |verdict, has_anchor, anchor_required, attempt| {
+            transient_retry_allowed(
+                false,
+                true,
+                true,
+                true,
+                verdict,
+                has_anchor,
+                anchor_required,
+                attempt,
+            )
+        };
+        assert!(retry(V_MAYBE, false, false, 0));
+        assert!(retry(V_MAYBE, false, false, MAX_TRANSIENT_RETRIES - 1));
+        assert!(!retry(V_MAYBE, false, false, MAX_TRANSIENT_RETRIES));
+        assert!(!retry(V_NEG, false, false, 0));
+        assert!(retry(V_POS, false, true, 0));
+        assert!(!retry(V_POS, true, true, 0));
+        assert!(!retry(V_POS, false, false, 0));
+        assert!(!transient_retry_allowed(
+            true, true, true, true, V_MAYBE, false, false, 0
+        ));
+        assert!(!transient_retry_allowed(
+            false, false, true, true, V_MAYBE, false, false, 0
+        ));
+        assert!(!transient_retry_allowed(
+            false, true, false, true, V_MAYBE, false, false, 0
+        ));
+        assert!(!transient_retry_allowed(
+            false, true, true, false, V_MAYBE, false, false, 0
+        ));
+
+        let rect = Rect { x: 1, y: 2, w: 1, h: 1 };
+        let mut caret = sample_pod(V_MAYBE, None);
+        assert!(apply_scintilla_read(&mut caret, ScintillaRead::Caret(rect)));
+        assert_eq!(caret.verdict, V_POS);
+        assert_eq!(caret.explicit_password, Some(false));
+        assert_eq!(pod_anchor(&caret), Some((rect, AnchorSource::Scintilla)));
+        assert!(external_reveal_allowed(
+            Some(hwnd_from(caret.input)),
+            hwnd_from(caret.input),
+            caret.explicit_password
+        ));
+        let mut read_only = sample_pod(V_MAYBE, None);
+        assert!(apply_scintilla_read(&mut read_only, ScintillaRead::ReadOnly));
+        assert_eq!(read_only.verdict, V_NEG);
+        assert!(!external_reveal_allowed(
+            Some(hwnd_from(read_only.input)),
+            hwnd_from(read_only.input),
+            read_only.explicit_password
+        ));
+        let mut unavailable = sample_pod(V_MAYBE, Some(false));
+        assert!(apply_scintilla_read(&mut unavailable, ScintillaRead::Unavailable));
+        assert_eq!(unavailable.verdict, V_MAYBE);
+        assert_eq!(unavailable.explicit_password, None);
+        unavailable.external_focus = unavailable.input;
+        let mut env = base_env();
+        assert_eq!(uia_dispatch(&unavailable, env), UiaDispatch::Retry);
+        unavailable.attempt = MAX_TRANSIENT_RETRIES;
+        assert_eq!(uia_dispatch(&unavailable, env), UiaDispatch::Ignore);
+        unavailable.attempt = 0;
+        env.observer_ok = false;
+        assert_eq!(uia_dispatch(&unavailable, env), UiaDispatch::Ignore);
+
+        let mut refine = sample_pod(V_MAYBE, None);
+        refine.refine = 1;
+        let mut env = base_env();
+        assert_eq!(uia_dispatch(&refine, env), UiaDispatch::Retry);
+        env.same_generation = false;
+        assert_eq!(uia_dispatch(&refine, env), UiaDispatch::Ignore);
+        let mut env = base_env();
+        env.stopped = true;
+        assert_eq!(uia_dispatch(&refine, env), UiaDispatch::Ignore);
+        let negative = sample_pod(V_NEG, None);
+        assert_eq!(uia_dispatch(&negative, base_env()), UiaDispatch::Hide);
+
+        let full = sample_pod(V_MAYBE, None);
+        assert_eq!(uia_dispatch(&full, base_env()), UiaDispatch::Retry);
+        let mut exhausted = full;
+        exhausted.attempt = MAX_TRANSIENT_RETRIES;
+        assert_eq!(uia_dispatch(&exhausted, base_env()), UiaDispatch::FallbackNative);
+    }
 
     #[test]
     fn isolated_native_edit_path_never_uses_a_sibling_button_caret() {
@@ -2044,6 +3040,7 @@ mod tests {
                 assert_eq!(focus_in_root(button, &own), None);
                 let proof = classify_native_caret(field, &own);
                 assert!(proof.positive && proof.rect.is_some(), "real empty edit gets real caret geometry");
+                assert_eq!(proof.explicit_password, Some(false));
             }
             let _ = SetFocus(Some(button));
             // Recreate a lingering but real HWND caret under the same container.
@@ -2054,6 +3051,103 @@ mod tests {
             assert_eq!(own.hwndCaret, edit);
             assert!(!classify_native_caret(button, &own).positive);
             assert!(!classify_native_caret(edit, &own).positive);
+            DestroyWindow(root).unwrap();
+        }).join();
+        unsafe { let _ = CloseDesktop(desktop); }
+        result.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_native_password_edit_evidence_never_reshows_hidden_pill() {
+        use super::*;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{HANDLE, HINSTANCE};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, ShowWindow, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateDesktopW(name: PCWSTR, device: PCWSTR, mode: *mut c_void, flags: u32,
+                access: u32, attributes: *mut c_void) -> HANDLE;
+            fn SetThreadDesktop(desktop: HANDLE) -> BOOL;
+            fn CloseDesktop(desktop: HANDLE) -> BOOL;
+        }
+        let name: Vec<u16> = format!("LngPasswordFixture_{}", std::process::id())
+            .encode_utf16().chain(Some(0)).collect();
+        let desktop = unsafe {
+            CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), std::ptr::null_mut(),
+                0, 0x01ff, std::ptr::null_mut())
+        };
+        assert!(!desktop.0.is_null(), "create data-free test desktop");
+        let raw = desktop.0 as usize;
+        let result = std::thread::spawn(move || unsafe {
+            assert!(SetThreadDesktop(HANDLE(raw as *mut c_void)).as_bool());
+            let instance = HINSTANCE(GetModuleHandleW(PCWSTR::null()).unwrap().0);
+            let create = |class, parent, style, y| CreateWindowExW(
+                WINDOW_EX_STYLE(0), class, w!(""), style, 12, y, 260, 120,
+                parent, None, Some(instance), None,
+            ).unwrap();
+            let root = create(w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0);
+            let host = create(w!("STATIC"), Some(root), WS_CHILD | WS_VISIBLE, 2);
+            let plain = create(w!("EDIT"), Some(host), WS_CHILD | WS_VISIBLE, 0);
+            let password = create(
+                w!("EDIT"),
+                Some(host),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_PASSWORD as u32),
+                35,
+            );
+            let readonly = create(
+                w!("EDIT"),
+                Some(host),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_READONLY as u32),
+                70,
+            );
+            let _ = ShowWindow(root, SW_SHOW);
+            let _ = SetActiveWindow(root);
+            for (field, expected) in [(plain, Some(false)), (password, Some(true))] {
+                let _ = SetFocus(Some(field));
+                let own = gui_thread(GetCurrentThreadId()).unwrap();
+                let proof = classify_native_caret(field, &own);
+                assert!(proof.positive && proof.rect.is_some());
+                assert_eq!(proof.explicit_password, expected);
+                let mut pod = sample_pod(V_POS, proof.explicit_password);
+                pod.refine = 1;
+                pod.input = field.0 as isize;
+                pod.job_hwnd = root.0 as isize;
+                write_rect(&mut pod, proof.rect);
+                let mut env = base_env();
+                env.hidden = true;
+                env.ordinary_focus = false;
+                if expected == Some(false) {
+                    assert!(matches!(uia_dispatch(&pod, env), UiaDispatch::RevealRefine { .. }));
+                } else {
+                    assert_eq!(uia_dispatch(&pod, env), UiaDispatch::Ignore);
+                    assert!(!reveal_allowed(
+                        RevealPath::Recovery,
+                        true,
+                        proof.explicit_password,
+                        false
+                    ));
+                    let mut ordinary = pod;
+                    ordinary.refine = 0;
+                    let mut env = base_env();
+                    env.hidden = true;
+                    env.ordinary_focus = true;
+                    assert_eq!(uia_dispatch(&ordinary, env), UiaDispatch::ShowFull);
+                    env.ordinary_focus = false;
+                    assert_eq!(uia_dispatch(&ordinary, env), UiaDispatch::Ignore);
+                }
+            }
+            let _ = SetFocus(Some(readonly));
+            let own = gui_thread(GetCurrentThreadId()).unwrap();
+            let proof = classify_native_caret(readonly, &own);
+            assert!(!proof.positive);
+            assert_eq!(proof.explicit_password, None);
             DestroyWindow(root).unwrap();
         }).join();
         unsafe { let _ = CloseDesktop(desktop); }
@@ -2189,7 +3283,7 @@ mod tests {
     }
 
     #[test]
-    fn virtual_child_gone_reclassifies_while_real_gone_hides() {
+    fn shared_child_and_window_gone_reclassify_while_real_gone_hides() {
         use super::*;
         assert_eq!(
             gone_action(OBJID_CLIENT.0, 7, true, true),
@@ -2201,10 +3295,18 @@ mod tests {
         );
         assert_eq!(
             gone_action(OBJID_CLIENT.0, 0, true, true),
+            GoneAction::ReclassifyRevoke
+        );
+        assert_eq!(
+            gone_action(OBJID_CLIENT.0, 0, true, false),
             GoneAction::Hide
         );
         assert_eq!(
             gone_action(OBJID_WINDOW.0, 0, true, true),
+            GoneAction::ReclassifyRevoke
+        );
+        assert_eq!(
+            gone_action(OBJID_WINDOW.0, 0, true, false),
             GoneAction::Hide
         );
         assert_eq!(

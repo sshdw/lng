@@ -10,15 +10,114 @@ on:
 permissions:
   contents: read
 
+env:
+  EXPECTED_VERSION: "10.0.0-rc.1"
+
 jobs:
+  preflight:
+    name: Version, lockfile and guide preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out exact target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Assert checked out commit
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::Checked out commit $actual does not match expected $EXPECTED_SHA"
+            exit 1
+          fi
+          echo "Checked out expected commit $actual"
+      - name: Check version, lockfile and release guide
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys, tomllib
+
+          root = pathlib.Path('.')
+          expected = os.environ['EXPECTED_VERSION']
+          semver = re.compile(
+              r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+              r'(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+              r'(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?'
+              r'(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
+          )
+
+          root_toml = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))
+          core_toml = tomllib.loads((root / 'crates/lng-core/Cargo.toml').read_text(encoding='utf-8'))
+          version = root_toml['package']['version']
+          core_version = core_toml['package']['version']
+          if version != expected:
+              sys.exit(f"Root Cargo.toml version {version!r} != expected {expected!r}")
+          match = semver.fullmatch(version)
+          if not match:
+              sys.exit(f"Version {version!r} is not strict SemVer")
+          if core_version != version:
+              sys.exit(f"crates/lng-core/Cargo.toml version {core_version!r} != {version!r}")
+          dependency = root_toml.get('dependencies', {}).get('lng-core')
+          if dependency != {'path': 'crates/lng-core'}:
+              sys.exit(f"lng-core must be a versionless path dependency, got {dependency!r}")
+
+          lock = tomllib.loads((root / 'Cargo.lock').read_text(encoding='utf-8'))
+          packages = lock.get('package', [])
+          for name in ('lng', 'lng-core'):
+              entries = [entry for entry in packages if entry.get('name') == name]
+              if len(entries) != 1 or entries[0].get('version') != version:
+                  sys.exit(f"Cargo.lock {name} entries {entries!r} do not match version {version!r}")
+
+          major, minor = int(match.group(1)), int(match.group(2))
+          if major == 10:
+              guide = 'V10.md'
+          elif major == 9:
+              guide = 'V9.md'
+          elif major == 8 and minor == 1:
+              guide = 'V81.md'
+          else:
+              sys.exit(f"No release guide configured for version {version}")
+          if not (root / guide).is_file():
+              sys.exit(f"Missing release guide {guide} for version {version}")
+
+          manifest = (root / 'assets/lng.manifest').read_text(encoding='utf-8')
+          manifest_match = re.search(r'<assemblyIdentity\b[^>]*\bversion="([^"]+)"', manifest)
+          expected_manifest = f"{match.group(1)}.{match.group(2)}.{match.group(3)}.0"
+          found_manifest = manifest_match.group(1) if manifest_match else None
+          if not manifest_match or found_manifest != expected_manifest:
+              sys.exit(f"assets/lng.manifest assemblyIdentity version must equal {expected_manifest!r}, got {found_manifest!r}")
+
+          print(f"Preflight OK: version={version}, guide={guide}, manifest={found_manifest}")
+          PY
+
   linux-core:
     name: Test portable core on Linux
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out exact target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Assert checked out commit
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::Checked out commit $actual does not match expected $EXPECTED_SHA"
+            exit 1
+          fi
+          echo "Checked out expected commit $actual"
       - name: Select stable Rust
         run: rustup default stable
       - name: Test lng-core in release mode
@@ -28,12 +127,35 @@ jobs:
 
   windows-x64:
     name: Build, test and package x64
+    needs: preflight
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 25
+    outputs:
+      source_commit: ${{ steps.source.outputs.commit }}
+      zip_sha256: ${{ steps.package.outputs.zip_sha256 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out exact target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Assert checked out commit
+        id: source
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed' }
+          $actual = ($output | Out-String).Trim()
+          $expectedSha = ([string]$env:EXPECTED_SHA).Trim()
+          if ($actual -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') { throw "Invalid checked out commit SHA: '$actual'" }
+          if ($actual -cne $expectedSha) {
+            throw "Checked out commit $actual does not match expected $expectedSha"
+          }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "commit=$actual`n", [Text.UTF8Encoding]::new($false))
+          Write-Host "Checked out expected commit $actual"
       - name: Select stable Rust
         run: rustup default stable-x86_64-pc-windows-msvc
       - name: Build native app and optional plugin
@@ -45,7 +167,37 @@ jobs:
       - name: Test Notepad++ plugin example
         run: cargo test --locked --release --example lng_npp
       - name: Check the portable archive
-        run: ./scripts/package.ps1
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = pwsh -NoProfile -File ./scripts/package.ps1
+          if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed with exit code $LASTEXITCODE" }
+          $output | ForEach-Object { Write-Host $_ }
+          $checksumLines = @($output | Where-Object { $_ -cmatch '\A[0-9a-f]{64}  ' })
+          if ($checksumLines.Count -ne 1) { throw "Expected one checksum line from package.ps1, found $($checksumLines.Count)" }
+          $zipSha256 = $checksumLines[0].Substring(0, 64)
+          if ($zipSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw "Invalid zip SHA-256 output: '$zipSha256'" }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "zip_sha256=$zipSha256`n", [Text.UTF8Encoding]::new($false))
+          Write-Host "Packaged zip SHA-256: $zipSha256"
+      - name: Verify packaged archive and source commit
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ steps.source.outputs.commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedSha = ([string]$env:EXPECTED_SHA).Trim()
+          $expectedVersion = ([string]$env:EXPECTED_VERSION).Trim()
+          if ($expectedSha -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') {
+            throw "Missing or invalid expected commit SHA: '$expectedSha'"
+          }
+          if ([string]::IsNullOrWhiteSpace($expectedVersion)) { throw 'Missing EXPECTED_VERSION' }
+          $zips = @(Get-ChildItem -LiteralPath target/dist -Filter '*.zip' -File)
+          if ($zips.Count -ne 1) { throw "Expected exactly one zip in target/dist, found $($zips.Count)" }
+          $zipPath = $zips[0].FullName
+          $shaPath = "$zipPath.sha256"
+          pwsh -NoProfile -File ./scripts/verify_package.ps1 -ZipPath $zipPath -ShaPath $shaPath -ExpectedCommit $expectedSha -ExpectedVersion $expectedVersion -RepoRoot .
+          if ($LASTEXITCODE -ne 0) { throw "verify_package.ps1 failed with exit code $LASTEXITCODE" }
       - name: Upload Windows release candidate artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -53,5 +205,86 @@ jobs:
           path: |
             target/dist/*.zip
             target/dist/*.sha256
+            target/dist/SOURCE-COMMIT.txt
           if-no-files-found: error
           retention-days: 14
+
+  verify-windows-x64:
+    name: Download and verify x64 artifact
+    needs: windows-x64
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check out exact tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Assert checked out commit matches tested SHA
+        shell: pwsh
+        env:
+          TESTED_SHA: ${{ needs.windows-x64.outputs.source_commit }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed' }
+          $actual = ($output | Out-String).Trim()
+          $testedSha = ([string]$env:TESTED_SHA).Trim()
+          $expectedSha = ([string]$env:EXPECTED_SHA).Trim()
+          if ($testedSha -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') {
+            throw "Missing or invalid tested commit SHA from windows-x64 job: '$testedSha'"
+          }
+          if ($expectedSha -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') {
+            throw "Missing or invalid workflow target commit SHA: '$expectedSha'"
+          }
+          if ($actual -cne $testedSha) {
+            throw "Checked out commit $actual does not match tested artifact commit $testedSha"
+          }
+          if ($actual -cne $expectedSha) {
+            throw "Checked out commit $actual does not match workflow target commit $expectedSha"
+          }
+          Write-Host "Checked out tested commit $actual"
+      - name: Download Windows release candidate artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: lng-windows-x64
+          path: downloaded-artifact
+      - name: Re-verify downloaded archive and source commit
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ needs.windows-x64.outputs.source_commit }}
+          EXPECTED_ZIP_SHA256: ${{ needs.windows-x64.outputs.zip_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedSha = ([string]$env:EXPECTED_SHA).Trim()
+          $expectedVersion = ([string]$env:EXPECTED_VERSION).Trim()
+          $expectedZipSha256 = ([string]$env:EXPECTED_ZIP_SHA256).Trim()
+          if ($expectedSha -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') {
+            throw "Missing or invalid tested commit SHA from windows-x64 job: '$expectedSha'"
+          }
+          if ([string]::IsNullOrWhiteSpace($expectedVersion)) { throw 'Missing EXPECTED_VERSION' }
+          if ($expectedZipSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw "Missing or invalid tested zip SHA-256 from windows-x64 job: '$expectedZipSha256'"
+          }
+          $zips = @(Get-ChildItem -LiteralPath downloaded-artifact -Filter '*.zip' -File)
+          if ($zips.Count -ne 1) { throw "Expected exactly one zip in downloaded-artifact, found $($zips.Count)" }
+          $zipPath = $zips[0].FullName
+          $shaPath = "$zipPath.sha256"
+          if (-not (Test-Path -LiteralPath $shaPath -PathType Leaf)) { throw "Missing external checksum $shaPath" }
+          $sourceCommitPath = Join-Path $zips[0].DirectoryName 'SOURCE-COMMIT.txt'
+          if (-not (Test-Path -LiteralPath $sourceCommitPath -PathType Leaf)) { throw "Missing $sourceCommitPath" }
+          $actualZipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualZipHash -cne $expectedZipSha256) {
+            throw "Downloaded archive SHA-256 $actualZipHash does not match tested zip SHA-256 $expectedZipSha256"
+          }
+          pwsh -NoProfile -File ./scripts/verify_package.ps1 -ZipPath $zipPath -ShaPath $shaPath -ExpectedCommit $expectedSha -ExpectedVersion $expectedVersion -RepoRoot .
+          if ($LASTEXITCODE -ne 0) { throw "verify_package.ps1 failed with exit code $LASTEXITCODE" }
+          $lines = [IO.File]::ReadAllLines($sourceCommitPath, [Text.Encoding]::ASCII)
+          $commitLines = @($lines | Where-Object { $_ -like 'commit=*' })
+          if ($commitLines.Count -ne 1) { throw "SOURCE-COMMIT.txt must contain exactly one commit= line" }
+          $actualCommit = $commitLines[0].Substring('commit='.Length)
+          if ($actualCommit -cne $expectedSha) {
+            throw "SOURCE-COMMIT.txt commit $actualCommit does not match tested SHA $expectedSha"
+          }
+          Write-Host "Downloaded artifact verified for commit $actualCommit"

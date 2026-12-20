@@ -1,6 +1,6 @@
 [package]
 name = "lng-core"
-version = "9.0.0"
+version = "10.0.0-rc.1"
 description = "Portable EN/RU keyboard-layout correction engine for LNG"
 publish = false
 edition = "2021"

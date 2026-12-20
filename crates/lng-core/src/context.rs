@@ -24,6 +24,20 @@ pub struct ContextInfo {
     pub current_bias: f32,
     pub current_confidence: f32,
     pub current_words: bool,
+    /// Structural code/shell/URL/meta language context detected from raw text
+    /// (lets `decide_with_context`/`decide_with_info` enforce the same guards
+    /// as context-aware calls without retaining raw text).
+    pub code_or_shell_context: bool,
+    /// Generic config/technical domain cue in the current sentence.
+    pub technical_domain_cue: bool,
+    /// Caret is at an unclosed opening-quote boundary in the current line.
+    pub open_quote_boundary: bool,
+    /// Previous token is a command/identifier argument context.
+    pub command_argument: bool,
+    /// Immediate social/casual address or greeting cue preceding the caret.
+    pub casual_address_cue: bool,
+    /// Current sentence carries a technical/code/config/identifier cue.
+    pub sentence_technical_cue: bool,
 }
 
 /// Tighter threshold for treating an unknown Latin word's physical Russian
@@ -308,7 +322,7 @@ fn context_words(fragment: &str) -> Vec<ContextWord> {
 /// between letters is a wrong-layout ю key, and a trailing `.` on a chunk that
 /// physically maps to a known Russian word (e.g. "hj,jnf." -> "работаю") is
 /// also treated as part of that word rather than a sentence end.
-fn last_sentence_boundary(s: &str) -> usize {
+pub(crate) fn last_sentence_boundary(s: &str) -> usize {
     let chars: Vec<(usize, char)> = s.char_indices().collect();
     for idx in (0..chars.len()).rev() {
         let (i, c) = chars[idx];
@@ -411,6 +425,12 @@ pub fn analyze_context(context: &str) -> ContextInfo {
         0.0
     };
     let cur_conf = cur_den.min(4.0);
+    let code_or_shell_context = crate::guard::context_pre_guard(context);
+    let technical_domain_cue = crate::guard::technical_domain_cue(context);
+    let open_quote_boundary = crate::guard::context_open_quote_boundary(context);
+    let command_argument = crate::guard::context_command_argument(context);
+    let casual_address_cue = crate::guard::casual_address_cue(context);
+    let sentence_technical_cue = crate::guard::sentence_technical_cue(context);
     if den <= 0.0001 {
         return ContextInfo {
             bias: 0.0,
@@ -419,6 +439,12 @@ pub fn analyze_context(context: &str) -> ContextInfo {
             current_bias: cur_bias,
             current_confidence: cur_conf,
             current_words: current_has_words,
+            code_or_shell_context,
+            technical_domain_cue,
+            open_quote_boundary,
+            command_argument,
+            casual_address_cue,
+            sentence_technical_cue,
         };
     }
     ContextInfo {
@@ -428,6 +454,12 @@ pub fn analyze_context(context: &str) -> ContextInfo {
         current_bias: cur_bias,
         current_confidence: cur_conf,
         current_words: current_has_words,
+        code_or_shell_context,
+        technical_domain_cue,
+        open_quote_boundary,
+        command_argument,
+        casual_address_cue,
+        sentence_technical_cue,
     }
 }
 

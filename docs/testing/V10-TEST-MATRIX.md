@@ -64,7 +64,7 @@ Related documents: [Windows manual verification checklist](WINDOWS-V10-MANUAL.md
 | Public acceptance regression (`tests/v10_acceptance.rs`, `tests/v10_acceptance.tsv`) | **293/293 rows** (1 test function) | Same command; rows are 102 targets, 188 negatives, 3 ambiguity guards (40 `required`), fresh + `Session` groups | **Pass on Linux aarch64** (293/293) |
 | Personalization core integration (`tests/personal_v10.rs`) | **28** | Same command | **Pass on Linux aarch64** |
 | Engine wiring (`tests/personal_wiring_v10.rs`) | **13** | Same command | **Pass on Linux aarch64** |
-| Engine invariants (`tests/v10_engine_a_invariants.rs`) | **11** | Same command | **Pass on Linux aarch64** |
+| Engine invariants (`tests/v10_engine_a_invariants.rs`) | **12** | Same command; includes `isolated_two_letter_collisions_require_sentence_evidence` (isolated `vs`/prior-only collision requires sentence evidence; Russian context still converts) | **Pass on Linux aarch64** |
 | `edit_guard` pure safety seams | **24** | `rustc --test src/edit_guard.rs` (also part of Windows bin tests) | **Pass on Linux aarch64** |
 | `personal_host` pure helpers | **36** | Standalone pure subset (`rustc --test src/personal_host.rs` with `lng_core` rlib); `cfg(windows)` host excluded | **Pass on Linux aarch64** (pure section; Windows host compile-only, live host blocked) |
 | Render preview Python validator | **7/7** | `(cd tools/render_preview && python3 -m unittest -v test_render_preview.py)` | **Pass on Linux aarch64** |

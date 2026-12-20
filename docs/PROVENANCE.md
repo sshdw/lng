@@ -352,7 +352,11 @@ Builders are Python 3 standard-library only. Frozen hashes below match
   this documentation pass).
 - **v10 test verification (Linux aarch64, final code `42aed76`, 2026-12-19):**
   `lng-core` release tests pass 68 library + 28 personalization core + 13
-  engine wiring tests + 11 engine invariants + public acceptance 293/293;
+  engine wiring tests + 12 engine invariants (including
+  `isolated_two_letter_collisions_require_sentence_evidence`, covering the
+  Windows root-test regression where isolated `vs`/prior-only two-letter
+  collision now requires sentence evidence while Russian context still
+  converts) + public acceptance 293/293;
   `edit_guard` 24 pure tests and `personal_host` 36 pure tests;
   `render_preview` 7/7 Python tests and 36 stub glass/backdrop tests; v10
   synthetic preview PNG hashes reproduce. Windows-target `cargo check --tests`

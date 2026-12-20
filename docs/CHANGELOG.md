@@ -32,6 +32,7 @@ Scope is correction safety, bounded local personalization with active engine wir
 - `cfg` in casual Russian context now converts to `сап` only with lexical casual cues; protected English/code/config/identifier/uppercase uses remain unchanged.
 - Short punctuation-key/apostrophe tokens (`'n`, `[p`) and short slang/context collisions (`ye`/`Ye`, `рш`, `jr`) corrected/guarded consistently; `ghvdtn` typo completion requires strong context.
 - Typo/guard regressions closed (punctuation typo handling, short lexical targets, shell/URL/code/config guards); engine invariants updated for lexicon-backed short slang targets.
+- Isolated two-letter collision regression fixed (reported by Windows root tests): `vs` (valid English word/abbreviation colliding with `мы`) now requires sentence evidence; empty context or a numeric session prior alone keeps it unchanged, while Russian sentence context still converts (`vs → мы`). Added invariant test `isolated_two_letter_collisions_require_sentence_evidence` (engine invariants 12).
 - Personalization integrity/replay bugs fixed: global stamp replay floor persists across prune/conflict/eviction, wrong-key loads are non-destructive, atomic replacement failures clean temp files, UIA runtime-id SAFEARRAY parsing hardened, feedback bound to focused element identity.
 - Personalization key/normalization and bias guards hardened: injective canonical typed keys for layout punctuation and non-layout sentence suffixes, Prefer reverse-key collision skip, unknown-target bias branches closed, marginal-only Keep/Prefer application, punctuation suffix normalization.
 - Glass: expired columns no longer contaminate frame statistics or seam interpolation; stationary fade/timer scheduling corrected; preview baseline pinned to `v8.1` (no longer compares `main` to v9 HEAD); 200% production supersampling mismatch removed from previews.
@@ -61,7 +62,7 @@ Scope is correction safety, bounded local personalization with active engine wir
 
 ### Tests
 
-- Linux aarch64 (final code `42aed76`, 2026-12-19): `lng-core` 68 library + 28 personalization core + 13 engine wiring + 11 engine invariants + public acceptance 293/293; `edit_guard` 24 pure; `personal_host` 36 pure; `render_preview` 7/7 Python and 36 stub glass/backdrop tests.
+- Linux aarch64 (final code `42aed76`, 2026-12-19): `lng-core` 68 library + 28 personalization core + 13 engine wiring + 12 engine invariants + public acceptance 293/293; `edit_guard` 24 pure; `personal_host` 36 pure; `render_preview` 7/7 Python and 36 stub glass/backdrop tests.
 - Windows-target `cargo check --locked --target x86_64-pc-windows-msvc --tests` passes locally (compile-only).
 - **Not yet run in this environment:** Windows-native build/tests/package/artifact re-verification runs via GitHub Actions on the PR; exact CI run links, Windows bin/plugin test counts and artifact hashes are recorded in the PR checks and GitHub prerelease notes. Interactive Windows verification (manual sections A–F), the local probe script, native Windows performance/memory measurements and live DPAPI/UIA runtime checks have not been run.
 

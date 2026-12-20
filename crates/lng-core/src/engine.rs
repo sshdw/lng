@@ -17,6 +17,11 @@ use crate::{Direction, Lang};
 const UNKNOWN_ALT_FLOOR: f64 = -7.4;
 const COLLISION_TARGET_CTX: f64 = 0.30;
 const COLLISION_FREQ_DEFICIT: f64 = 1.5;
+/// Two-letter collisions with no sentence evidence may use a directional
+/// session prior only when both readings are nearly tied in frequency and the
+/// target is a low-frequency slang/abbreviation reading; dominant frequency
+/// asymmetries and common words require actual sentence context.
+const COLLISION_PRIOR_ONLY_MAX_FREQ_GAP: f64 = 1.0;
 const LEN2_TARGET_CTX: f64 = 0.12;
 const LEN2_NO_CTX_MARGIN: f64 = 3.0;
 const LEN3_MARGIN: f64 = 1.5;
@@ -1072,7 +1077,14 @@ fn evaluate(
                 let strong_current_ctx = info.current_words
                     && info.current_confidence >= COLLISION_STRONG_MIN_CONFIDENCE
                     && current_support >= COLLISION_STRONG_TARGET_CTX;
-                let enough_ctx = strong_current_ctx || support >= COLLISION_TARGET_CTX;
+                let has_sentence_evidence =
+                    info.current_words || info.confidence > 0.0001;
+                let prior_only_near_tie = n == 2
+                    && (alt.score - raw.score).abs() <= COLLISION_PRIOR_ONLY_MAX_FREQ_GAP
+                    && alt.score <= COMMON_SOURCE_TARGET_FLOOR;
+                let enough_ctx = strong_current_ctx
+                    || (support >= COLLISION_TARGET_CTX
+                        && (has_sentence_evidence || n != 2 || prior_only_near_tie));
                 let raw_common = raw.score >= COLLISION_COMMON_SOURCE_SCORE;
                 let source_protected =
                     raw.score >= alt.score || (dir == Direction::ToEn && raw_common && n <= 3);

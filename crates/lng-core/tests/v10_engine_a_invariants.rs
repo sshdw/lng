@@ -5,7 +5,7 @@
 use lng_core::context::analyze_context;
 use lng_core::{
     correction_context, decide_context, decide_prefix, decide_with_context, tables, Action,
-    Direction, Lang, Trigger,
+    Direction, Lang, Session, Trigger,
 };
 
 fn assert_keep(token: &str, dir: Direction, ctx: &str, prior: f32) {
@@ -790,6 +790,54 @@ fn confidence_uses_signed_evidence() {
         decide_with_context("'n", Direction::ToRu, &quote_info, 0.0),
         None
     );
+}
+
+#[test]
+fn isolated_two_letter_collisions_require_sentence_evidence() {
+    // `vs` is a valid English word/abbreviation colliding with `мы`. Neither
+    // empty context nor a numeric session prior alone may flip it.
+    for prior in [0.0, 0.2, 0.35, 0.45, 0.6, 0.9, 1.0] {
+        let d = decide_context("vs", Direction::ToRu, "", prior);
+        assert_eq!(d.action, Action::Keep, "vs prior={prior} got {:?}", d.output);
+        assert_eq!(d.output, "vs");
+        assert_eq!(correction_context("vs", Direction::ToRu, "", prior), None);
+    }
+    // Mirrors the Windows regression: a real Session prior after Russian text
+    // still passes only a numeric value, and cannot override absent sentence
+    // context for this ambiguous short collision.
+    let mut s = Session::default();
+    s.observe("Я постараюсь не мешать тебе ", "не");
+    let p = s.prior();
+    assert!(p > 0.3 && p <= 1.0, "prior={p}");
+    assert_eq!(correction_context("vs", Direction::ToRu, "", p), None);
+    assert_eq!(decide_context("vs", Direction::ToRu, "", p).action, Action::Keep);
+    let empty = analyze_context("");
+    assert_eq!(
+        decide_with_context("vs", Direction::ToRu, &empty, p),
+        None
+    );
+
+    // Real Russian sentence evidence still converts.
+    assert_replace("vs", Direction::ToRu, "Я хочу ", "мы");
+    assert_replace("vs", Direction::ToRu, "Я постараюсь не мешать тебе ", "мы");
+    assert_keep("vs", Direction::ToRu, "I just don't know what to ", 0.0);
+
+    // Near-tie slang collision keeps the acceptance rapid-continuation path.
+    let jr = decide_context("jr", Direction::ToRu, "", 0.8);
+    assert_eq!(jr.action, Action::Replace);
+    assert_eq!(jr.output, "ок");
+
+    // Adjacent two-letter valid English words isolated (empty or prior-only)
+    // remain unchanged in both directions.
+    for word in [
+        "ok", "no", "hi", "of", "he", "on", "in", "at", "to", "is", "it", "be", "by",
+        "do", "go", "if", "me", "my", "or", "so", "up", "us", "we", "am", "an", "as",
+    ] {
+        for dir in [Direction::ToRu, Direction::ToEn] {
+            assert_keep(word, dir, "", 0.0);
+            assert_keep(word, dir, "", 0.9);
+        }
+    }
 }
 
 #[test]

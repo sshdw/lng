@@ -28,6 +28,10 @@ pub struct Analysis {
 }
 
 pub fn collapse_runs(word: &str, min_run: usize) -> String {
+    limit_runs(word, min_run, 1)
+}
+
+fn limit_runs(word: &str, min_run: usize, retained: usize) -> String {
     let chars: Vec<char> = word.chars().collect();
     let mut out = String::with_capacity(word.len());
     let mut i = 0;
@@ -37,11 +41,9 @@ pub fn collapse_runs(word: &str, min_run: usize) -> String {
         while j < chars.len() && chars[j] == c {
             j += 1;
         }
-        out.push(c);
-        if j - i < min_run {
-            for _ in i + 1..j {
-                out.push(c);
-            }
+        let count = if j - i < min_run { j - i } else { retained };
+        for _ in 0..count {
+            out.push(c);
         }
         i = j;
     }
@@ -85,6 +87,22 @@ pub fn analyze(lang: Lang, word: &str) -> Analysis {
             model,
             unscorable: false,
         };
+    }
+    // A stretch can start from a genuine double ("sleeep" -> "sleep").
+    // Require a common base so rare paired spellings do not displace an
+    // existing literal reading. Keep the original run on output.
+    let paired = limit_runs(word, 3, 2);
+    if paired != word {
+        if let Some(score) = lex.lookup(&paired).filter(|&s| s >= -6.0) {
+            return Analysis {
+                score: score - NORMALIZED_PENALTY,
+                known: true,
+                exact: false,
+                normalized: true,
+                model: tables::trigram(lang).score(&paired),
+                unscorable: false,
+            };
+        }
     }
     match tables::trigram(lang).score(word) {
         Some(model) => Analysis {

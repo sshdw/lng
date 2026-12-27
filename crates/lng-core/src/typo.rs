@@ -2,12 +2,13 @@
 //!
 //! Search only runs after physical layout mapping produced a target string
 //! that is not an exact lexicon word (or only a normalized stretched form),
-//! and only with strong current target-language evidence. Candidates are
+//! either with strong current target-language evidence or to refine an
+//! already accepted high-evidence layout conversion. Candidates are
 //! generated over the target language alphabet, bounded in length and count,
-//! and verified against the embedded lexicon hashes. Same-layout typos,
-//! names, slang, elongations and valid source words never enter this path.
+//! and verified against the embedded lexicon hashes. The engine protects
+//! known source words and expressive runs before entering this path.
 
-use crate::{tables, Lang};
+use crate::{layout, score, tables, Lang};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TypoOp {
@@ -54,49 +55,45 @@ fn alphabet(lang: Lang) -> Vec<char> {
     }
 }
 
-fn offer(
-    found: &mut Vec<TypoCandidate>,
-    candidate: String,
-    bonus: f64,
-    op: TypoOp,
-    lang: Lang,
-    min_score: f64,
-) {
-    if candidate.chars().count() < MIN_CANDIDATE_LEN {
-        return;
-    }
-    if found.iter().any(|c| c.word == candidate) {
-        // Keep the better-scoring generation of the same spelling.
-        let lex = tables::lexicon(lang).lookup(&candidate);
-        if let Some(score) = lex {
-            if let Some(existing) = found.iter_mut().find(|c| c.word == candidate) {
-                let adjusted = score + bonus;
-                if adjusted > existing.adjusted {
-                    existing.adjusted = adjusted;
-                    existing.lex_score = score;
-                    existing.op = op;
-                }
-            }
-        }
-        return;
-    }
-    if let Some(score) = tables::lexicon(lang).lookup(&candidate) {
-        if score >= min_score {
-            found.push(TypoCandidate {
-                word: candidate,
-                lex_score: score,
-                adjusted: score + bonus,
-                op,
-            });
-        }
+// Offsets into LATIN_LO and RUS_LO. Consecutive letter rows are staggered.
+// The grave accent / ё key in row zero has one alphabet neighbour below.
+fn key_position(lang: Lang, c: char) -> Option<(i32, i32)> {
+    let keys = match lang {
+        Lang::En => layout::LATIN_LO,
+        Lang::Ru => layout::RUS_LO,
+    };
+    let i = keys.chars().position(|k| k == c)? as i32;
+    Some(match i {
+        0 => (0, 0),
+        1..=12 => (1, i - 1),
+        13..=23 => (2, i - 13),
+        _ => (3, i - 24),
+    })
+}
+
+fn adjacent(a: (i32, i32), b: (i32, i32)) -> bool {
+    let (top, bottom) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+    match bottom.0 - top.0 {
+        0 => (top.1 - bottom.1).abs() == 1,
+        1 => matches!(top.1 - bottom.1, 0 | 1),
+        _ => false,
     }
 }
 
-/// Find the best bounded DL1 known-target candidate for `literal_lower`.
-/// Returns None when no candidate passes the frequency floor or when the top
-/// two candidates are not clearly separated.
+/// The context path may initiate a correction and retains the common-word
+/// floor and frequency ranking. Refinement is restricted to a unique hit.
+#[derive(Clone, Copy, PartialEq)]
+enum Search {
+    Context,
+    Refine,
+}
+
 pub(crate) fn find_typo_candidate(lang: Lang, literal_lower: &str) -> Option<TypoCandidate> {
-    let chars: Vec<char> = literal_lower.chars().collect();
+    search(lang, literal_lower, Search::Context)
+}
+
+fn search(lang: Lang, literal_lower: &str, mode: Search) -> Option<TypoCandidate> {
+    let chars: Vec<_> = literal_lower.chars().take(MAX_LITERAL_LEN + 1).collect();
     let n = chars.len();
     if !(MIN_LITERAL_LEN..=MAX_LITERAL_LEN).contains(&n) {
         return None;
@@ -105,108 +102,84 @@ pub(crate) fn find_typo_candidate(lang: Lang, literal_lower: &str) -> Option<Typ
     if !chars.iter().all(|c| alpha.contains(c)) {
         return None;
     }
+    let refine = mode == Search::Refine;
+    let min_score = if refine { -6.5 } else { MIN_CANDIDATE_SCORE };
     let mut found: Vec<TypoCandidate> = Vec::new();
-    let mut generated = 0usize;
-
-    // Deletion (literal contains one extra letter).
-    if n - 1 >= MIN_LITERAL_LEN {
-        for i in 0..n {
-            if generated >= MAX_GENERATED {
-                break;
+    let mut generated = 0;
+    // Reuse one spelling buffer across all misses, including the full
+    // internal-insertion alphabet. Deduplicate alternate edits of a run.
+    let mut scratch = String::with_capacity(literal_lower.len() + 2);
+    let mut offer = |pos: usize, skip: usize, replacement: &[char], bonus: f64, op| {
+        if generated >= MAX_GENERATED {
+            return;
+        }
+        generated += 1;
+        scratch.clear();
+        scratch.extend(&chars[..pos]);
+        scratch.extend(replacement);
+        scratch.extend(&chars[pos + skip..]);
+        let Some(score) = tables::lexicon(lang).lookup(&scratch) else {
+            return;
+        };
+        if score < min_score {
+            return;
+        }
+        if let Some(existing) = found.iter_mut().find(|c| c.word == scratch) {
+            if score + bonus > existing.adjusted {
+                existing.adjusted = score + bonus;
+                existing.op = op;
             }
-            let mut cand: String = chars[..i].iter().collect();
-            cand.extend(chars[i + 1..].iter());
-            offer(
-                &mut found,
-                cand,
-                0.15,
-                TypoOp::Deletion,
-                lang,
-                MIN_CANDIDATE_SCORE,
-            );
-            generated += 1;
+            return;
+        }
+        found.push(TypoCandidate {
+            word: scratch.clone(),
+            lex_score: score,
+            adjusted: score + bonus,
+            op,
+        });
+    };
+
+    if n > MIN_CANDIDATE_LEN {
+        for i in 0..n {
+            if !refine || (i > 0 && chars[i - 1] == chars[i]) {
+                offer(i, 1, &[], 0.15, TypoOp::Deletion);
+            }
         }
     }
-
-    // Insertion (literal omitted one internal letter). Appending at the start
-    // or end changes a different word/prefix and is handled by caret/prefix
-    // guards instead, never as an internal typo. Inserting a copy next to the
-    // same letter restores a doubled letter, a common typing omission, and is
-    // weighted accordingly.
+    // Internal omissions only. Never complete an unfinished token.
     for pos in 1..n {
         for &c in &alpha {
-            if generated >= MAX_GENERATED {
-                break;
-            }
-            let doubles = (pos > 0 && chars[pos - 1] == c) || (pos < n && chars[pos] == c);
-            let bonus = if doubles {
+            let bonus = if chars[pos - 1] == c || chars[pos] == c {
                 REPEATED_LETTER_BONUS
             } else {
                 INSERTION_BONUS
             };
-            let mut cand: String = chars[..pos].iter().collect();
-            cand.push(c);
-            cand.extend(chars[pos..].iter());
-            offer(
-                &mut found,
-                cand,
-                bonus,
-                TypoOp::Insertion,
-                lang,
-                MIN_CANDIDATE_SCORE,
-            );
-            generated += 1;
+            offer(pos, 0, &[c], bonus, TypoOp::Insertion);
         }
     }
-
-    // Substitution.
-    for i in 0..n {
+    // Context retains general substitutions. Refinement can only
+    // substitute a physically adjacent key on the same keyboard.
+    for (i, &ch) in chars.iter().enumerate() {
+        let key = key_position(lang, ch)?;
         for &c in &alpha {
-            if generated >= MAX_GENERATED {
-                break;
+            if c != ch && (!refine || adjacent(key, key_position(lang, c)?)) {
+                offer(i, 1, &[c], 0.0, TypoOp::Substitution);
             }
-            if c == chars[i] {
-                continue;
-            }
-            let mut cand: String = chars[..i].iter().collect();
-            cand.push(c);
-            cand.extend(chars[i + 1..].iter());
+        }
+    }
+    for (i, pair) in chars.windows(2).enumerate() {
+        if pair[0] != pair[1] {
             offer(
-                &mut found,
-                cand,
-                0.0,
-                TypoOp::Substitution,
-                lang,
-                MIN_CANDIDATE_SCORE,
+                i,
+                2,
+                &[pair[1], pair[0]],
+                TRANSPOSITION_BONUS,
+                TypoOp::Transposition,
             );
-            generated += 1;
         }
     }
 
-    // Adjacent transposition.
-    for i in 0..n.saturating_sub(1) {
-        if generated >= MAX_GENERATED {
-            break;
-        }
-        if chars[i] == chars[i + 1] {
-            continue;
-        }
-        let mut cand: String = chars[..i].iter().collect();
-        cand.push(chars[i + 1]);
-        cand.push(chars[i]);
-        cand.extend(chars[i + 2..].iter());
-        offer(
-            &mut found,
-            cand,
-            TRANSPOSITION_BONUS,
-            TypoOp::Transposition,
-            lang,
-            MIN_CANDIDATE_SCORE,
-        );
-        generated += 1;
-    }
-
-    if found.is_empty() {
+    if found.is_empty() || (refine && found.len() != 1) {
         return None;
     }
     found.sort_by(|a, b| {
@@ -219,6 +192,63 @@ pub(crate) fn find_typo_candidate(lang: Lang, literal_lower: &str) -> Option<Typ
         return None;
     }
     Some(found.remove(0))
+}
+
+/// Refine an accepted lowercase layout conversion. Compare per-transition
+/// likelihoods so insertion/deletion are not rewarded for shorter strings.
+pub(crate) fn refine_literal(lang: Lang, literal: &str, strong: bool) -> Option<TypoCandidate> {
+    let n = literal.chars().count();
+    let min_len = if strong { 5 } else { 6 };
+    if !(min_len..=MAX_LITERAL_LEN).contains(&n) || is_truncated_prefix(lang, literal) {
+        return None;
+    }
+    // Both alphabets fit a single bitset. Reject low-diversity key mashes.
+    let mut distinct = 0u64;
+    for c in literal.chars() {
+        distinct |= 1 << (c as u32 % 64);
+    }
+    if distinct.count_ones() < 4 {
+        return None;
+    }
+    let model = tables::trigram(lang);
+    let worst = model.min_step_logp(literal)?;
+    if worst > -2.5 {
+        return None;
+    }
+    let candidate = search(lang, literal, Search::Refine)?;
+    if score::protected_identifier(&candidate.word)
+        || score::protected_russian_abbreviation(&candidate.word)
+    {
+        return None;
+    }
+    // Keep short weak-context guesses literal. Swaps conserve the exact
+    // letter inventory and are stronger evidence than changing a letter.
+    if !strong && n < 7 && candidate.op != TypoOp::Transposition {
+        return None;
+    }
+    // Vowel stretches and repeated word endings are common chat emphasis.
+    // Require an internal extra consonant for a new deletion.
+    if candidate.op == TypoOp::Deletion {
+        let (index, (extra, _)) = literal
+            .chars()
+            .zip(candidate.word.chars())
+            .enumerate()
+            .find(|(_, (a, b))| a != b)?;
+        if index < 2 || "aeiouyаеёиоуыэюя".contains(extra) {
+            return None;
+        }
+    }
+    if candidate.op == TypoOp::Insertion && worst > -4.0 {
+        return None;
+    }
+    let steps = (n + 1) as f64;
+    let repaired_steps = (candidate.word.chars().count() + 1) as f64;
+    let gain = model.score(&candidate.word)? * steps / repaired_steps - model.score(literal)?;
+    let min_gain = match candidate.op {
+        TypoOp::Transposition | TypoOp::Deletion => 1.5,
+        _ => 3.0,
+    };
+    (gain >= min_gain).then_some(candidate)
 }
 
 /// True when `literal_lower` is a strict prefix of a known exact word formed
@@ -269,4 +299,103 @@ pub(crate) fn has_close_append_completion(lang: Lang, word: &str, target_score: 
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Direction::{ToEn, ToRu};
+    use crate::{decide_context, decide_context_personal, decide_prefix, Action};
+
+    #[test]
+    fn keyboard_adjacency_respects_stagger_and_row_edges() {
+        for (lang, a, b, expected) in [
+            (Lang::En, 'q', 'a', true),
+            (Lang::En, 'w', 'a', true),
+            (Lang::En, 'q', 's', false),
+            (Lang::En, 'p', 'a', false),
+            (Lang::Ru, 'у', 'к', true),
+            (Lang::Ru, 'ё', 'й', true),
+            (Lang::Ru, 'ъ', 'ф', false),
+            (Lang::Ru, 'э', 'я', false),
+            (Lang::Ru, 'и', 'и', false),
+        ] {
+            let a = key_position(lang, a).unwrap();
+            let b = key_position(lang, b).unwrap();
+            assert_eq!(adjacent(a, b), expected);
+            assert_eq!(adjacent(b, a), expected);
+        }
+    }
+
+    #[test]
+    fn refine_only_unambiguous_bounded_words() {
+        // The missing vowel could give better, bitter or butter.
+        assert!(search(Lang::En, "btter", Search::Refine).is_none());
+        for literal in ["btter", "qxqxqxqx", "buil_ding", "abcdefghijklmnopqrstu"] {
+            assert!(refine_literal(Lang::En, literal, true).is_none());
+        }
+        assert!(refine_literal(Lang::Ru, "псеок", false).is_none());
+        assert!(refine_literal(Lang::Ru, "псеок", true).is_some());
+    }
+
+    #[test]
+    fn refine_literal_layout_with_one_edit_and_preserve_suffix() {
+        for (token, dir, expected, op) in [
+            ("ощгкфтд!", ToEn, "journal!", TypoOp::Transposition),
+            ("ckflcjnb", ToRu, "сладости", TypoOp::Transposition),
+            ("rfybrrks", ToRu, "каникулы", TypoOp::Substitution),
+            ("вумдщзьуте", ToEn, "development", TypoOp::Insertion),
+            ("cjctllrf", ToRu, "соседка", TypoOp::Deletion),
+        ] {
+            let d = decide_context(token, dir, "", 0.0);
+            assert_eq!(d.action, Action::Replace, "{token}");
+            assert_eq!(d.output, expected);
+            assert_eq!(d.reason, op.reason());
+            assert!(d.features.typo_corrected);
+            let unbiased = decide_context_personal(token, dir, "", 0.0, |_| None);
+            assert_eq!(unbiased.output, d.output);
+            assert_eq!(unbiased.confidence, d.confidence);
+            assert_eq!(decide_prefix(token, dir, "", 0.0).action, Action::Keep);
+        }
+    }
+
+    #[test]
+    fn preserve_exact_words_and_expressive_runs_including_real_doubles() {
+        for (token, dir, expected) in [
+            ("ghbywtccf", ToRu, "принцесса"),
+            ("ljhjujjq", ToRu, "дорогоой"),
+            ("ghfplybrr", ToRu, "праздникк"),
+            ("ghbdtttn", ToRu, "привееет"),
+            ("нуыыы", ToEn, "yesss"),
+            ("ифдддщщты", ToEn, "ballloons"),
+        ] {
+            let d = decide_context(token, dir, "", 0.0);
+            assert_eq!(d.output, expected);
+            assert!(!d.features.typo_corrected);
+        }
+        assert!(score::analyze(Lang::En, "ballloons").normalized);
+        assert!(score::analyze(Lang::En, "sleeep").normalized);
+    }
+
+    #[test]
+    fn refinement_cannot_rescue_abstentions_or_bypass_guards() {
+        for (token, dir, context) in [
+            ("здтфуе", ToEn, ""),
+            ("journal", ToRu, ""),
+            ("jouranl", ToRu, "Today we read a "),
+            ("ballloons", ToRu, ""),
+            ("соседдка", ToEn, "По дороге встретилась "),
+            ("--ckflcjnb", ToRu, ""),
+            ("ckflCjnb", ToRu, ""),
+            ("cjctllrf_2", ToRu, ""),
+            ("ощгкфтд", ToEn, "https://docs.example/"),
+            ("ощгкфтд", ToEn, "const "),
+            ("rfybrrks", ToRu, "git checkout "),
+        ] {
+            let d = decide_context_personal(token, dir, context, 0.0, |_| Some(1.0));
+            assert_eq!(d.action, Action::Keep, "{token} {context:?}");
+            assert_eq!(d.output, token);
+            assert!(!d.features.typo_corrected);
+        }
+    }
 }

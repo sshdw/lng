@@ -1519,23 +1519,71 @@ fn best_mapped(
     personal: PersonalMode<'_>,
     trace: &mut PersonalTrace,
 ) -> Option<Accepted> {
-    let mut best: Option<Accepted> = None;
+    let mut best: Option<(Accepted, Mapping)> = None;
     for m in token_candidates(token, dir) {
-        if let Some(a) = evaluate(
-            &m,
-            dir,
-            info,
-            session_prior,
-            tech_cue,
-            personal,
-            trace,
-        ) {
-            if best.as_ref().is_none_or(|b| a.rank > b.rank) {
-                best = Some(a);
+        if let Some(a) = evaluate(&m, dir, info, session_prior, tech_cue, personal, trace) {
+            if best.as_ref().is_none_or(|(b, _)| a.rank > b.rank) {
+                best = Some((a, m));
             }
         }
     }
-    best
+    // Only refine the winning literal. This path can neither turn Keep
+    // into Replace nor displace an exact word or a better suffix split.
+    let (literal, m) = best?;
+    let strong = info.current_words
+        && info.current_confidence >= TYPO_MIN_CURRENT_CONF
+        && current_evidence_support(info, dir) >= TYPO_MIN_CURRENT_SUPPORT;
+    if literal.features.typo_corrected
+        || m.case != layout::CaseMode::Lower
+        || m.punct_keys
+        || m.len < 5
+        || m.suffix.chars().count() > 1
+        || (dir == Direction::ToRu && m.suffix.starts_with(['.', ',']))
+        || tech_cue
+        || info.sentence_technical_cue
+        || info.command_argument
+        || info.code_or_shell_context
+        || info.open_quote_boundary
+        || (!strong && (info.current_words || literal.features.support < 0.0))
+        || tables::lexicon(dir.target()).lookup(&m.alt).is_some()
+        || has_long_run(&m.alt)
+        || translit_blocked(&m, dir)
+    {
+        return Some(literal);
+    }
+    let src_ceiling = if strong { TYPO_MAX_SRC_AVG } else { -2.7 };
+    let raw = score::analyze(dir.source(), &m.raw);
+    if raw.known
+        || raw
+            .model
+            .is_none_or(|v| v / (m.len + 1) as f64 > src_ceiling)
+    {
+        return Some(literal);
+    }
+    let Some(candidate) = typo::refine_literal(dir.target(), &m.alt, strong) else {
+        return Some(literal);
+    };
+    let alt = score::analyze(dir.target(), &m.alt);
+    let gain = candidate.lex_score - alt.score;
+    if gain < TYPO_MIN_GAIN_OVER_LITERAL
+        || (alt.normalized && candidate.op != typo::TypoOp::Deletion)
+    {
+        return Some(literal);
+    }
+    let typo = accepted(
+        candidate.word + &m.suffix,
+        literal.rank,
+        candidate.op.reason(),
+        dir,
+        m.len,
+        info,
+        effective_support(info, session_prior, dir),
+        current_evidence_support(info, dir),
+        gain,
+        true,
+        0.0,
+    );
+    personalize_typo(typo, personal, trace)
 }
 
 fn decide_parts(

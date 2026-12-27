@@ -1418,8 +1418,50 @@ fn clause(s: &str) -> bool {
     )
 }
 
+// Punctuation inside an ordinary parenthetical or quoted mention is not
+// a new request anchor. This state is only for preface semicolons; active
+// responses and the legacy label/quote grammar keep their own rules.
+#[derive(Default)]
+struct PrefacePunctuation {
+    round: usize,
+    square: usize,
+    quote: Option<char>,
+    escaped: bool,
+}
+impl PrefacePunctuation {
+    fn separator(&mut self, Event { c, prev, next, .. }: Event) -> bool {
+        if self.escaped {
+            self.escaped = false;
+        } else if c == '\\' {
+            self.escaped = true;
+        } else if let Some(close) = self.quote {
+            let apostrophe = matches!(c, '\'' | '’')
+                && prev.is_some_and(char::is_alphanumeric)
+                && next.is_some_and(char::is_alphanumeric);
+            if c == close && !apostrophe {
+                self.quote = None;
+            }
+        } else {
+            match c {
+                '(' => self.round += 1,
+                ')' => self.round = self.round.saturating_sub(1),
+                '[' => self.square += 1,
+                ']' => self.square = self.square.saturating_sub(1),
+                '“' | '«' | '‘' => self.quote = wrapper(c),
+                '"' | '\'' | '`' if !prev.is_some_and(char::is_alphanumeric) => {
+                    self.quote = Some(c);
+                }
+                ';' => return self.round == 0 && self.square == 0,
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 struct Response {
+    preface: PrefacePunctuation,
     start: usize,
     anchor: Anchor,
     active: bool,
@@ -1432,7 +1474,7 @@ struct Response {
     opaque: bool,
 }
 impl Response {
-    fn observe(&mut self, line: &str, Event { i, c, prev, next }: Event) {
+    fn observe(&mut self, line: &str, event @ Event { i, c, prev, next }: Event) {
         if self.opaque {
             return;
         }
@@ -1451,6 +1493,7 @@ impl Response {
             self.pending = false;
             self.terminal = false;
         }
+        let preface_separator = !self.active && self.preface.separator(event);
         if self.active {
             if self.escape {
                 self.escape = false;
@@ -1495,10 +1538,15 @@ impl Response {
             }
         } else if separated && matches!(c, '"' | '“' | '«' | '‘' | '\'') {
             self.mentioned = wrapper(c);
+        } else if preface_separator {
+            // A preface licenses an independent imperative, not a bare noun.
+            self.start = i + c.len_utf8();
+            self.anchor = Anchor::Imperative;
         } else if matches!(c, ':' | '：' | '>') {
             let chunk = &line[self.start..i];
             if label(chunk, self.anchor, true) {
                 self.active = true;
+                self.preface = PrefacePunctuation::default();
                 self.terminal = false;
                 self.pending = false;
             } else {

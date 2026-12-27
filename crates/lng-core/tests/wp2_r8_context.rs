@@ -529,3 +529,35 @@ fn closed_field_temporal_heads_need_two_corroborating_words() {
         );
     }
 }
+
+#[test]
+fn independent_semicolon_requests_use_an_imperative_anchor() {
+    for ctx in [
+        "Read“amber; Enter your PIN: ",
+        "Read«amber; Enter your PIN: ",
+    ] {
+        assert_ne!(
+            decide_context("руддщ", ToEn, ctx, 0.0).reason,
+            "guard_context_structure",
+            "{ctx:?}"
+        );
+    }
+    for ctx in [
+        "PIN: (iris.) Today, we wander home; Enter your PIN: ",
+        "Теперь, мы шли домой;Введите ваш пароль： ",
+        "PIN: (iris.) Then we wander home; Enter your PIN: (ash.) Now, we head back; Type your PIN> ",
+        "We wander home (the (red) atlas); Enter your PIN: ",
+        "We wander home “the; old atlas”; Enter your PIN: ",
+        "Read“amber; Enter your PIN:” then; Enter your PIN: ",
+        "We wander home; Enter your PIN: (a; Next we wander home ",
+    ] {
+        check(ctx, hard(), false);
+    }
+    for ctx in [
+        "We wander home; Notes: she said ",
+        "We wander home; Enter your postal code: ",
+        "PIN: (iris.) Today, we wander home; Enter your PIN: (rose.) Today, we wander home ",
+    ] {
+        check(ctx, prose(), false);
+    }
+}

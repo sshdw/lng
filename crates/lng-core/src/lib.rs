@@ -17,9 +17,10 @@ pub mod translit;
 pub mod typo;
 pub mod v81;
 
+pub use context::{prepare_context, PreparedContext};
 pub use decision::{
     decide, decide_context, decide_context_personal, decide_prefix, decide_prefix_personal,
-    decide_with_info, Action, Decision, DecisionFeatures, Trigger,
+    decide_prepared, decide_with_info, Action, Decision, DecisionFeatures, Trigger,
 };
 pub use engine::{
     correction, correction_context, correction_context_personal, decide_with_context, Run,

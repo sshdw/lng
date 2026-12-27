@@ -1593,7 +1593,7 @@ fn best_mapped(
 fn decide_parts(
     token: &str,
     dir: Direction,
-    context_before: Option<&str>,
+    prepared: Option<&context::PreparedContext>,
     info: &ContextInfo,
     session_prior: f32,
     trigger: Trigger,
@@ -1626,9 +1626,7 @@ fn decide_parts(
     if token.is_empty() || token.chars().count() > 33 {
         return keep("length_limit", false, base_features);
     }
-    if kazakh::contains_specific(token)
-        || context_before.is_some_and(kazakh::context_is_kazakh)
-    {
+    if kazakh::contains_specific(token) || prepared.is_some_and(|p| p.other_cyrillic) {
         return keep("kazakh_guard", true, base_features);
     }
     let token_lower = token.to_lowercase();
@@ -1647,18 +1645,18 @@ fn decide_parts(
     if guard::looks_like_identifier(token) {
         return keep("identifier_structure", true, base_features);
     }
-    if context_before.is_none() && info.command_argument {
+    if prepared.is_none() && info.command_argument {
         return keep("guard_command_argument", true, base_features);
     }
-    if context_before.is_none() && info.code_or_shell_context {
+    if prepared.is_none() && info.code_or_shell_context {
         return keep("guard_context_structure", true, base_features);
     }
-    if let Some(context) = context_before {
-        if let Some(reason) = guard::context_guard_reason(token, dir, context) {
+    if let Some(p) = prepared {
+        if let Some(reason) = p.guards.reasons[guard::direction_slot(dir)] {
             return keep(reason, true, base_features);
         }
     }
-    if context_before.is_none() && info.open_quote_boundary {
+    if info.open_quote_boundary {
         let bare_len = token
             .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '…' | '—'))
             .chars()
@@ -1667,8 +1665,7 @@ fn decide_parts(
             return keep("guard_quoted_literal", true, base_features);
         }
     }
-    let tech_cue =
-        context_before.is_some_and(guard::technical_domain_cue) || info.technical_domain_cue;
+    let tech_cue = info.technical_domain_cue;
     let mut trace = PersonalTrace::default();
     match best_mapped(
         token,
@@ -1712,12 +1709,12 @@ pub(crate) fn decide_context_impl(
     context_before: &str,
     session_prior: f32,
 ) -> Decision {
-    let info = context::analyze_context(context_before);
+    let prepared = context::prepare_context(context_before);
     decide_parts(
         token,
         dir,
-        Some(context_before),
-        &info,
+        Some(&prepared),
+        &prepared.info,
         session_prior,
         Trigger::Boundary,
         PersonalMode::Disabled,
@@ -1731,18 +1728,34 @@ pub(crate) fn decide_context_personal_impl(
     session_prior: f32,
     bias: &dyn Fn(&str) -> Option<f64>,
 ) -> Decision {
-    let info = context::analyze_context(context_before);
+    let prepared = context::prepare_context(context_before);
     decide_parts(
         token,
         dir,
-        Some(context_before),
-        &info,
+        Some(&prepared),
+        &prepared.info,
         session_prior,
         Trigger::Boundary,
         PersonalMode::Bias(bias),
     )
 }
 
+pub(crate) fn decide_prepared_impl(
+    token: &str,
+    dir: Direction,
+    prepared: &context::PreparedContext,
+    prior: f32,
+) -> Decision {
+    decide_parts(
+        token,
+        dir,
+        Some(prepared),
+        &prepared.info,
+        prior,
+        Trigger::Boundary,
+        PersonalMode::Disabled,
+    )
+}
 pub(crate) fn decide_with_info_impl(
     token: &str,
     dir: Direction,

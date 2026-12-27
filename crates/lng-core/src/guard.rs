@@ -2,8 +2,6 @@
 //! Pure std; all checks are generic features (punctuation shape, keyword and
 //! domain cues, prompts, URLs/paths, quote spans), never acceptance fixtures.
 
-use std::borrow::Cow;
-
 use crate::context;
 use crate::score;
 use crate::Direction;
@@ -314,7 +312,7 @@ pub(crate) fn current_line(context_before: &str) -> &str {
     let start = context_before
         .char_indices()
         .rev()
-        .find(|&(_, c)| matches!(c, '\n' | '\r'))
+        .find(|&(_, c)| crate::context::physical_break(c))
         .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     &context_before[start..]
@@ -592,397 +590,779 @@ fn is_shell_escape(quote: Option<char>, next: char) -> bool {
     }
 }
 
-fn shell_argument(raw: &str) -> Cow<'_, str> {
-    if !raw.contains(['\'', '"', '\\']) {
-        return Cow::Borrowed(raw);
-    }
-    let mut quote = None;
-    let mut argument = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(open) if open == c => quote = None,
-            None if matches!(c, '\'' | '"') => quote = Some(c),
-            _ if c == '\\'
-                && chars
-                    .peek()
-                    .is_some_and(|&next| is_shell_escape(quote, next)) =>
-            {
-                argument.extend(chars.next());
-            }
-            _ => argument.push(c),
-        }
-    }
-    Cow::Owned(argument)
-}
-
-#[derive(Default)]
-struct CommandSegment {
-    has_head: bool,
-    plausible_head: bool,
-    known_head: bool,
-    confirmed_head: bool,
-    lexical_head: bool,
-    first_argument: bool,
-    prose_object: bool,
-    wrapper: bool,
-    named_option: bool,
-    terminator: bool,
-    check_continuation: bool,
-    prose_continuation: bool,
-}
-
-impl CommandSegment {
-    fn push(&mut self, raw: &str) {
-        if self.terminator {
-            if self.check_continuation {
-                self.prose_continuation =
-                    matches!(raw, "then" | "but" | "so" | "and" | "or" | "now");
-                self.check_continuation = false;
-            }
-            return;
-        }
-        let arg = shell_argument(raw);
-        let arg = arg.as_ref();
-        if arg == "--" {
-            self.terminator = true;
-            self.check_continuation = self.prose_object && raw == "--" && !self.named_option;
-            return;
-        }
-        // An ambiguous verb followed by a noun phrase ("curl the ribbons")
-        // is not a command without independent option syntax.
-        if self.first_argument && self.lexical_head {
-            self.prose_object = matches!(
-                arg,
-                "the"
-                    | "a"
-                    | "an"
-                    | "my"
-                    | "your"
-                    | "his"
-                    | "her"
-                    | "our"
-                    | "their"
-                    | "this"
-                    | "that"
-                    | "these"
-                    | "those"
-            ) && arg == raw;
-        }
-        self.first_argument = !self.has_head;
-        if !self.has_head || self.wrapper {
-            let known = known_cli_program(arg);
-            self.known_head |= known;
-            self.lexical_head = known
-                && crate::tables::lexicon(crate::Lang::En)
-                    .lookup(arg)
-                    .is_some();
-            // These executable names are also ordinary English words.
-            // A spoken dash after one of them is not a hard CLI boundary.
-            self.confirmed_head |= known && !matches!(arg, "cargo" | "curl" | "fish" | "pip");
-        }
-        self.wrapper = !self.has_head && matches!(arg, "command" | "time");
-        if !self.has_head {
-            const PROSE_HEADS: &[&str] = &[
-                "a", "an", "and", "he", "her", "his", "i", "it", "my", "our", "she", "so", "that",
-                "the", "their", "these", "they", "this", "those", "we", "well", "you", "your",
-            ];
-            self.plausible_head = arg.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && arg
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-                && !PROSE_HEADS
-                    .iter()
-                    .any(|word| arg.eq_ignore_ascii_case(word));
-            self.has_head = true;
-        }
-        self.named_option |= is_cli_option(arg);
-    }
-
-    fn has_command_evidence(&self) -> bool {
-        (self.known_head && !self.prose_continuation) || self.named_option
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 enum CliCue {
+    #[default]
     None,
     Syntax,
     PositionalArguments,
 }
-
-/// Quotes preserve whitespace and separators inside one argument. Only the
-/// active command segment can establish a positional argument boundary.
-fn cli_cue(line: &str) -> CliCue {
-    // Canonicalize only shell syntax, not the input to legacy prose/quote guards.
-    let canonical;
-    let line = if line.contains(['‘', '’', '“', '”']) {
-        canonical = line.replace(['‘', '’'], "'").replace(['“', '”'], "\"");
-        canonical.as_str()
-    } else {
-        line
-    };
-    let mut first_command = None;
-    let mut segment = CommandSegment::default();
-    let mut word_start = None;
-    let mut quote = None;
-    let mut chars = line.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let separator = matches!(c, ';' | '|' | '&' | '`');
-        if quote.is_none() && (separator || c.is_whitespace()) {
-            if let Some(start) = word_start.take() {
-                segment.push(&line[start..i]);
+#[derive(Default)]
+struct Segment {
+    words: usize,
+    explicit: bool,
+    plausible: bool,
+    collision: bool,
+    bash: bool,
+    wrapper: bool,
+    dispatch_syntax: bool,
+    lookup: bool,
+    narrative: bool,
+    subject: bool,
+    option: bool,
+    operand: bool,
+    plain: usize,
+    function: bool,
+    term: bool,
+    bare_term: bool,
+    restart: bool,
+    resumed: bool,
+    after: usize,
+}
+fn subject(w: &str) -> bool {
+    ["we", "she", "he", "they", "i", "you", "it"]
+        .iter()
+        .any(|x| w.eq_ignore_ascii_case(x))
+}
+fn discourse(w: &str) -> bool {
+    ["then", "next", "now", "but", "so", "and", "or"]
+        .iter()
+        .any(|x| w.eq_ignore_ascii_case(x))
+        || subject(w)
+}
+fn function_word(w: &str) -> bool {
+    [
+        "a", "an", "in", "around", "the", "on", "to", "with", "of", "her", "his", "their", "our",
+        "your", "my", "by", "past",
+    ]
+    .iter()
+    .any(|x| w.eq_ignore_ascii_case(x))
+}
+fn shell_quote(c: char) -> Option<char> {
+    match c {
+        '\'' | '‘' | '’' => Some('\''),
+        '"' | '“' | '”' => Some('"'),
+        _ => None,
+    }
+}
+fn assignment_prefix(w: &str) -> bool {
+    w.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+impl Segment {
+    fn push(&mut self, raw: &str, complete: bool) {
+        // Only short names can match the vocabulary. Preserve whether the
+        // name preceding '=' was an option even if its operand is very long.
+        let mut buf = [0u8; 96];
+        let mut n = 0;
+        let mut overflow = false;
+        let mut quote = None;
+        let mut it = raw.chars().peekable();
+        let mut name_option = false;
+        while let Some(mut c) = it.next() {
+            if let Some(q) = shell_quote(c) {
+                if quote == Some(q) {
+                    quote = None;
+                    continue;
+                }
+                if quote.is_none() {
+                    quote = Some(q);
+                    continue;
+                }
             }
-            if separator {
-                first_command.get_or_insert_with(|| segment.has_command_evidence());
-                segment = CommandSegment::default();
+            if c == '\\' && it.peek().is_some_and(|&next| is_shell_escape(quote, next)) {
+                c = it.next().unwrap();
+            }
+            if c == '=' && !overflow && !name_option {
+                name_option = is_cli_option(std::str::from_utf8(&buf[..n]).unwrap_or(""));
+            }
+            let len = c.len_utf8();
+            if !overflow && n + len <= buf.len() {
+                c.encode_utf8(&mut buf[n..n + len]);
+                n += len;
+            } else {
+                overflow = true;
+            }
+        }
+        let w = if overflow {
+            ""
+        } else {
+            std::str::from_utf8(&buf[..n]).unwrap_or("")
+        };
+        let plain = !w.is_empty() && w == raw && w.bytes().all(|b| b.is_ascii_alphabetic());
+        if self.term {
+            if self.after == 0 {
+                self.restart = complete && plain && discourse(w);
+            }
+            if self.after == 1 {
+                self.resumed = self.restart && complete && plain;
+            }
+            self.after = self.after.saturating_add(1);
+            return;
+        }
+        if complete && w == "--" {
+            self.term = true;
+            self.bare_term = w == raw;
+            return;
+        }
+        let option = name_option || is_cli_option(w);
+        if self.words == 0 {
+            self.collision = matches!(w, "bash" | "cargo" | "curl" | "fish" | "pip");
+            self.bash = w == "bash";
+            self.wrapper = matches!(w, "command" | "time" | "env" | "exec" | "sudo" | "builtin");
+            self.dispatch_syntax = self.wrapper && known_cli_program(w);
+            self.explicit = known_cli_program(w) && !self.collision && !self.wrapper;
+            self.narrative = subject(w)
+                || function_word(w)
+                || [
+                    "when", "while", "after", "before", "how", "what", "why", "where", "well",
+                    "that", "this", "these", "those",
+                ]
+                .iter()
+                .any(|x| w.eq_ignore_ascii_case(x));
+            self.plausible = raw.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+        } else {
+            if self.wrapper {
+                if option {
+                    self.lookup = true;
+                    self.wrapper = false;
+                } else if !matches!(w, "command" | "time" | "env" | "exec" | "sudo" | "builtin") {
+                    if known_cli_program(w) {
+                        self.explicit = true;
+                        self.wrapper = false;
+                    } else if !w.split_once('=').is_some_and(|(k, _)| assignment_prefix(k)) {
+                        self.wrapper = false;
+                    }
+                }
+            }
+            if self.subject && plain && !self.option {
+                self.narrative = true;
+            }
+            self.subject = !self.option && plain && subject(w);
+            self.operand |= w.starts_with("./")
+                || w.starts_with("../")
+                || w.starts_with(".\\")
+                || w.rsplit_once('.').is_some_and(|(_, e)| {
+                    ["sh", "exe", "bat", "cmd", "ps1"]
+                        .iter()
+                        .any(|s| e.eq_ignore_ascii_case(s))
+                });
+            self.function |= plain && function_word(w);
+            if plain {
+                self.plain = self.plain.saturating_add(1);
+            }
+        }
+        self.option |= option;
+        self.words = self.words.saturating_add(1);
+    }
+    fn cue(&self) -> CliCue {
+        let explicit = self.explicit
+            || (!self.narrative && self.plausible && !self.lookup && (self.option || self.operand));
+        if self.term && explicit {
+            return CliCue::PositionalArguments;
+        }
+        if self.narrative && !self.explicit {
+            return CliCue::None;
+        }
+        if self.term && self.collision && self.bare_term && self.plain >= 2 && self.resumed {
+            return CliCue::None;
+        }
+        if self.term && self.bash {
+            return CliCue::PositionalArguments;
+        }
+        if self.collision
+            && !self.term
+            && !self.option
+            && !self.operand
+            && self.function
+            && self.plain >= 2
+        {
+            return CliCue::None;
+        }
+        if explicit
+            || self.dispatch_syntax
+            || self.collision
+            || self.option
+            || self.lookup
+            || self.term && (self.plausible || self.words == 0)
+        {
+            CliCue::Syntax
+        } else {
+            CliCue::None
+        }
+    }
+}
+
+#[derive(Default)]
+struct CliFacts {
+    guard_start: usize,
+    cue: CliCue,
+    assignment: bool,
+}
+
+// One stream over original UTF-8 spans. Active argv and credential values
+// intentionally have different quote/delimiter rules; neither sees a
+// normalized copy or invents a close at end-of-prefix.
+#[derive(Clone, Copy)]
+struct Event {
+    i: usize,
+    c: char,
+    prev: Option<char>,
+    next: Option<char>,
+}
+#[derive(Default)]
+struct Argv {
+    retired: usize,
+    seg: Segment,
+    chain: bool,
+    start: Option<usize>,
+    quote: Option<char>,
+    assignment: bool,
+    citation: bool,
+    escaped: bool,
+}
+impl Argv {
+    fn observe(&mut self, line: &str, Event { i, c, prev, next }: Event) {
+        if self.escaped {
+            self.escaped = false;
+            return;
+        }
+
+        let tail = &line[i + c.len_utf8()..];
+        let contraction = matches!(c, '\'' | '’')
+            && ["t", "s", "d", "m", "ll", "re", "ve"].iter().any(|e| {
+                tail.strip_prefix(e).is_some_and(|r| {
+                    r.chars()
+                        .next()
+                        .is_none_or(|k| !k.is_alphanumeric() && shell_quote(k).is_none())
+                })
+            });
+        let inner_apostrophe = matches!(c, '\'' | '’')
+            && self.quote.is_none()
+            && prev.is_some_and(char::is_alphanumeric)
+            && contraction;
+        if !self.citation
+            && self.quote.is_none()
+            && (c.is_whitespace() || matches!(c, ';' | '|' | '&' | '`'))
+        {
+            if let Some(s) = self.start.take() {
+                self.seg.push(&line[s..i], true);
+            }
+            self.assignment = false;
+            if c == '`' && self.seg.narrative {
+                self.citation = true;
+            } else if !c.is_whitespace() {
+                if c == ';'
+                    && self.seg.cue() != CliCue::None
+                    && (self.seg.explicit
+                        || self.seg.option
+                        || self.seg.collision
+                        || self.seg.dispatch_syntax)
+                {
+                    self.retired = i + c.len_utf8();
+                }
+                self.chain =
+                    matches!(c, '|' | '&') && (self.chain || self.seg.cue() != CliCue::None);
+                self.seg = Segment::default();
+            }
+        } else if self.citation {
+            if c == '`' {
+                self.citation = false;
             }
         } else {
-            word_start.get_or_insert(i);
-            match quote {
-                Some(open) if open == c => quote = None,
-                None if matches!(c, '\'' | '"') => quote = Some(c),
-                _ if c == '\\'
-                    && chars
-                        .peek()
-                        .is_some_and(|&(_, next)| is_shell_escape(quote, next)) =>
-                {
-                    chars.next();
+            let s = *self.start.get_or_insert(i);
+            if let Some(q) = shell_quote(c).filter(|_| !inner_apostrophe) {
+                if self.quote == Some(q) {
+                    self.quote = None;
+                } else if self.quote.is_none() {
+                    self.quote = Some(q);
+                    self.assignment |= line[s..i].strip_suffix('=').is_some_and(assignment_prefix);
                 }
-                _ => {}
+            } else if c == '\\' && next.is_some_and(|n| is_shell_escape(self.quote, n)) {
+                self.escaped = true;
             }
         }
     }
-    if let Some(start) = word_start {
-        let partial = &line[start..];
-        // Do not manufacture a positional boundary from an unfinished '--',
-        // but an option name already parsed before its value remains evidence.
-        if quote.is_none() || is_cli_option(&shell_argument(partial)) {
-            segment.push(partial);
+    fn finish(mut self, line: &str) -> CliFacts {
+        if let Some(s) = self.start {
+            self.seg.push(&line[s..], false);
+        }
+        let cue = match self.seg.cue() {
+            CliCue::None if self.chain && !self.seg.narrative => CliCue::Syntax,
+            other => other,
+        };
+        CliFacts {
+            cue,
+            assignment: self.assignment,
+            guard_start: if self.seg.narrative && self.seg.words >= 2 {
+                self.retired
+            } else {
+                0
+            },
         }
     }
-    let command_evidence = segment.has_command_evidence();
-    if segment.terminator
-        && ((segment.confirmed_head && !segment.prose_continuation)
-            || (segment.plausible_head && segment.named_option))
-    {
-        CliCue::PositionalArguments
-    } else if command_evidence
-        || first_command == Some(true)
-        || (segment.terminator
-            && !segment.prose_continuation
-            && (segment.plausible_head || !segment.has_head))
-    {
-        CliCue::Syntax
-    } else {
-        CliCue::None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    None,
+    Weak,
+    Active,
+}
+fn numeral(w: &str) -> bool {
+    (!w.is_empty()
+        && w.len() <= 9
+        && w.chars()
+            .all(|c| c.is_ascii_digit() || ('０'..='９').contains(&c)))
+        || matches!(
+            w,
+            "one"
+                | "two"
+                | "three"
+                | "four"
+                | "five"
+                | "six"
+                | "seven"
+                | "eight"
+                | "nine"
+                | "ten"
+                | "eleven"
+                | "twelve"
+                | "sixteen"
+                | "twenty"
+                | "twenty-four"
+        )
+}
+fn unit(w: &str) -> bool {
+    matches!(
+        w.trim_end_matches('s'),
+        "digit" | "word" | "character" | "letter"
+    )
+}
+fn width(a: &[&str]) -> usize {
+    match a {
+        [n, u, ..] if numeral(n) && unit(u) => 2,
+        [w, ..]
+            if w.split_once('-')
+                .is_some_and(|(n, u)| numeral(n) && unit(u)) =>
+        {
+            1
+        }
+        _ => 0,
     }
 }
-
-fn line_has_positional_cli_arguments(line: &str) -> bool {
-    line.contains("--") && cli_cue(line) == CliCue::PositionalArguments
-}
-
-/// A delimiter marks where a credential response begins. Without that
-/// boundary even an explicit entry phrase can still be an instruction in
-/// progress, so it can only veto spelling refinements.
-fn line_has_credential_prompt(line: &str, require_delimiter: bool) -> bool {
-    let line = if line.contains(['‘', '’']) {
-        Cow::Owned(line.replace(['‘', '’'], "'"))
-    } else {
-        Cow::Borrowed(line)
-    };
-    let line = line.trim();
-    if let Some((label, response)) = line.rsplit_once([':', '：', '>']) {
-        // Keep the active field while a response is being typed; do not
-        // propagate this guard through a prose sentence or another field.
-        if !response
-            .split_whitespace()
-            .any(|word| word.ends_with(['.', '!', '?', ';']))
-            && credential_label(label, true)
+fn noun(a: &[&str], entry: bool) -> Option<usize> {
+    let mut i = 0;
+    let mut has_width = false;
+    while let Some(&w) = a.get(i) {
+        if i > 10 {
+            return None;
+        }
+        let n = width(&a[i..]);
+        if n != 0 {
+            i += n;
+            has_width = true;
+            continue;
+        }
+        if matches!(
+            w,
+            "the"
+                | "a"
+                | "an"
+                | "your"
+                | "new"
+                | "current"
+                | "old"
+                | "ssh"
+                | "gpg"
+                | "sudo"
+                | "key"
+                | "unlock"
+                | "login"
+                | "master"
+                | "admin"
+                | "account"
+                | "encryption"
+                | "temporary"
+                | "email"
+                | "sms"
+                | "ваш"
+                | "свой"
+                | "новый"
+                | "текущий"
+                | "старый"
+                | "шестизначный"
+        ) || w.ends_with("'s")
         {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let n = match &a[i..] {
+        ["password" | "passphrase" | "passcode" | "passkey" | "pin" | "otp" | "totp" | "пароль"
+        | "пин" | "пин-код" | "pin-код", ..] => 1,
+        ["code", ..] if has_width && entry => 1,
+        ["verification" | "authenticator" | "2fa" | "mfa", "code" | "codes", ..]
+        | ["seed", "phrase", ..]
+        | ["recovery" | "backup", "code" | "codes" | "phrase" | "key", ..]
+        | ["security", "code" | "answer", ..]
+        | ["access" | "api", "token" | "key", ..]
+        | ["authentication" | "auth", "code" | "token", ..]
+        | ["код", "подтверждения" | "доступа", ..]
+        | ["одноразовый", "код", ..] => 2,
+        ["one-time" | "two-factor" | "multi-factor", "code" | "password" | "passcode", ..] => 2,
+        ["one-time" | "two-factor" | "multi-factor", "authentication" | "verification" | "security", "code", ..]
+        | ["one", "time", "password" | "code", ..] => 3,
+        ["код", ..] if entry => 1,
+        _ => return None,
+    };
+    Some(i + n)
+}
+fn entity(a: &[&str], original: &str) -> bool {
+    let mut a = a;
+    while let ["your" | "my" | "the" | "a" | "this", tail @ ..] = a {
+        a = tail;
+    }
+    match a {
+        ["phone"
+        | "mobile"
+        | "device"
+        | "app"
+        | "account"
+        | "identity"
+        | "user"
+        | "application"
+        | "email"
+        | "authenticator"
+        | "приложения"]
+        | ["private", "key"]
+        | ["учётной" | "учетной", "записи"] => true,
+        [] => false,
+        _ if a.len() <= 4 => {
+            let names = a.strip_suffix(&["account"]).unwrap_or(a);
+            !names.is_empty()
+                && names.len() <= 3
+                && names.iter().all(|n| {
+                    matches!(*n, "inc." | "corp." | "ltd.")
+                        || original.split_whitespace().any(|w| {
+                            w.chars().next().is_some_and(char::is_uppercase)
+                                && w.trim_end_matches('.').to_lowercase() == n.trim_end_matches('.')
+                        })
+                })
+        }
+        _ => false,
+    }
+}
+fn request(body: &str, bare: bool) -> bool {
+    // Long candidates cannot be a supported bounded label. This cap applies
+    // only to labels, never to the lifetime of an already opened field.
+    if body.len() > 768 {
+        return false;
+    }
+    let lower = body
+        .to_lowercase()
+        .replace(['’', '‘'], "'")
+        .replace(['‑', '–', '‐'], "-");
+    let clean = lower.trim().trim_end_matches('.');
+    let words: Vec<&str> = clean
+        .split_whitespace()
+        .take(34)
+        .map(|w| w.trim_end_matches(','))
+        .collect();
+    if words.len() > 32 {
+        return false;
+    }
+    let mut a = words.as_slice();
+    while let ["please" | "пожалуйста" | "[sudo]" | "[ssh]" | "[gpg]", tail @ ..] = a {
+        a = tail;
+    }
+    let entry = matches!(
+        a.first(),
+        Some(
+            &("enter"
+                | "re-enter"
+                | "reenter"
+                | "type"
+                | "retype"
+                | "re-type"
+                | "paste"
+                | "input"
+                | "confirm"
+                | "repeat"
+                | "provide"
+                | "supply"
+                | "введите"
+                | "повторите"
+                | "подтвердите"
+                | "укажите"
+                | "вставьте")
+        )
+    );
+    if entry {
+        a = &a[1..];
+    } else if !bare {
+        return false;
+    }
+    let Some(n) = noun(a, entry) else {
+        return false;
+    };
+    a = &a[n..];
+    if let ["or", tail @ ..] = a {
+        let Some(n) = noun(tail, entry) else {
+            return false;
+        };
+        a = &tail[n..];
+    }
+    let mut annotations = 0;
+    loop {
+        match a {
+            ["again" | "here" | "below" | "now" | "please" | "здесь" | "ниже" | "сейчас", tail @ ..] => {
+                a = tail
+            }
+            ["ещё", "раз", tail @ ..] => a = tail,
+            ["(again)" | "(otp)" | "(totp)" | "(required)" | "[required]" | "*", tail @ ..] => {
+                annotations += 1;
+                a = tail;
+            }
+            [n, u, tail @ ..]
+                if n.strip_prefix('(').is_some_and(numeral)
+                    && u.strip_suffix(')').is_some_and(unit) =>
+            {
+                annotations += 1;
+                a = tail;
+            }
+            [n, u, "required)", tail @ ..]
+                if n.strip_prefix('(').is_some_and(numeral) && unit(u) =>
+            {
+                annotations += 1;
+                a = tail;
+            }
+            _ => break,
+        }
+        if annotations > 2 {
+            return false;
+        }
+    }
+    match a {
+        [] => true,
+        ["and" | "then", "press" | "hit", "return" | "enter" | "submit"] => true,
+        ["to", "continue"] | ["to", "sign" | "log", "in"] => true,
+        ["to", "sign" | "log", "in", "to", e @ ..]
+        | ["to", "verify", e @ ..]
+        | ["for" | "from" | "to" | "of" | "из" | "от" | "для", e @ ..] => entity(e, body),
+        ["sent" | "delivered", "to" | "from", e @ ..] => entity(e, body),
+        _ => false,
+    }
+}
+fn label(s: &str, bare: bool) -> bool {
+    if s.len() > 768 {
+        return false;
+    }
+    let s = s.trim();
+    if request(s, bare) {
+        return true;
+    }
+    // A preface can introduce an explicit imperative, not any later noun.
+    // Colons inside a value never get here.
+    for (i, c) in s
+        .char_indices()
+        .filter(|(_, c)| matches!(c, ',' | '—' | ':' | '：'))
+    {
+        let tail = s[i + c.len_utf8()..].trim_start();
+        let mut lead = s[..i].split_whitespace();
+        let greeting =
+            bare && lead.next().is_some_and(|w| {
+                ["welcome", "hello", "hi", "здравствуйте", "привет"]
+                    .iter()
+                    .any(|s| w.to_lowercase() == *s)
+            }) && lead.take(3).count() <= 2;
+        if request(tail, greeting) {
             return true;
         }
     }
-    !require_delimiter && credential_label(line, false)
+    false
 }
-
-fn credential_label(label: &str, delimited: bool) -> bool {
-    // A period immediately before the field delimiter can end a service
-    // abbreviation ("Example Inc.:"); only earlier sentence ends reset scope.
-    let label = label.trim();
-    let label = if delimited {
-        label.trim_end_matches('.').trim_end()
-    } else {
-        label
+fn wrapper(c: char) -> Option<char> {
+    match c {
+        '"' | '\'' => Some(c),
+        '‘' | '’' => Some('’'),
+        '“' => Some('”'),
+        '«' => Some('»'),
+        '(' => Some(')'),
+        _ => None,
+    }
+}
+fn stop(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | ';' | '…')
+}
+fn clause(s: &str) -> bool {
+    let mut w = s.split_whitespace();
+    let Some(first) = w.next() else {
+        return false;
     };
-    let label = &label[if label.contains(['.', '!', '?']) {
-        context::last_sentence_boundary(label)
-    } else {
-        0
-    }..];
-    let lower = label.trim_start().to_lowercase();
-    // A bare noun is a field label only at the start. Introductory clauses may
-    // precede an *imperative*, not an arbitrary mention of a credential.
-    let greeting_label = delimited
-        && lower.split_once([',', '—']).is_some_and(|(lead, rest)| {
-            let mut greeting = lead.split_whitespace();
-            matches!(
-                greeting.next(),
-                Some("welcome" | "hello" | "hi" | "здравствуйте" | "привет")
-            ) && greeting.take(3).count() <= 2
-                && credential_request(rest.trim_start(), true)
-        });
-    greeting_label
-        || credential_request(&lower, delimited)
-        || lower
-            .match_indices([',', ':', '：', '—'])
-            .any(|(i, sep)| credential_request(lower[i + sep.len()..].trim_start(), false))
-}
-
-fn credential_request(body: &str, allow_bare_label: bool) -> bool {
-    const PROMPT_PREFIXES: &[&str] = &[
-        "please",
-        "please,",
-        "пожалуйста",
-        "пожалуйста,",
-        "[sudo]",
-        "[ssh]",
-        "[gpg]",
-    ];
-    let mut words = body
-        .split_whitespace()
-        .skip_while(|word| PROMPT_PREFIXES.contains(word))
-        .peekable();
-    const ENTRY_VERBS: &[&str] = &[
+    if first.len() > 64 {
+        return false;
+    }
+    if first.ends_with([':', '：', '>']) && first.chars().next().is_some_and(char::is_alphabetic) {
+        return true;
+    }
+    let l = first.to_lowercase();
+    if matches!(
+        l.as_str(),
+        "then" | "now" | "next" | "today" | "afterwards" | "после" | "затем" | "теперь"
+    ) {
+        return w.next().is_some();
+    }
+    if subject(&l) || matches!(l.as_str(), "он" | "она" | "они" | "мы") {
+        return w.next().is_some();
+    }
+    [
         "enter",
-        "re-enter",
-        "reenter",
         "type",
-        "retype",
-        "re-type",
         "paste",
-        "input",
-        "confirm",
-        "repeat",
         "provide",
-        "supply",
         "введите",
-        "повторите",
-        "подтвердите",
-        "укажите",
         "вставьте",
-    ];
-    if words.peek().is_some_and(|word| ENTRY_VERBS.contains(word)) {
-        words.next();
-    } else if !allow_bare_label {
-        return false;
-    }
-    const MODIFIERS: &[&str] = &[
-        "a",
-        "the",
-        "your",
-        "new",
-        "current",
-        "old",
-        "ssh",
-        "gpg",
-        "sudo",
-        "key",
-        "unlock",
-        "login",
-        "master",
-        "admin",
-        "account",
-        "encryption",
-        "temporary",
-        "ваш",
-        "свой",
-        "новый",
-        "текущий",
-        "старый",
-    ];
-    // Parse the credential noun phrase before its optional qualifiers. A
-    // width is a modifier, not a field by itself ("6-digit tracking number").
-    let width = |word: &str| {
-        word.split_once('-').is_some_and(|(n, unit)| {
-            !n.is_empty()
-                && n.bytes().all(|c| c.is_ascii_digit())
-                && matches!(unit, "digit" | "character" | "word" | "letter")
-        })
-    };
-    let mut words = words.map(|w| w.trim_end_matches(',')).peekable();
-    let mut has_width = false;
-    while let Some(&word) = words.peek() {
-        if width(word) {
-            has_width = true;
-        } else if !MODIFIERS.contains(&word) && !word.ends_with("'s") {
-            break;
+        "password",
+        "pin",
+        "verification",
+    ]
+    .contains(&l.as_str())
+}
+
+#[derive(Default)]
+struct Response {
+    start: usize,
+    active: bool,
+    stack: [char; 4],
+    depth: usize,
+    escape: bool,
+    terminal: bool,
+    pending: bool,
+    mentioned: Option<char>,
+    opaque: bool,
+}
+impl Response {
+    fn observe(&mut self, line: &str, Event { i, c, prev, next }: Event) {
+        if self.opaque {
+            return;
         }
-        words.next();
-    }
-    let width_code = has_width && words.next_if_eq(&"code").is_some();
-    if !width_code && !credential_head(&mut words) {
-        return false;
-    }
-    const SUFFIX_MODIFIERS: &[&str] = &[
-        "again",
-        "(again)",
-        "(otp)",
-        "(totp)",
-        "(required)",
-        "here",
-        "below",
-        "now",
-        "please",
-        "ещё",
-        "здесь",
-        "ниже",
-        "сейчас",
-    ];
-    match words.by_ref().find(|word| !SUFFIX_MODIFIERS.contains(word)) {
-        None => true,
-        Some("or") => credential_head(&mut words) && words.next().is_none(),
-        Some(count)
-            if count
-                .strip_prefix('(')
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) =>
-        {
-            matches!(words.next(), Some("words)" | "digits)" | "characters)"))
-                && words.next().is_none()
+        if !self.active && self.start == i && c.is_whitespace() {
+            self.start += c.len_utf8();
+            return;
         }
-        Some("for" | "from" | "to" | "before" | "then" | "для" | "из" | "чтобы") => {
-            (1..=12).contains(&words.take(13).count())
+
+        let separated = prev.is_none_or(char::is_whitespace);
+        if self.active && self.depth == 0 && self.pending && separated && !c.is_whitespace() {
+            if clause(&line[i..]) {
+                self.active = false;
+                self.start = i;
+            }
+            self.pending = false;
+            self.terminal = false;
         }
-        _ => false,
+        if self.active {
+            if self.escape {
+                self.escape = false;
+                self.terminal = false;
+            } else if c == '\\' {
+                self.escape = true;
+                self.terminal = false;
+            } else if self.depth > 0
+                && c == self.stack[self.depth - 1]
+                && !(matches!(c, '\'' | '’')
+                    && prev.is_some_and(char::is_alphanumeric)
+                    && next.is_some_and(char::is_alphanumeric))
+            {
+                self.depth -= 1;
+                if self.depth == 0 {
+                    self.pending = self.terminal;
+                }
+            } else if let Some(end) =
+                wrapper(c).filter(|_| separated || i == self.start || prev == Some('('))
+            {
+                if self.depth == self.stack.len() {
+                    self.opaque = true;
+                    return;
+                }
+                self.stack[self.depth] = end;
+                self.depth += 1;
+                self.terminal = false;
+            } else if stop(c) {
+                self.terminal = true;
+                self.pending = self.depth == 0;
+            } else if !c.is_whitespace() {
+                self.terminal = false;
+                self.pending = false;
+            }
+        } else if self.mentioned.is_some() {
+            if self.escape {
+                self.escape = false;
+            } else if c == '\\' {
+                self.escape = true;
+            } else if self.mentioned == Some(c) {
+                self.mentioned = None;
+            }
+        } else if separated && matches!(c, '"' | '“' | '«' | '‘' | '\'') {
+            self.mentioned = wrapper(c);
+        } else if matches!(c, ':' | '：' | '>') && label(&line[self.start..i], true) {
+            self.active = true;
+            self.start = i + c.len_utf8();
+            self.terminal = false;
+            self.pending = false;
+        } else if matches!(c, '.' | '!' | '?' | '…') && next.is_some_and(char::is_whitespace) {
+            let abbr = c == '.'
+                && line[self.start..i]
+                    .split_whitespace()
+                    .next_back()
+                    .is_some_and(|w| {
+                        ["inc", "ltd", "corp"]
+                            .iter()
+                            .any(|v| w.eq_ignore_ascii_case(v))
+                    });
+            if !abbr {
+                self.start = i + c.len_utf8();
+            }
+        }
+    }
+    fn finish(&self, line: &str) -> Field {
+        if self.active {
+            Field::Active
+        } else if label(&line[self.start..], false) {
+            Field::Weak
+        } else {
+            Field::None
+        }
     }
 }
 
-fn credential_head<'a>(words: &mut impl Iterator<Item = &'a str>) -> bool {
-    match words.next() {
-        Some(
-            "password" | "passphrase" | "passcode" | "passkey" | "pin" | "otp" | "totp" | "пароль"
-            | "пин" | "пин-код" | "pin-код",
-        ) => true,
-        Some("verification" | "authenticator" | "2fa" | "mfa") => words.next() == Some("code"),
-        Some("seed") => words.next() == Some("phrase"),
-        Some("recovery" | "backup") => matches!(words.next(), Some("code" | "phrase" | "key")),
-        Some("security") => matches!(words.next(), Some("code" | "answer")),
-        Some("one-time" | "two-factor" | "multi-factor") => match words.next() {
-            Some("code" | "password" | "passcode") => true,
-            Some("authentication" | "verification" | "security") => words.next() == Some("code"),
-            _ => false,
-        },
-        Some("one") => {
-            words.next() == Some("time") && matches!(words.next(), Some("password" | "code"))
+fn lexical_facts(line: &str) -> (CliFacts, Field) {
+    let mut argv = Argv::default();
+    let mut field = Response::default();
+    let mut it = line.char_indices().peekable();
+    let mut prev = None;
+    while let Some((i, c)) = it.next() {
+        let event = Event {
+            i,
+            c,
+            prev,
+            next: it.peek().map(|(_, n)| *n),
+        };
+        argv.observe(line, event);
+        field.observe(line, event);
+        if argv.retired == i + c.len_utf8() && !field.active && field.mentioned.is_none() {
+            field.start = argv.retired;
         }
-        Some("access" | "api") => matches!(words.next(), Some("token" | "key")),
-        Some("authentication" | "auth") => matches!(words.next(), Some("code" | "token")),
-        Some("код") => matches!(words.next(), Some("подтверждения" | "доступа")),
-        _ => false,
+        prev = Some(c);
     }
+    (argv.finish(line), field.finish(line))
 }
-
 fn has_cue(fragment: &str, cues: &[&str]) -> bool {
     word_tokens(fragment).any(|word| cues.iter().any(|cue| word.starts_with(cue)))
 }
@@ -996,7 +1376,7 @@ fn active_sentence(context_before: &str) -> &str {
     let line_start = context_before
         .char_indices()
         .rev()
-        .find(|&(_, c)| matches!(c, '\n' | '\r'))
+        .find(|&(_, c)| crate::context::physical_break(c))
         .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let line = &context_before[line_start..];
@@ -1064,35 +1444,6 @@ pub(crate) fn casual_address_cue(context_before: &str) -> bool {
         .is_some_and(|last| is_casual_address_word(last))
 }
 
-/// True when the active sentence or current structural context carries any
-/// technical/config/code/identifier cue. Used to keep short ambiguous tokens
-/// such as technical abbreviations out of casual slang correction.
-pub(crate) fn sentence_technical_cue(context_before: &str) -> bool {
-    if context_before.is_empty() {
-        return false;
-    }
-    let line = current_line(context_before);
-    if line_starts_shell_prompt(line)
-        || line_has_url_or_path(line)
-        || line_has_code_punctuation(line)
-        || line_has_sql_statement(line)
-        || has_code_keyword(line, Direction::ToRu)
-        || has_code_keyword(line, Direction::ToEn)
-        || has_command_identifier_before(line, Direction::ToRu)
-        || has_command_identifier_before(line, Direction::ToEn)
-        || cli_cue(line) != CliCue::None
-        || line_has_credential_prompt(line, false)
-    {
-        return true;
-    }
-    let active = active_sentence(context_before).to_lowercase();
-    has_cue(&active, CONFIG_CUE_STEMS)
-        || has_cue(&active, SHELL_CUE_STEMS)
-        || has_cue(&active, META_CUE_STEMS)
-        || word_tokens(&active)
-            .any(|w| CODE_KEYWORDS.contains(&w.as_str()) || SQL_KEYWORDS.contains(&w.as_str()))
-}
-
 /// True when the caret is immediately after an unclosed opening quote (a
 /// quoted literal starts here, e.g. `Он написал « |`). Quotes that already
 /// contain dialogue words are not treated as literal wrappers.
@@ -1120,122 +1471,86 @@ pub(crate) fn at_open_quote_boundary(line: &str) -> bool {
     !chars[pos + 1..].iter().any(|c| c.is_alphanumeric())
 }
 
-/// True when the caret is at an unclosed opening-quote boundary. Stored in
-/// ContextInfo so precomputed-context calls match raw context quote guards.
-pub(crate) fn context_open_quote_boundary(context_before: &str) -> bool {
-    if context_before.is_empty() {
-        return false;
-    }
-    let line = current_line(context_before);
-    at_open_quote_boundary(line)
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GuardFacts {
+    pub reasons: [Option<&'static str>; 2],
+    pub command: bool,
+    pub technical: bool,
+    pub sentence_technical: bool,
+    pub opening_quote: bool,
+    pub casual: bool,
 }
-
-fn token_starts_with_punct_key(token: &str) -> bool {
-    token.chars().next().is_some_and(|c| !c.is_alphabetic())
-}
-
-pub(crate) fn context_command_argument(context_before: &str) -> bool {
-    if context_before.is_empty() {
-        return false;
+pub(crate) fn direction_slot(dir: Direction) -> usize {
+    match dir {
+        Direction::ToRu => 0,
+        Direction::ToEn => 1,
     }
-    let line = current_line(context_before);
+}
+pub(crate) fn guard_facts(line: &str) -> GuardFacts {
     if line.trim().is_empty() {
-        return false;
+        return GuardFacts::default();
     }
-    has_command_identifier_before(line, Direction::ToRu)
-        || has_command_identifier_before(line, Direction::ToEn)
-}
-
-/// Raw-context structural guard summary stored in [`ContextInfo`] so the
-/// precomputed-context API cannot bypass shell/code/URL/meta guards.
-pub(crate) fn context_pre_guard(context_before: &str) -> bool {
-    if context_before.is_empty() {
-        return false;
+    let (cli, field) = lexical_facts(line);
+    // The shell prompt and open credential own the physical line. Only after
+    // a confirmed completed command and an independently narrative segment
+    // may its old path, keyword or option stop influencing the prose.
+    let prompt = line_starts_shell_prompt(line);
+    let line = &line[cli.guard_start..];
+    let active = active_sentence(line);
+    let sentence = sentence_fragment(line);
+    let keywords = [
+        has_code_keyword(line, Direction::ToRu),
+        has_code_keyword(line, Direction::ToEn),
+    ];
+    let argv = [
+        has_command_identifier_before(line, Direction::ToRu),
+        has_command_identifier_before(line, Direction::ToEn),
+    ];
+    let meta = has_cue(sentence, META_CUE_STEMS);
+    let recent = recent_shell_cue(line);
+    let common = if prompt {
+        Some("guard_shell_prompt")
+    } else if field == Field::Active || cli.cue == CliCue::PositionalArguments {
+        Some("guard_context_structure")
+    } else if line_has_url_or_path(line) {
+        Some("guard_url_or_path_context")
+    } else if cli.assignment || line_has_code_punctuation(line) {
+        Some("guard_code_punctuation")
+    } else if line_has_sql_statement(line) {
+        Some("guard_sql_context")
+    } else {
+        None
+    };
+    let reasons = std::array::from_fn(|i| {
+        common.or_else(|| {
+            if keywords[i] {
+                Some("guard_code_keyword")
+            } else if argv[i] {
+                Some("guard_command_argument")
+            } else if meta {
+                Some("guard_meta_language_context")
+            } else if recent {
+                Some("guard_shell_domain_cue")
+            } else {
+                None
+            }
+        })
+    });
+    GuardFacts {
+        reasons,
+        command: argv.contains(&true),
+        technical: has_cue(sentence, CONFIG_CUE_STEMS),
+        casual: casual_address_cue(line),
+        opening_quote: at_open_quote_boundary(line),
+        sentence_technical: common.is_some()
+            || keywords.contains(&true)
+            || argv.contains(&true)
+            || cli.cue != CliCue::None
+            || field != Field::None
+            || has_cue(active, CONFIG_CUE_STEMS)
+            || has_cue(active, SHELL_CUE_STEMS)
+            || has_cue(active, META_CUE_STEMS)
+            || word_tokens(active)
+                .any(|w| CODE_KEYWORDS.contains(&w.as_str()) || SQL_KEYWORDS.contains(&w.as_str())),
     }
-    let line = current_line(context_before);
-    if line.trim().is_empty() {
-        return false;
-    }
-    if line_starts_shell_prompt(line)
-        || line_has_credential_prompt(line, true)
-        || line_has_positional_cli_arguments(line)
-        || line_has_url_or_path(line)
-        || line_has_code_punctuation(line)
-        || line_has_sql_statement(line)
-        || has_code_keyword(line, Direction::ToRu)
-        || has_code_keyword(line, Direction::ToEn)
-        || has_command_identifier_before(line, Direction::ToRu)
-        || has_command_identifier_before(line, Direction::ToEn)
-    {
-        return true;
-    }
-    let sentence_low = sentence_fragment(context_before).to_lowercase();
-    has_cue(&sentence_low, META_CUE_STEMS) || recent_shell_cue(context_before)
-}
-
-/// True when the current sentence/short token context carries a generic
-/// config/technical domain cue (used with target-frequency checks so ordinary
-/// words in technical sentences still correct).
-pub(crate) fn technical_domain_cue(context_before: &str) -> bool {
-    let fragment = sentence_fragment(context_before).to_lowercase();
-    has_cue(&fragment, CONFIG_CUE_STEMS)
-}
-
-/// Context-level guard. Returns a stable reason when the token is part of
-/// code, shell, config/technical domain, URL/path or a quoted literal.
-pub(crate) fn context_guard_reason(
-    token: &str,
-    dir: Direction,
-    context_before: &str,
-) -> Option<&'static str> {
-    if context_before.is_empty() {
-        return None;
-    }
-    let line = current_line(context_before);
-    if line.trim().is_empty() {
-        return None;
-    }
-    if line_starts_shell_prompt(line) {
-        return Some("guard_shell_prompt");
-    }
-    if line_has_credential_prompt(line, true) || line_has_positional_cli_arguments(line) {
-        return Some("guard_context_structure");
-    }
-    if line_has_url_or_path(line) {
-        return Some("guard_url_or_path_context");
-    }
-    if line_has_code_punctuation(line) {
-        return Some("guard_code_punctuation");
-    }
-    if line_has_sql_statement(line) {
-        return Some("guard_sql_context");
-    }
-    if has_code_keyword(line, dir) {
-        return Some("guard_code_keyword");
-    }
-    if has_command_identifier_before(line, dir) {
-        return Some("guard_command_argument");
-    }
-    let sentence = sentence_fragment(context_before);
-    let sentence_low = sentence.to_lowercase();
-    if has_cue(&sentence_low, META_CUE_STEMS) {
-        return Some("guard_meta_language_context");
-    }
-    if recent_shell_cue(context_before) {
-        return Some("guard_shell_domain_cue");
-    }
-    let bare_len = token
-        .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '…' | '—'))
-        .chars()
-        .count();
-    // Short leading punctuation-key tokens immediately at an opening quote
-    // boundary are literal quotes (e.g. `" 'n "`), not wrong-layout prose;
-    // dialogue words inside quotes still correct like ordinary prose.
-    if bare_len <= 2
-        && token_starts_with_punct_key(token)
-        && at_open_quote_boundary(line)
-    {
-        return Some("guard_quoted_literal");
-    }
-    None
 }

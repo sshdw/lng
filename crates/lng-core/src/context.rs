@@ -318,6 +318,10 @@ fn context_words(fragment: &str) -> Vec<ContextWord> {
     out
 }
 
+pub(crate) fn physical_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
 /// Find the byte offset just after the last real sentence boundary. A `.`
 /// between letters is a wrong-layout ю key, and a trailing `.` on a chunk that
 /// physically maps to a known Russian word (e.g. "hj,jnf." -> "работаю") is
@@ -326,7 +330,7 @@ pub(crate) fn last_sentence_boundary(s: &str) -> usize {
     let chars: Vec<(usize, char)> = s.char_indices().collect();
     for idx in (0..chars.len()).rev() {
         let (i, c) = chars[idx];
-        if matches!(c, '!' | '?' | '\n' | '\r') {
+        if physical_break(c) || matches!(c, '!' | '?') {
             return i + c.len_utf8();
         }
         if c != '.' {
@@ -385,14 +389,31 @@ pub(crate) fn last_sentence_boundary(s: &str) -> usize {
     0
 }
 
-/// Inspect text already present before the caret.
-pub fn analyze_context(context: &str) -> ContextInfo {
-    // Normalize curly apostrophes without retaining raw text.
+/// Fixed-size decision evidence from one supplied prefix. Contains no caller text.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedContext {
+    pub(crate) info: ContextInfo,
+    pub(crate) guards: crate::guard::GuardFacts,
+    pub(crate) other_cyrillic: bool,
+}
+/// Prepare both directions once, retaining no input text.
+pub fn prepare_context(context: &str) -> PreparedContext {
+    let guards = crate::guard::guard_facts(crate::guard::current_line(context));
     let normalized = context.replace(['’', '‘'], "'");
-    let context = normalized.as_str();
-    // Use the sentence fragment after the last sentence boundary. If it has
-    // no complete word yet, fall back to the preceding fragment.
-    let tail_start = last_sentence_boundary(context);
+    let tail_start = last_sentence_boundary(&normalized);
+    PreparedContext {
+        info: summarize(&normalized, tail_start, guards),
+        guards,
+        other_cyrillic: crate::kazakh::contains_specific(&normalized[tail_start..]),
+    }
+}
+/// Legacy direction-aggregated summary. This carrier cannot encode non-Russian
+/// sentence evidence or distinguish directional structural guards. Use
+/// [prepare_context] for reusable full-evidence decisions.
+pub fn analyze_context(context: &str) -> ContextInfo {
+    prepare_context(context).info
+}
+fn summarize(context: &str, tail_start: usize, guards: crate::guard::GuardFacts) -> ContextInfo {
     let tail = &context[tail_start..];
     let current = context_words(tail);
     let current_has_words = !current.is_empty();
@@ -425,12 +446,12 @@ pub fn analyze_context(context: &str) -> ContextInfo {
         0.0
     };
     let cur_conf = cur_den.min(4.0);
-    let code_or_shell_context = crate::guard::context_pre_guard(context);
-    let technical_domain_cue = crate::guard::technical_domain_cue(context);
-    let open_quote_boundary = crate::guard::context_open_quote_boundary(context);
-    let command_argument = crate::guard::context_command_argument(context);
-    let casual_address_cue = crate::guard::casual_address_cue(context);
-    let sentence_technical_cue = crate::guard::sentence_technical_cue(context);
+    let code_or_shell_context = guards.reasons.iter().any(Option::is_some);
+    let technical_domain_cue = guards.technical;
+    let open_quote_boundary = guards.opening_quote;
+    let command_argument = guards.command;
+    let casual_address_cue = guards.casual;
+    let sentence_technical_cue = guards.sentence_technical;
     if den <= 0.0001 {
         return ContextInfo {
             bias: 0.0,

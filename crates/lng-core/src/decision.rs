@@ -104,7 +104,8 @@ pub struct DecisionFeatures {
     pub current_support: f32,
     /// True when evidence came from the previous sentence fallback.
     pub previous_sentence_fallback: bool,
-    /// Lexicon/model log10 margin between target and source readings.
+    /// Legacy path-dependent scoring margin. Typo decisions report the repair
+    /// gain over the mapped literal, not the emitted target minus the typed source.
     pub margin: f32,
     /// True when the correction came from bounded typo search.
     pub typo_corrected: bool,
@@ -189,12 +190,25 @@ pub fn decide(token: &str, dir: Direction) -> Decision {
     decide_context(token, dir, "", 0.0)
 }
 
+/// Boundary decision using the complete evidence from [crate::prepare_context].
+/// For a given prefix and direction this is equivalent to [decide_context].
+pub fn decide_prepared(
+    token: &str,
+    dir: Direction,
+    prepared: &crate::context::PreparedContext,
+    session_prior: f32,
+) -> Decision {
+    crate::engine::decide_prepared_impl(token, dir, prepared, session_prior)
+}
+
 /// Decision using precomputed context information. Raw text is not retained by
 /// [`ContextInfo`]: token-level guards and structural summary flags (code/
 /// shell/prompt/URL/meta, technical domain, open-quote boundary, command
 /// argument, casual-address cue) are shared with the context-aware pipeline,
 /// but token-specific wrappers or exact identifier characters that depend on
-/// raw context/spelling require [`decide_context`].
+/// raw context/spelling require [`decide_context`]. Directional hard guards
+/// are aggregated in this carrier, and active non-Russian Cyrillic is not
+/// represented. Use [`crate::prepare_context`] and [`decide_prepared`] to reuse all facts.
 pub fn decide_with_info(
     token: &str,
     dir: Direction,

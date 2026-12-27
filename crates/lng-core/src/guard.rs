@@ -418,62 +418,245 @@ fn declaration_shape(line: &str) -> bool {
     }
 }
 
-// In this conservative prefix grammar FROM expects a relation, optionally AS
-// alias. An unmarked alias is ambiguous English unless the projection already
-// supplied non-prose evidence. Do not extend either role past the caret.
-fn select_source_tail<'a>(
-    mut words: impl Iterator<Item = &'a str>,
-    mut marked: bool,
-    title: bool,
-) -> bool {
-    loop {
-        let Some(relation) = words.next() else {
-            return marked || !title;
-        };
-        if !relation.split('.').all(ident) {
-            return false;
-        }
-        marked |= relation.contains('.');
-        let mut next = words.next();
-        if next.is_some_and(|w| w.eq_ignore_ascii_case("as")) {
-            let Some(alias) = words.next() else {
-                return true;
-            };
-            if !ident(alias) {
-                return false;
-            }
-            marked = true;
-            next = words.next();
-        } else if next.is_some_and(|w| ident(w) && !sql_source_clause(w)) {
-            // At the caret a bare relation and alias can also be two English
-            // words. A marked projection or a following clause separates them.
-            next = words.next();
-            if !marked && next.is_none() {
-                return false;
-            }
-        }
-        match next {
-            None => return marked || !title,
-            Some(w) if w.eq_ignore_ascii_case("join") => marked = true,
-            Some(w) if w.eq_ignore_ascii_case("where") || w.eq_ignore_ascii_case("having") => {
-                return words.next().is_none_or(|w| w.split('.').all(ident))
-                    && words.next().is_none();
-            }
-            Some(w) if w.eq_ignore_ascii_case("limit") => {
-                return words
-                    .next()
-                    .is_none_or(|w| w.bytes().all(|b| b.is_ascii_digit()))
-                    && words.next().is_none();
-            }
-            _ => return false,
+// Single forward walk over already-supported SELECT roles. The preexisting
+// uppercase and punctuation facts remain independent of this prefix grammar.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SelectRole {
+    Source,
+    Join,
+    On,
+    Where,
+    Group,
+    Having,
+    Order,
+    Limit,
+    Union,
+}
+
+impl SelectRole {
+    fn word(w: &str) -> Option<Self> {
+        use SelectRole::*;
+        [
+            ("join", Join),
+            ("on", On),
+            ("where", Where),
+            ("group", Group),
+            ("having", Having),
+            ("order", Order),
+            ("limit", Limit),
+            ("union", Union),
+        ]
+        .into_iter()
+        .find(|(name, _)| w.eq_ignore_ascii_case(name))
+        .map(|(_, r)| r)
+    }
+
+    fn allows(self, next: Self) -> bool {
+        use SelectRole::*;
+        match self {
+            Source | On => matches!(next, Join | Where | Group | Having | Order | Limit | Union),
+            Join => next == On || Source.allows(next),
+            Where => matches!(next, Group | Having | Order | Limit | Union),
+            Group => matches!(next, Having | Order | Limit | Union),
+            Having => matches!(next, Order | Limit | Union),
+            Order => matches!(next, Limit | Union),
+            Limit => next == Union,
+            Union => false,
         }
     }
 }
 
-fn sql_source_clause(word: &str) -> bool {
-    ["join", "where", "having", "limit"]
-        .iter()
-        .any(|clause| word.eq_ignore_ascii_case(clause))
+fn select_name(w: &str) -> bool {
+    w.split('.').all(ident)
+        && !SQL_KEYWORDS
+            .iter()
+            .chain(["on", "by", "as", "set"].iter())
+            .any(|name| w.eq_ignore_ascii_case(name))
+}
+
+// A token can contain adjacent punctuation (a=b, p.hue,tint), but two
+// whitespace-separated operand words are never an expression by themselves.
+fn select_expr(mut w: &str, role: SelectRole, need: &mut bool) -> bool {
+    let list = matches!(role, SelectRole::Group | SelectRole::Order);
+    while !w.is_empty() {
+        let n = w
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.'))
+            .count();
+        if n > 0 {
+            let atom = &w[..n];
+            if !*need || !(select_name(atom) || atom.bytes().all(|c| c.is_ascii_digit())) {
+                return false;
+            }
+            *need = false;
+            w = &w[n..];
+        } else {
+            if *need {
+                return false;
+            }
+            let op = w.as_bytes()[0];
+            let cmp = matches!(op, b'=' | b'<' | b'>');
+            if !(matches!(op, b'+' | b'-' | b'*' | b'/') || (list && op == b',') || (!list && cmp))
+            {
+                return false;
+            }
+            let pair = matches!(op, b'<' | b'>') && w.as_bytes().get(1) == Some(&b'=')
+                || w.starts_with("<>");
+            w = &w[1 + usize::from(pair)..];
+            *need = true;
+        }
+    }
+    true
+}
+
+enum ProjectionEnd {
+    From(bool),
+    End(bool),
+}
+
+fn select_projection<'a>(
+    words: &mut impl Iterator<Item = &'a str>,
+    compound: bool,
+) -> ProjectionEnd {
+    let mut need_item = true;
+    let mut alias = false;
+    let mut marked = compound;
+    for token in words.by_ref() {
+        if token.eq_ignore_ascii_case("from") {
+            return if need_item {
+                ProjectionEnd::End(false)
+            } else {
+                ProjectionEnd::From(marked)
+            };
+        }
+        if !need_item && token.eq_ignore_ascii_case("as") && !alias {
+            need_item = true;
+            alias = true;
+            marked = true;
+            continue;
+        }
+        for (i, part) in token.split(',').enumerate() {
+            if i > 0 {
+                if need_item {
+                    return ProjectionEnd::End(false);
+                }
+                need_item = true;
+                alias = false;
+                marked = true;
+            }
+            if part.is_empty() {
+                continue;
+            }
+            if !need_item && !alias && matches!(part, "+" | "-" | "*" | "/") {
+                need_item = true;
+                marked = true;
+                continue;
+            }
+            let name = if compound {
+                select_name(part)
+            } else {
+                part.split('.').all(ident)
+            };
+            if !need_item
+                || !(name || !alias && (part == "*" || part.bytes().all(|c| c.is_ascii_digit())))
+            {
+                return ProjectionEnd::End(false);
+            }
+            marked |= part.contains('.') || part == "*";
+            need_item = false;
+        }
+    }
+
+    // A UNION SELECT arm already has two independently corroborated roles.
+    ProjectionEnd::End(compound)
+}
+
+fn select_tail<'a>(words: impl Iterator<Item = &'a str>, title: bool) -> bool {
+    use SelectRole::*;
+    let mut words = words.peekable();
+    let mut compound = false;
+    loop {
+        let mut marked = match select_projection(&mut words, compound) {
+            ProjectionEnd::End(ok) => return ok,
+            ProjectionEnd::From(marked) => marked,
+        };
+        let mut role = Source;
+        loop {
+            match role {
+                Source | Join => {
+                    let Some(relation) = words.next() else {
+                        return marked || !title;
+                    };
+                    if !select_name(relation) {
+                        return false;
+                    }
+                    marked |= relation.contains('.');
+                    if words.next_if(|w| w.eq_ignore_ascii_case("as")).is_some() {
+                        let Some(alias) = words.next() else {
+                            return true;
+                        };
+                        if !ident(alias) || !select_name(alias) {
+                            return false;
+                        }
+                        marked = true;
+                    } else if words.next_if(|w| ident(w) && select_name(w)).is_some()
+                        && !marked
+                        && words.peek().is_none()
+                    {
+                        return false;
+                    }
+                }
+                On | Where | Group | Having | Order => {
+                    if matches!(role, Group | Order) {
+                        let Some(by) = words.next() else { return true };
+                        if !by.eq_ignore_ascii_case("by") {
+                            return false;
+                        }
+                    }
+                    let mut need = true;
+                    while let Some(&w) = words.peek() {
+                        if SelectRole::word(w).is_some() {
+                            if need {
+                                return false;
+                            }
+                            break;
+                        }
+                        if !select_expr(w, role, &mut need) {
+                            return false;
+                        }
+                        words.next();
+                    }
+                }
+                Limit => {
+                    let Some(n) = words.next() else { return true };
+                    if !n.bytes().all(|c| c.is_ascii_digit()) {
+                        return false;
+                    }
+                }
+                Union => {
+                    let Some(select) = words.next() else {
+                        return true;
+                    };
+                    if !select.eq_ignore_ascii_case("select") {
+                        return false;
+                    }
+                    compound = true;
+                    break;
+                }
+            }
+            let Some(w) = words.next() else {
+                return marked || !title;
+            };
+            let Some(next) = SelectRole::word(w) else {
+                return false;
+            };
+            if !role.allows(next) {
+                return false;
+            }
+            marked = true;
+            role = next;
+        }
+    }
 }
 
 fn structural_sql(line: &str) -> bool {
@@ -508,50 +691,7 @@ fn structural_sql(line: &str) -> bool {
         return !title && operand.eq_ignore_ascii_case(role) && words.next().is_some_and(ident);
     }
     if head.eq_ignore_ascii_case("select") {
-        // An operand can be qualified, and items/expressions must be linked.
-        // Whitespace alone cannot connect two projection operands.
-        let mut need_item = true;
-        let mut alias = false;
-        let mut marked = false;
-        let mut projection = std::iter::once(operand).chain(words);
-        while let Some(token) = projection.next() {
-            if token.eq_ignore_ascii_case(role) {
-                return !need_item && select_source_tail(projection, marked, title);
-            }
-            if !need_item && token.eq_ignore_ascii_case("as") && !alias {
-                need_item = true;
-                alias = true;
-                marked = true;
-                continue;
-            }
-            for (i, part) in token.split(',').enumerate() {
-                if i > 0 {
-                    if need_item {
-                        return false;
-                    }
-                    need_item = true;
-                    alias = false;
-                    marked = true;
-                }
-                if part.is_empty() {
-                    continue;
-                }
-                if !need_item && !alias && matches!(part, "+" | "-" | "*" | "/") {
-                    need_item = true;
-                    marked = true;
-                    continue;
-                }
-                if !need_item
-                    || !(part.split('.').all(ident)
-                        || !alias && (part == "*" || part.bytes().all(|c| c.is_ascii_digit())))
-                {
-                    return false;
-                }
-                marked |= part.contains('.') || part == "*";
-                need_item = false;
-            }
-        }
-        return false;
+        return select_tail(std::iter::once(operand).chain(words), title);
     }
     // Only UPDATE reaches here. SET follows the relation, optionally
     // followed by a single alias (with or without AS), not a word list.

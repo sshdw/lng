@@ -1375,8 +1375,12 @@ fn clause(s: &str) -> bool {
             .iter()
             .any(|v| w.chars().flat_map(char::to_lowercase).eq(v.chars()))
     };
+    let pronoun = |s: &str| subject(s) || is(s, &["мы", "она", "они", "он"]);
+    // Only a temporal adjunct may have an attached comma. In both spellings
+    // require the same visible subject and alphabetic predicate-shaped atom.
+    let marker = first.strip_suffix(',').unwrap_or(first);
     if is(
-        first,
+        marker,
         &[
             "then",
             "now",
@@ -1386,16 +1390,12 @@ fn clause(s: &str) -> bool {
             "после",
             "затем",
             "теперь",
+            "yesterday",
+            "tomorrow",
+            "вчера",
+            "завтра",
         ],
     ) {
-        return w.next().is_some();
-    }
-    let pronoun = |s: &str| subject(s) || is(s, &["мы", "она", "они", "он"]);
-    // A relative-day marker alone is not a new sentence.
-    // A single adjunct comma is optional; it is not evidence to release
-    // an active response without the same following subject and verb.
-    let day = first.strip_suffix(',').unwrap_or(first);
-    if is(day, &["yesterday", "tomorrow", "вчера", "завтра"]) {
         return w.next().is_some_and(pronoun)
             && w.next().is_some_and(|v| v.chars().all(char::is_alphabetic));
     }

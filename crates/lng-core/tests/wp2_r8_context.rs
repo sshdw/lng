@@ -491,3 +491,41 @@ fn comma_run_preserves_request_boundaries() {
         }
     }
 }
+
+#[test]
+fn closed_field_temporal_heads_need_two_corroborating_words() {
+    for marker in [
+        "Then",
+        "NOW",
+        "Next",
+        "Today",
+        "Afterwards",
+        "После",
+        "ЗАТЕМ",
+        "Теперь",
+        "Yesterday",
+        "Tomorrow",
+        "Вчера",
+        "Завтра",
+    ] {
+        for comma in ["", ","] {
+            let head = format!("Passphrase: (maple.) {marker}{comma}");
+            for tail in ["", "we", "quartz", "we 123", ", we read", "we read,"] {
+                check(&format!("{head} {tail} "), hard(), false);
+            }
+            let clause = format!("{marker}{comma} we glimmer ");
+            let ordinary = decide_context("руддщ", ToEn, &clause, 0.0);
+            assert_eq!(ordinary.output, "hello", "{clause}");
+            let closed = format!("Passphrase: (maple.) {clause}");
+            let released = decide_context("руддщ", ToEn, &closed, 0.0);
+            assert_eq!(released.output, ordinary.output, "{closed}");
+            check(&format!("Passphrase: (maple. {clause}"), hard(), false);
+            check(&format!("{closed}story. Enter your PIN: "), hard(), false);
+        }
+        check(
+            &format!("Passphrase: (maple.) {marker},, we glimmer "),
+            hard(),
+            false,
+        );
+    }
+}

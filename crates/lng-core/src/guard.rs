@@ -510,7 +510,7 @@ fn select_expr(mut w: &str, role: SelectRole, need: &mut bool) -> bool {
 }
 
 enum ProjectionEnd {
-    From(bool),
+    Continue(SelectRole, bool),
     End(bool),
 }
 
@@ -522,11 +522,18 @@ fn select_projection<'a>(
     let mut alias = false;
     let mut marked = compound;
     for token in words.by_ref() {
-        if token.eq_ignore_ascii_case("from") {
+        let next_role = if token.eq_ignore_ascii_case("from") {
+            Some(SelectRole::Source)
+        } else if compound && token.eq_ignore_ascii_case("union") {
+            Some(SelectRole::Union)
+        } else {
+            None
+        };
+        if let Some(next) = next_role {
             return if need_item {
                 ProjectionEnd::End(false)
             } else {
-                ProjectionEnd::From(marked)
+                ProjectionEnd::Continue(next, marked)
             };
         }
         if !need_item && token.eq_ignore_ascii_case("as") && !alias {
@@ -576,11 +583,10 @@ fn select_tail<'a>(words: impl Iterator<Item = &'a str>, title: bool) -> bool {
     let mut words = words.peekable();
     let mut compound = false;
     loop {
-        let mut marked = match select_projection(&mut words, compound) {
+        let (mut role, mut marked) = match select_projection(&mut words, compound) {
             ProjectionEnd::End(ok) => return ok,
-            ProjectionEnd::From(marked) => marked,
+            ProjectionEnd::Continue(next, marked) => (next, marked),
         };
-        let mut role = Source;
         loop {
             match role {
                 Source | Join => {

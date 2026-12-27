@@ -324,9 +324,261 @@ fn word_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(|w| w.to_lowercase())
 }
 
+fn ident(s: &str) -> bool {
+    assignment_prefix(s)
+}
+
+fn added_cli_head(s: &str) -> bool {
+    matches!(
+        s,
+        "gh" | "yarn"
+            | "node"
+            | "python"
+            | "make"
+            | "find"
+            | "cat"
+            | "dir"
+            | "echo"
+            | "printf"
+            | "setx"
+            | "pnpm"
+    )
+}
+
+fn powershell_command(s: &str) -> bool {
+    s.split_once('-').is_some_and(|(verb, noun)| {
+        [
+            "Get",
+            "Set",
+            "New",
+            "Remove",
+            "Add",
+            "Clear",
+            "Write",
+            "Read",
+            "Move",
+            "Copy",
+            "Test",
+            "Invoke",
+            "Start",
+            "Stop",
+            "Import",
+            "Export",
+            "Select",
+            "Where",
+            "ForEach",
+            "Out",
+            "ConvertTo",
+            "ConvertFrom",
+        ]
+        .iter()
+        .any(|x| verb.eq_ignore_ascii_case(x))
+            && ident(noun)
+    })
+}
+
+fn added_command_shape(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    let Some(head) = words.next() else {
+        return false;
+    };
+    if !added_cli_head(head) && !known_cli_program(head) && !powershell_command(head) {
+        return false;
+    }
+    let shell = matches!(head, "powershell" | "pwsh" | "bash" | "sh" | "zsh" | "fish")
+        || powershell_command(head);
+    words.any(|w| {
+        w == ">>"
+            || shell
+                && (w.strip_prefix("$env:").is_some_and(ident)
+                    || w.strip_prefix('$').is_some_and(ident))
+    })
+}
+
+fn declaration_shape(line: &str) -> bool {
+    let mut w = line.split_whitespace();
+    let Some(first) = w.next() else {
+        return false;
+    };
+    let second = w.next().unwrap_or("");
+    let third = w.next().unwrap_or("");
+    match first {
+        "let" => {
+            second.strip_suffix(':').is_some_and(ident) || ident(second) && third.starts_with('=')
+        }
+        "abstract" | "public" | "private" | "final" | "async" => {
+            matches!(second, "class" | "function") && (third.is_empty() || ident(third))
+        }
+        "from" => ident(second) && third == "import",
+        "new" => second.strip_suffix('<').is_some_and(ident),
+        "package" => ident(second) && third.is_empty(),
+        _ => false,
+    }
+}
+
+fn structural_sql(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    let Some(head) = words.next() else {
+        return false;
+    };
+    // A second role must follow an operand, not merely another keyword.
+    if head.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        && head.as_bytes().get(1).is_some_and(u8::is_ascii_lowercase)
+    {
+        return false;
+    }
+    let role = if head.eq_ignore_ascii_case("select") {
+        "from"
+    } else if head.eq_ignore_ascii_case("update") {
+        "set"
+    } else if head.eq_ignore_ascii_case("delete") {
+        "from"
+    } else if head.eq_ignore_ascii_case("insert") {
+        "into"
+    } else if head.eq_ignore_ascii_case("create")
+        || head.eq_ignore_ascii_case("alter")
+        || head.eq_ignore_ascii_case("drop")
+    {
+        "table"
+    } else {
+        return false;
+    };
+    let immediate = matches!(role, "into" | "table") || head.eq_ignore_ascii_case("delete");
+    let Some(operand) = words.next() else {
+        return false;
+    };
+    if immediate {
+        return operand.eq_ignore_ascii_case(role) && words.next().is_some_and(ident);
+    }
+    if !ident(operand) && operand != "*" && !operand.ends_with(',') {
+        return false;
+    }
+    words
+        .take_while(|w| ident(w) || w.ends_with(',') || *w == "*")
+        .any(|w| w.eq_ignore_ascii_case(role))
+}
+
+fn expression_shape(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('=')
+        || trimmed.starts_with("@media ") && trimmed.trim_end().ends_with('(')
+    {
+        return true;
+    }
+    for op in ["+=", "-=", "*=", "="] {
+        if let Some((left, right)) = trimmed.split_once(op) {
+            let name = left.split_whitespace().last().unwrap_or("");
+            if ident(name) && (op != "=" || right.trim_start().starts_with(['"', '\''])) {
+                return true;
+            }
+        }
+    }
+    if trimmed.split_whitespace().any(|word| {
+        word.split_once(['+', '*']).is_some_and(|(a, b)| {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+        })
+    }) {
+        return true;
+    }
+    let mut previous = "";
+    let mut operator = false;
+    for tok in trimmed.split_whitespace() {
+        if operator
+            && (tok
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '(')
+                || previous
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || c == '('))
+        {
+            return true;
+        }
+        if matches!(tok, "+" | "-" | "*" | "/") {
+            operator = true;
+        } else {
+            operator = false;
+            previous = tok;
+        }
+        if let Some(name) = tok.strip_suffix("?.").or_else(|| tok.strip_suffix('[')) {
+            if ident(name) {
+                return true;
+            }
+        }
+        if let Some(name) = tok.strip_prefix('[').and_then(|s| s.strip_suffix('.')) {
+            if ident(name) {
+                return true;
+            }
+        }
+        if let Some(member) = tok.strip_suffix('.') {
+            if member
+                .split_once('.')
+                .is_some_and(|(a, b)| ident(a) && b.split('.').all(ident))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn address_shape(tok: &str) -> bool {
+    let clean = tok
+        .strip_prefix("mailto:")
+        .unwrap_or(tok)
+        .trim_end_matches(':');
+    if let Some((local, host)) = clean.split_once('@') {
+        if !local.is_empty()
+            && !host.is_empty()
+            && local
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+            && host.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = tok.strip_prefix("www.") {
+        if rest.split_once('/').is_some_and(|(host, _)| {
+            host.split_once('.')
+                .is_some_and(|(a, b)| ident(a) && ident(b))
+        }) {
+            return true;
+        }
+    }
+    if let Some(rest) = tok
+        .strip_prefix("\\\\")
+        .or_else(|| tok.strip_prefix("..\\"))
+        .or_else(|| tok.strip_prefix(".\\"))
+    {
+        if rest.contains('\\')
+            && (!tok.starts_with("\\\\") || rest.trim_end_matches('\\').contains('\\'))
+            && rest.trim_end_matches('\\').split('\\').all(|p| {
+                !p.is_empty()
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+        {
+            return true;
+        }
+    }
+    tok.strip_suffix(':')
+        .and_then(|s| s.rsplit_once('.'))
+        .is_some_and(|(base, ext)| {
+            ident(base)
+                && (1..=5).contains(&ext.len())
+                && ext.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+}
 fn line_has_url_or_path(line: &str) -> bool {
     for tok in line.split_whitespace() {
-        if tok.contains("://") {
+        if address_shape(tok) || tok.contains("://") {
             return true;
         }
         let bytes = tok.as_bytes();
@@ -414,6 +666,9 @@ fn line_has_sql_statement(line: &str) -> bool {
                 && SQL_KEYWORDS.contains(&w.to_ascii_lowercase().as_str())
         })
         .count();
+    if structural_sql(line) {
+        return true;
+    }
     if sql_count == 0 {
         return false;
     }
@@ -639,6 +894,9 @@ struct Segment {
     narrative: bool,
     subject: bool,
     option: bool,
+    confirmed_option: bool,
+    new_head: bool,
+    powershell_head: bool,
     operand: bool,
     shell_operand: bool,
     plain: usize,
@@ -774,6 +1032,8 @@ impl Segment {
         let option = matches!(shape.option, 3 | 4);
         let path = shape.path();
         if self.words == 0 {
+            self.powershell_head = !spelled && powershell_command(w);
+            self.new_head = !spelled && added_cli_head(w);
             self.collision = matches!(w, "bash" | "cargo" | "curl" | "fish" | "pip");
             self.prose_collision = ["bash", "cargo", "curl", "fish", "pip"]
                 .iter()
@@ -819,6 +1079,7 @@ impl Segment {
                 self.plain = self.plain.saturating_add(1);
             }
         }
+        self.confirmed_option |= option && complete && !spelled;
         self.option |= option;
         self.words = self.words.saturating_add(1);
     }
@@ -869,6 +1130,7 @@ struct CliFacts {
     guard_start: usize,
     cue: CliCue,
     assignment: bool,
+    proven_syntax: bool,
 }
 
 // One stream over original UTF-8 spans. Active argv and credential values
@@ -954,7 +1216,21 @@ impl Argv {
             CliCue::None if self.chain && !self.seg.narrative => CliCue::Syntax,
             other => other,
         };
+        let corroborated = self.seg.confirmed_option
+            || self.seg.operand
+            || self.seg.dispatch_syntax
+            || (self.chain && self.seg.explicit);
+        let proven_syntax = !self.seg.narrative
+            && self.quote.is_none()
+            && !self.citation
+            && (self.seg.powershell_head
+                || self.seg.new_head && corroborated
+                || cue != CliCue::None
+                    && self.seg.explicit
+                    && self.seg.confirmed_option
+                    && (self.seg.operand || self.chain));
         CliFacts {
+            proven_syntax,
             cue,
             assignment: self.assignment,
             guard_start: if self.seg.narrative && self.seg.words >= 2 {
@@ -1828,6 +2104,12 @@ pub(crate) fn guard_facts(line: &str) -> GuardFacts {
         Some("guard_code_punctuation")
     } else if line_has_sql_statement(line) {
         Some("guard_sql_context")
+    } else if cli.proven_syntax
+        || added_command_shape(line)
+        || declaration_shape(line)
+        || expression_shape(line)
+    {
+        Some("guard_context_structure")
     } else {
         None
     };

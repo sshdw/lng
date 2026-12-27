@@ -35,6 +35,8 @@ pub(crate) struct TypoCandidate {
     pub(crate) lex_score: f64,
     pub(crate) adjusted: f64,
     pub(crate) op: TypoOp,
+    index: usize,
+    doubled: bool,
 }
 
 const MAX_LITERAL_LEN: usize = 20;
@@ -86,6 +88,7 @@ fn adjacent(a: (i32, i32), b: (i32, i32)) -> bool {
 enum Search {
     Context,
     Refine,
+    Extended,
 }
 
 pub(crate) fn find_typo_candidate(lang: Lang, literal_lower: &str) -> Option<TypoCandidate> {
@@ -102,7 +105,8 @@ fn search(lang: Lang, literal_lower: &str, mode: Search) -> Option<TypoCandidate
     if !chars.iter().all(|c| alpha.contains(c)) {
         return None;
     }
-    let refine = mode == Search::Refine;
+    let refine = mode != Search::Context;
+    let extended = mode == Search::Extended;
     let min_score = if refine { -6.5 } else { MIN_CANDIDATE_SCORE };
     let mut found: Vec<TypoCandidate> = Vec::new();
     let mut generated = 0;
@@ -128,6 +132,9 @@ fn search(lang: Lang, literal_lower: &str, mode: Search) -> Option<TypoCandidate
             if score + bonus > existing.adjusted {
                 existing.adjusted = score + bonus;
                 existing.op = op;
+                existing.index = pos;
+                existing.doubled =
+                    op == TypoOp::Deletion && pos > 0 && chars[pos - 1] == chars[pos];
             }
             return;
         }
@@ -136,12 +143,22 @@ fn search(lang: Lang, literal_lower: &str, mode: Search) -> Option<TypoCandidate
             lex_score: score,
             adjusted: score + bonus,
             op,
+            index: pos,
+            doubled: op == TypoOp::Deletion && pos > 0 && chars[pos - 1] == chars[pos],
         });
     };
 
     if n > MIN_CANDIDATE_LEN {
         for i in 0..n {
-            if !refine || (i > 0 && chars[i - 1] == chars[i]) {
+            if !refine
+                || (i > 0 && chars[i - 1] == chars[i])
+                || (extended
+                    && n >= 6
+                    && i > 0
+                    && i + 1 < n
+                    && chars[i - 1] != chars[i]
+                    && chars[i + 1] != chars[i])
+            {
                 offer(i, 1, &[], 0.15, TypoOp::Deletion);
             }
         }
@@ -179,7 +196,7 @@ fn search(lang: Lang, literal_lower: &str, mode: Search) -> Option<TypoCandidate
         }
     }
 
-    if found.is_empty() || (refine && found.len() != 1) {
+    if found.is_empty() || (mode == Search::Refine && found.len() != 1) {
         return None;
     }
     found.sort_by(|a, b| {
@@ -188,7 +205,9 @@ fn search(lang: Lang, literal_lower: &str, mode: Search) -> Option<TypoCandidate
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.word.cmp(&b.word))
     });
-    if found.len() >= 2 && found[0].adjusted - found[1].adjusted < MIN_SECOND_MARGIN {
+    if found.len() >= 2
+        && found[0].adjusted - found[1].adjusted < if extended { 2.0 } else { MIN_SECOND_MARGIN }
+    {
         return None;
     }
     Some(found.remove(0))
@@ -197,6 +216,19 @@ fn search(lang: Lang, literal_lower: &str, mode: Search) -> Option<TypoCandidate
 /// Refine an accepted lowercase layout conversion. Compare per-transition
 /// likelihoods so insertion/deletion are not rewarded for shorter strings.
 pub(crate) fn refine_literal(lang: Lang, literal: &str, strong: bool) -> Option<TypoCandidate> {
+    refine_literal_mode(lang, literal, strong, false)
+}
+
+pub(crate) fn refine_extended(lang: Lang, literal: &str, strong: bool) -> Option<TypoCandidate> {
+    refine_literal_mode(lang, literal, strong, true)
+}
+
+fn refine_literal_mode(
+    lang: Lang,
+    literal: &str,
+    strong: bool,
+    extended: bool,
+) -> Option<TypoCandidate> {
     let n = literal.chars().count();
     let min_len = if strong { 5 } else { 6 };
     if !(min_len..=MAX_LITERAL_LEN).contains(&n) || is_truncated_prefix(lang, literal) {
@@ -212,10 +244,21 @@ pub(crate) fn refine_literal(lang: Lang, literal: &str, strong: bool) -> Option<
     }
     let model = tables::trigram(lang);
     let worst = model.min_step_logp(literal)?;
-    if worst > -2.5 {
+    if worst > if extended { -1.8 } else { -2.5 } {
         return None;
     }
-    let candidate = search(lang, literal, Search::Refine)?;
+    let candidate = search(
+        lang,
+        literal,
+        if extended {
+            Search::Extended
+        } else {
+            Search::Refine
+        },
+    )?;
+    if extended && candidate.op != TypoOp::Transposition && worst > -2.5 {
+        return None;
+    }
     if score::protected_identifier(&candidate.word)
         || score::protected_russian_abbreviation(&candidate.word)
     {
@@ -228,7 +271,18 @@ pub(crate) fn refine_literal(lang: Lang, literal: &str, strong: bool) -> Option<
     }
     // Vowel stretches and repeated word endings are common chat emphasis.
     // Require an internal extra consonant for a new deletion.
-    if candidate.op == TypoOp::Deletion {
+    let new_deletion = extended && candidate.op == TypoOp::Deletion && !candidate.doubled;
+    if new_deletion {
+        let extra = literal.chars().nth(candidate.index)?;
+        if n < 6
+            || candidate.index == 0
+            || candidate.index + 1 >= n
+            || worst > -3.5
+            || "aeiouyаеёиоуыэюя".contains(extra)
+        {
+            return None;
+        }
+    } else if candidate.op == TypoOp::Deletion {
         let (index, (extra, _)) = literal
             .chars()
             .zip(candidate.word.chars())
@@ -245,6 +299,7 @@ pub(crate) fn refine_literal(lang: Lang, literal: &str, strong: bool) -> Option<
     let repaired_steps = (candidate.word.chars().count() + 1) as f64;
     let gain = model.score(&candidate.word)? * steps / repaired_steps - model.score(literal)?;
     let min_gain = match candidate.op {
+        TypoOp::Deletion if new_deletion => 2.5,
         TypoOp::Transposition | TypoOp::Deletion => 1.5,
         _ => 3.0,
     };

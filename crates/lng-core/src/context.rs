@@ -404,7 +404,7 @@ pub fn prepare_context(context: &str) -> PreparedContext {
     PreparedContext {
         info: summarize(&normalized, tail_start, guards),
         guards,
-        other_cyrillic: crate::kazakh::contains_specific(&normalized[tail_start..]),
+        other_cyrillic: crate::kazakh::contains_context_marker(&normalized[tail_start..]),
     }
 }
 /// Legacy direction-aggregated summary. This carrier cannot encode non-Russian

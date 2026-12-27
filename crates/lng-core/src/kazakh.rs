@@ -16,6 +16,13 @@ pub fn contains_specific(text: &str) -> bool {
     text.chars().any(is_specific_char)
 }
 
+pub(crate) fn contains_context_marker(text: &str) -> bool {
+    contains_specific(text)
+        || text.split(|c: char| !c.is_alphabetic()).any(|w| {
+            w.len() == "дякую".len() && w.chars().flat_map(char::to_lowercase).eq("дякую".chars())
+        })
+}
+
 /// True when the current sentence fragment of `context_before` (after the
 /// last `.`, `!`, `?`, newline or carriage return) contains any Cyrillic
 /// letter outside the Russian alphabet (Kazakh-specific plus Ukrainian,

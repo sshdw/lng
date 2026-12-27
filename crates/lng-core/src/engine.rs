@@ -1541,14 +1541,13 @@ fn best_mapped(
     let strong = info.current_words
         && info.current_confidence >= TYPO_MIN_CURRENT_CONF
         && current_evidence_support(info, dir) >= TYPO_MIN_CURRENT_SUPPORT;
+    // Only the winning literal is eligible; the original search remains
+    // first, including its historical neutral-context successes.
     if literal.features.typo_corrected
         || m.case != layout::CaseMode::Lower
-        || m.punct_keys
         || m.len < 5
         || m.suffix.chars().count() > 1
-        || (dir == Direction::ToRu && m.suffix.starts_with(['.', ',']))
         || refinement_context_blocked(info)
-        || (!strong && (info.current_words || literal.features.support < 0.0))
         || tables::lexicon(dir.target()).lookup(&m.alt).is_some()
         || has_long_run(&m.alt)
         || translit_blocked(&m, dir)
@@ -1556,24 +1555,82 @@ fn best_mapped(
         return Some(literal);
     }
     let src_ceiling = if strong { TYPO_MAX_SRC_AVG } else { -2.7 };
-    let raw = score::analyze(dir.source(), &m.raw);
-    if raw.known
-        || raw
-            .model
-            .is_none_or(|v| v / (m.len + 1) as f64 > src_ceiling)
-    {
-        return Some(literal);
-    }
-    let Some(candidate) = typo::refine_literal(dir.target(), &m.alt, strong) else {
+    let alt = score::analyze(dir.target(), &m.alt);
+    let old = || {
+        if m.punct_keys
+            || dir == Direction::ToRu && m.suffix.starts_with(['.', ','])
+            || !strong && (info.current_words || literal.features.support < 0.0)
+        {
+            return None;
+        }
+        let raw = score::analyze(dir.source(), &m.raw);
+        if raw.known
+            || raw
+                .model
+                .is_none_or(|v| v / (m.len + 1) as f64 > src_ceiling)
+        {
+            return None;
+        }
+        let candidate = typo::refine_literal(dir.target(), &m.alt, strong)?;
+        let gain = candidate.lex_score - alt.score;
+        (gain >= TYPO_MIN_GAIN_OVER_LITERAL
+            && (!alt.normalized || candidate.op == typo::TypoOp::Deletion))
+            .then_some((candidate, gain))
+    };
+    let extended = || {
+        if alt.known
+            || alt.normalized
+            || (!m.suffix.is_empty() && !matches!(m.suffix.as_str(), "." | "," | "!" | "?"))
+            || token.contains(['/', '\\', '@', '_', ':'])
+            || !strong
+                && (!info.current_words
+                    || current_evidence_support(info, dir) <= 0.0
+                    || literal.features.support < 0.0)
+        {
+            return None;
+        }
+        if dir == Direction::ToRu {
+            if let Some(key) = match m.suffix.as_str() {
+                "." => Some('ю'),
+                "," => Some('б'),
+                _ => None,
+            } {
+                let mut whole = m.alt.clone();
+                whole.push(key);
+                if tables::lexicon(dir.target()).lookup(&whole).is_some() {
+                    return None;
+                }
+            }
+        }
+        if m.punct_keys
+            && (dir != Direction::ToRu
+                || !strong
+                || m.suffix.is_empty()
+                || !punct_key_typo_shape_ok(&m, dir))
+        {
+            return None;
+        }
+        let (raw, steps) = source_analysis(&m.raw, dir.source(), m.punct_keys);
+        if raw.known || raw.model.is_none_or(|v| v / steps as f64 > src_ceiling) {
+            return None;
+        }
+        let candidate = typo::refine_extended(dir.target(), &m.alt, strong)?;
+        let gain = candidate.lex_score - alt.score;
+        if m.punct_keys
+            && candidate.op == typo::TypoOp::Insertion
+            && !tables::trigram(dir.target())
+                .min_step_logp(&m.alt)
+                .is_some_and(|step| step <= TYPO_IMPOSSIBLE_LOCAL_STEP)
+            && gain < PUNCT_TYPO_INSERTION_MIN_GAIN
+        {
+            return None;
+        }
+        (gain >= TYPO_MIN_GAIN_OVER_LITERAL && (!m.punct_keys || candidate.lex_score >= -4.8))
+            .then_some((candidate, gain))
+    };
+    let Some((candidate, gain)) = old().or_else(extended) else {
         return Some(literal);
     };
-    let alt = score::analyze(dir.target(), &m.alt);
-    let gain = candidate.lex_score - alt.score;
-    if gain < TYPO_MIN_GAIN_OVER_LITERAL
-        || (alt.normalized && candidate.op != typo::TypoOp::Deletion)
-    {
-        return Some(literal);
-    }
     let typo = accepted(
         candidate.word + &m.suffix,
         literal.rank,

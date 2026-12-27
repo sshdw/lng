@@ -407,7 +407,9 @@ fn declaration_shape(line: &str) -> bool {
             second.strip_suffix(':').is_some_and(ident) || ident(second) && third.starts_with('=')
         }
         "abstract" | "public" | "private" | "final" | "async" => {
-            matches!(second, "class" | "function") && (third.is_empty() || ident(third))
+            matches!(second, "class" | "function")
+                && (third.is_empty() || ident(third))
+                && w.next().is_none()
         }
         "from" => ident(second) && third == "import",
         "new" => second.strip_suffix('<').is_some_and(ident),
@@ -416,17 +418,72 @@ fn declaration_shape(line: &str) -> bool {
     }
 }
 
+// In this conservative prefix grammar FROM expects a relation, optionally AS
+// alias. An unmarked alias is ambiguous English unless the projection already
+// supplied non-prose evidence. Do not extend either role past the caret.
+fn select_source_tail<'a>(
+    mut words: impl Iterator<Item = &'a str>,
+    mut marked: bool,
+    title: bool,
+) -> bool {
+    loop {
+        let Some(relation) = words.next() else {
+            return marked || !title;
+        };
+        if !relation.split('.').all(ident) {
+            return false;
+        }
+        marked |= relation.contains('.');
+        let mut next = words.next();
+        if next.is_some_and(|w| w.eq_ignore_ascii_case("as")) {
+            let Some(alias) = words.next() else {
+                return true;
+            };
+            if !ident(alias) {
+                return false;
+            }
+            marked = true;
+            next = words.next();
+        } else if next.is_some_and(|w| ident(w) && !sql_source_clause(w)) {
+            // At the caret a bare relation and alias can also be two English
+            // words. A marked projection or a following clause separates them.
+            next = words.next();
+            if !marked && next.is_none() {
+                return false;
+            }
+        }
+        match next {
+            None => return marked || !title,
+            Some(w) if w.eq_ignore_ascii_case("join") => marked = true,
+            Some(w) if w.eq_ignore_ascii_case("where") || w.eq_ignore_ascii_case("having") => {
+                return words.next().is_none_or(|w| w.split('.').all(ident))
+                    && words.next().is_none();
+            }
+            Some(w) if w.eq_ignore_ascii_case("limit") => {
+                return words
+                    .next()
+                    .is_none_or(|w| w.bytes().all(|b| b.is_ascii_digit()))
+                    && words.next().is_none();
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn sql_source_clause(word: &str) -> bool {
+    ["join", "where", "having", "limit"]
+        .iter()
+        .any(|clause| word.eq_ignore_ascii_case(clause))
+}
+
 fn structural_sql(line: &str) -> bool {
     let mut words = line.split_whitespace();
     let Some(head) = words.next() else {
         return false;
     };
     // A second role must follow an operand, not merely another keyword.
-    if head.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
-        && head.as_bytes().get(1).is_some_and(u8::is_ascii_lowercase)
-    {
-        return false;
-    }
+    let title = head.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        && head.as_bytes()[1..].iter().all(u8::is_ascii_lowercase);
     let role = if head.eq_ignore_ascii_case("select") {
         "from"
     } else if head.eq_ignore_ascii_case("update") {
@@ -448,20 +505,23 @@ fn structural_sql(line: &str) -> bool {
         return false;
     };
     if immediate {
-        return operand.eq_ignore_ascii_case(role) && words.next().is_some_and(ident);
+        return !title && operand.eq_ignore_ascii_case(role) && words.next().is_some_and(ident);
     }
     if head.eq_ignore_ascii_case("select") {
         // An operand can be qualified, and items/expressions must be linked.
         // Whitespace alone cannot connect two projection operands.
         let mut need_item = true;
         let mut alias = false;
-        for token in std::iter::once(operand).chain(words) {
+        let mut marked = false;
+        let mut projection = std::iter::once(operand).chain(words);
+        while let Some(token) = projection.next() {
             if token.eq_ignore_ascii_case(role) {
-                return !need_item;
+                return !need_item && select_source_tail(projection, marked, title);
             }
             if !need_item && token.eq_ignore_ascii_case("as") && !alias {
                 need_item = true;
                 alias = true;
+                marked = true;
                 continue;
             }
             for (i, part) in token.split(',').enumerate() {
@@ -471,12 +531,14 @@ fn structural_sql(line: &str) -> bool {
                     }
                     need_item = true;
                     alias = false;
+                    marked = true;
                 }
                 if part.is_empty() {
                     continue;
                 }
                 if !need_item && !alias && matches!(part, "+" | "-" | "*" | "/") {
                     need_item = true;
+                    marked = true;
                     continue;
                 }
                 if !need_item
@@ -485,6 +547,7 @@ fn structural_sql(line: &str) -> bool {
                 {
                     return false;
                 }
+                marked |= part.contains('.') || part == "*";
                 need_item = false;
             }
         }
@@ -499,16 +562,18 @@ fn structural_sql(line: &str) -> bool {
         return false;
     };
     if next.eq_ignore_ascii_case("set") {
-        return true;
+        return !title || operand.contains('.');
     }
-    if next.eq_ignore_ascii_case("as") {
+    let explicit_alias = next.eq_ignore_ascii_case("as");
+    if explicit_alias {
         if !words.next().is_some_and(ident) {
             return false;
         }
     } else if !ident(next) {
         return false;
     }
-    words.next().is_some_and(|w| w.eq_ignore_ascii_case("set"))
+    (!title || explicit_alias || operand.contains('.'))
+        && words.next().is_some_and(|w| w.eq_ignore_ascii_case("set"))
 }
 
 fn expression_shape(line: &str) -> bool {

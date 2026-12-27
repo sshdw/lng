@@ -289,12 +289,9 @@ pub(crate) fn has_close_append_completion(lang: Lang, word: &str, target_score: 
         let mut cand = String::with_capacity(word.len() + c.len_utf8());
         cand.push_str(word);
         cand.push(c);
-        if tables::lexicon(lang)
-            .lookup(&cand)
-            .is_some_and(|s| {
-                s >= target_score - 0.12 && s <= target_score + 0.05 && s >= MIN_CANDIDATE_SCORE
-            })
-        {
+        if tables::lexicon(lang).lookup(&cand).is_some_and(|s| {
+            s >= target_score - 0.12 && s <= target_score + 0.05 && s >= MIN_CANDIDATE_SCORE
+        }) {
             return true;
         }
     }
@@ -374,14 +371,10 @@ mod tests {
             assert_eq!(d.output, expected);
             assert!(!d.features.typo_corrected);
         }
-        for word in ["ballloons", "sleeep"] {
-            assert!(score::paired_stretch(Lang::En, word).unwrap().normalized);
-            assert!(!score::analyze(Lang::En, word).known);
-        }
     }
 
     #[test]
-    fn paired_stretches_cannot_promote_commands_or_configuration_values() {
+    fn ambiguous_stretches_keep_commands_and_configuration_values() {
         for (token, dir, ctx) in [
             ("ыдуууууз", ToEn, "git checkout "),
             ("ыдуууууз", ToEn, "git log --author "),
@@ -404,10 +397,87 @@ mod tests {
     }
 
     #[test]
-    fn paired_stretches_keep_their_spelling_in_clean_prose() {
-        for (token, dir, ctx, expected) in [
-            ("ыдуууууз", ToEn, "She tried to ", "sleeeeep"),
-            ("rjkkkkkktuf", ToRu, "Он увидел ", "коллллллега"),
+    fn cli_arguments_do_not_receive_typo_refinement() {
+        for ctx in [
+            "bash -c ",
+            "command -v ",
+            "ls -al ",
+            "ls --color auto ",
+            "mkdir -p ",
+            "rsync --exclude ",
+            "python3 -m ",
+            "report-tool --output ",
+            "prepare; command -v ",
+            "PowerShell -Command ",
+        ] {
+            let info = analyze_context(ctx);
+            for (token, action, expected) in [
+                ("ыдуууууз", Action::Keep, "ыдуууууз"),
+                ("ощгкфтд", Action::Replace, "jouranl"),
+            ] {
+                for d in [
+                    decide_context(token, ToEn, ctx, 0.0),
+                    decide_with_info(token, ToEn, &info, 0.0),
+                    decide_context_personal(token, ToEn, ctx, 0.0, |candidate| {
+                        assert_eq!(candidate, "jouranl");
+                        Some(0.8)
+                    }),
+                ] {
+                    assert_eq!(d.action, action, "{ctx:?} {token} ({})", d.output);
+                    assert_eq!(d.output, expected, "{ctx:?} {token}");
+                    assert!(!d.features.typo_corrected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn credential_prompts_keep_even_exact_layout_targets() {
+        for ctx in [
+            "Enter the passphrase ",
+            "Enter SSH key passphrase: ",
+            "Please re-enter your new password: ",
+            "[sudo] password for user: ",
+            "user@host’s password: ",
+            "PIN: ",
+            "Enter your one-time password: ",
+            "Verification code: ",
+            "Введите пароль: ",
+        ] {
+            let info = analyze_context(ctx);
+            for (token, dir) in [
+                ("ыдуууууз", ToEn),
+                ("ощгкфтд", ToEn),
+                ("руддщ", ToEn),
+                ("ghbdtn", ToRu),
+            ] {
+                for d in [
+                    decide_context(token, dir, ctx, 0.0),
+                    decide_with_info(token, dir, &info, 0.0),
+                    decide_context_personal(token, dir, ctx, 0.0, |_| {
+                        panic!("credential candidate reached personalization: {ctx:?}")
+                    }),
+                ] {
+                    assert_eq!(d.action, Action::Keep, "{ctx:?} {token}");
+                    assert_eq!(d.output, token);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recognize_existing_stretches_in_prose_without_promoting_unknowns() {
+        for (token, dir, ctx, action, expected) in [
+            ("нуыыы", ToEn, "She said ", Action::Replace, "yesss"),
+            ("ghbdtttn", ToRu, "Он ответил ", Action::Replace, "привееет"),
+            ("ыдуууууз", ToEn, "She tried to ", Action::Keep, "ыдуууууз"),
+            (
+                "rjkkkkkktuf",
+                ToRu,
+                "Он увидел ",
+                Action::Keep,
+                "rjkkkkkktuf",
+            ),
         ] {
             let info = analyze_context(ctx);
             for d in [
@@ -415,9 +485,45 @@ mod tests {
                 decide_with_info(token, dir, &info, 0.0),
                 decide_context_personal(token, dir, ctx, 0.0, |_| None),
             ] {
-                assert_eq!(d.action, Action::Replace);
-                assert_eq!(d.output, expected);
+                assert_eq!(d.action, action, "{ctx:?} {token}");
+                assert_eq!(d.output, expected, "{ctx:?} {token}");
                 assert!(!d.features.typo_corrected);
+            }
+        }
+    }
+
+    #[test]
+    fn prose_can_mention_commands_and_credentials() {
+        for (token, ctx, expected, refined) in [
+            (
+                "ощгкфтд",
+                "The command sent the entries to her ",
+                "journal",
+                true,
+            ),
+            (
+                "ощгкфтд",
+                "She wrote the passphrase in her ",
+                "journal",
+                true,
+            ),
+            ("куьуьиук", "The password was easy to ", "remember", false),
+            (
+                "ощгкфтд",
+                "bash -c example\nToday we read a ",
+                "journal",
+                true,
+            ),
+        ] {
+            let info = analyze_context(ctx);
+            for d in [
+                decide_context(token, ToEn, ctx, 0.0),
+                decide_with_info(token, ToEn, &info, 0.0),
+                decide_context_personal(token, ToEn, ctx, 0.0, |_| None),
+            ] {
+                assert_eq!(d.action, Action::Replace, "{ctx:?} {token}");
+                assert_eq!(d.output, expected, "{ctx:?} {token}");
+                assert_eq!(d.features.typo_corrected, refined);
             }
         }
     }

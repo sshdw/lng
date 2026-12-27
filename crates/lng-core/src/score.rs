@@ -28,10 +28,6 @@ pub struct Analysis {
 }
 
 pub fn collapse_runs(word: &str, min_run: usize) -> String {
-    limit_runs(word, min_run, 1)
-}
-
-fn limit_runs(word: &str, min_run: usize, retained: usize) -> String {
     let chars: Vec<char> = word.chars().collect();
     let mut out = String::with_capacity(word.len());
     let mut i = 0;
@@ -41,9 +37,11 @@ fn limit_runs(word: &str, min_run: usize, retained: usize) -> String {
         while j < chars.len() && chars[j] == c {
             j += 1;
         }
-        let count = if j - i < min_run { j - i } else { retained };
-        for _ in 0..count {
-            out.push(c);
+        out.push(c);
+        if j - i < min_run {
+            for _ in i + 1..j {
+                out.push(c);
+            }
         }
         i = j;
     }
@@ -106,27 +104,6 @@ pub fn analyze(lang: Lang, word: &str) -> Analysis {
             unscorable: true,
         },
     }
-}
-
-/// Evidence for an expressive run on an underlying double ("sleeep").
-/// Keep this out of general word and context scoring. Only the engine can
-/// establish whether a mapped target is eligible for this interpretation.
-pub(crate) fn paired_stretch(lang: Lang, word: &str) -> Option<Analysis> {
-    let paired = limit_runs(word, 3, 2);
-    if paired == word {
-        return None;
-    }
-    let score = tables::lexicon(lang)
-        .lookup(&paired)
-        .filter(|&s| s >= -6.0)?;
-    Some(Analysis {
-        score: score - NORMALIZED_PENALTY,
-        known: true,
-        exact: false,
-        normalized: true,
-        model: tables::trigram(lang).score(&paired),
-        unscorable: false,
-    })
 }
 
 /// Explicit project, product and code identifiers that must never be rewritten,

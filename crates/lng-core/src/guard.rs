@@ -504,6 +504,167 @@ fn has_command_identifier_before(line: &str, dir: Direction) -> bool {
     false
 }
 
+/// Recognize a CLI invocation at the start of the active command segment.
+/// Ordinary words used as commands, such as `command` and `find`, need an
+/// option. The result guards spelling refinement of a literal layout flip.
+fn line_has_cli_invocation(line: &str) -> bool {
+    let mut segments = line.split([';', '|', '&', '`']);
+    segments.next().is_some_and(has_cli_head) || segments.next_back().is_some_and(has_cli_head)
+}
+
+fn has_cli_head(segment: &str) -> bool {
+    let mut words = segment.split_whitespace();
+    let Some(program) = words.next() else {
+        return false;
+    };
+    if !program
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    {
+        return false;
+    }
+    const CLI_PROGRAMS: &[&str] = &[
+        "apt",
+        "awk",
+        "bash",
+        "cargo",
+        "cd",
+        "chmod",
+        "chown",
+        "cmd",
+        "cp",
+        "curl",
+        "docker",
+        "fish",
+        "git",
+        "gpg",
+        "grep",
+        "kubectl",
+        "ls",
+        "mkdir",
+        "mv",
+        "npm",
+        "npx",
+        "openssl",
+        "pip",
+        "powershell",
+        "pwsh",
+        "rg",
+        "rm",
+        "rsync",
+        "scp",
+        "sed",
+        "sh",
+        "ssh",
+        "ssh-add",
+        "sudo",
+        "systemctl",
+        "wget",
+        "xargs",
+        "zsh",
+    ];
+    if CLI_PROGRAMS.contains(&program)
+        || program.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["exe", "cmd", "bat", "ps1", "sh"]
+                .iter()
+                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        })
+    {
+        return true;
+    }
+    // Explicit option syntax can identify an executable outside the list.
+    // A hyphenated tool name can also be followed by a subcommand.
+    let window = if program.contains('-') { 2 } else { 1 };
+    (program
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_lowercase)
+        || ["powershell", "pwsh", "cmd"]
+            .iter()
+            .any(|name| program.eq_ignore_ascii_case(name)))
+        && words.take(window).any(|arg| {
+            let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
+            option.is_some_and(|option| {
+                let name = option.split('=').next().unwrap_or_default();
+                name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        })
+}
+
+/// Match explicit entry requests and terminal credential labels on the
+/// current line. Mentions of passwords elsewhere in prose are not prompts.
+fn line_has_credential_prompt(line: &str) -> bool {
+    let lower = line.trim().to_lowercase();
+    let label = lower.strip_suffix(':');
+    let mut words = label.unwrap_or(&lower).split_whitespace().peekable();
+    if matches!(words.peek(), Some(&"please" | &"пожалуйста," | &"[sudo]")) {
+        words.next();
+    }
+    let entry_request = matches!(
+        words.peek(),
+        Some(
+            &"enter"
+                | &"re-enter"
+                | &"type"
+                | &"confirm"
+                | &"repeat"
+                | &"provide"
+                | &"введите"
+                | &"повторите"
+                | &"подтвердите"
+                | &"укажите"
+        )
+    );
+    if entry_request {
+        words.next();
+        while matches!(
+            words.peek(),
+            Some(
+                &"a" | &"the"
+                    | &"your"
+                    | &"new"
+                    | &"current"
+                    | &"old"
+                    | &"ssh"
+                    | &"gpg"
+                    | &"key"
+                    | &"ваш"
+                    | &"свой"
+                    | &"новый"
+                    | &"текущий"
+                    | &"старый"
+            )
+        ) {
+            words.next();
+        }
+    } else if label.is_none() {
+        return false;
+    } else if words
+        .peek()
+        .is_some_and(|w| w.ends_with("'s") || w.ends_with("’s"))
+    {
+        words.next();
+    }
+    let credential = match words.next() {
+        Some("password" | "passphrase" | "pin" | "пароль" | "пин" | "пин-код") => {
+            true
+        }
+        Some("verification" | "security" | "2fa") => words.next() == Some("code"),
+        Some("one-time") => matches!(words.next(), Some("password" | "code")),
+        Some("access" | "authentication") => words.next() == Some("token"),
+        Some("код") => matches!(words.next(), Some("подтверждения" | "доступа")),
+        _ => false,
+    };
+    credential
+        && match words.next() {
+            None => true,
+            Some("again" | "(again)" | "ещё") => words.next().is_none(),
+            Some("for" | "для") => label.is_some() && words.next().is_some(),
+            _ => false,
+        }
+}
+
 fn has_cue(fragment: &str, cues: &[&str]) -> bool {
     word_tokens(fragment).any(|word| cues.iter().any(|cue| word.starts_with(cue)))
 }
@@ -601,6 +762,7 @@ pub(crate) fn sentence_technical_cue(context_before: &str) -> bool {
         || has_code_keyword(line, Direction::ToEn)
         || has_command_identifier_before(line, Direction::ToRu)
         || has_command_identifier_before(line, Direction::ToEn)
+        || line_has_cli_invocation(line)
     {
         return true;
     }
@@ -676,6 +838,7 @@ pub(crate) fn context_pre_guard(context_before: &str) -> bool {
         return false;
     }
     if line_starts_shell_prompt(line)
+        || line_has_credential_prompt(line)
         || line_has_url_or_path(line)
         || line_has_code_punctuation(line)
         || line_has_sql_statement(line)
@@ -714,6 +877,9 @@ pub(crate) fn context_guard_reason(
     }
     if line_starts_shell_prompt(line) {
         return Some("guard_shell_prompt");
+    }
+    if line_has_credential_prompt(line) {
+        return Some("guard_context_structure");
     }
     if line_has_url_or_path(line) {
         return Some("guard_url_or_path_context");

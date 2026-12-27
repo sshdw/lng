@@ -1667,10 +1667,8 @@ fn decide_parts(
             return keep("guard_quoted_literal", true, base_features);
         }
     }
-    // A configuration-domain cue also marks the sentence as technical.
-    // A domain cue alone only vetoes the new spelling refinement.
-    let tech_cue = context_before.is_some_and(guard::technical_domain_cue)
-        || (info.technical_domain_cue && info.sentence_technical_cue);
+    let tech_cue =
+        context_before.is_some_and(guard::technical_domain_cue) || info.technical_domain_cue;
     let mut trace = PersonalTrace::default();
     match best_mapped(
         token,

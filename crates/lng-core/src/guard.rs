@@ -2,6 +2,8 @@
 //! Pure std; all checks are generic features (punctuation shape, keyword and
 //! domain cues, prompts, URLs/paths, quote spans), never acceptance fixtures.
 
+use std::borrow::Cow;
+
 use crate::context;
 use crate::score;
 use crate::Direction;
@@ -504,19 +506,7 @@ fn has_command_identifier_before(line: &str, dir: Direction) -> bool {
     false
 }
 
-/// Detect command heads or standalone options on the current line. Options
-/// remain meaningful after wrappers, subcommands and positional arguments.
-/// This guards spelling refinement of an already accepted layout flip.
-fn line_has_cli_invocation(line: &str) -> bool {
-    let mut segments = line.split([';', '|', '&', '`']);
-    segments.next().is_some_and(has_cli_syntax) || segments.next_back().is_some_and(has_cli_syntax)
-}
-
-fn has_cli_syntax(segment: &str) -> bool {
-    let mut words = segment.split_whitespace();
-    let Some(first) = words.next() else {
-        return false;
-    };
+fn known_cli_program(program: &str) -> bool {
     const CLI_PROGRAMS: &[&str] = &[
         "apt",
         "awk",
@@ -562,14 +552,6 @@ fn has_cli_syntax(segment: &str) -> bool {
         "xargs",
         "zsh",
     ];
-    // Ambiguous shell builtins only identify a wrapper when followed by
-    // a recognizable command or option.
-    let program = if matches!(first, "command" | "time") {
-        words.clone().next().unwrap_or(first)
-    } else {
-        first
-    };
-    let program = program.trim_matches(['\'', '"']);
     CLI_PROGRAMS.contains(&program)
         || ["./", "../", ".\\", "..\\"].iter().any(|prefix| {
             program
@@ -581,8 +563,6 @@ fn has_cli_syntax(segment: &str) -> bool {
                 .iter()
                 .any(|suffix| ext.eq_ignore_ascii_case(suffix))
         })
-        || is_cli_option(program)
-        || words.any(is_cli_option)
 }
 
 fn is_cli_option(token: &str) -> bool {
@@ -601,38 +581,196 @@ fn is_cli_option(token: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
 }
 
-fn is_quoted_cli_option(token: &str) -> bool {
-    let name = token.split('=').next().unwrap_or_default();
-    if !name.contains(['\'', '"']) || !name.trim_start_matches(['\'', '"']).starts_with('-') {
-        return false;
+fn is_shell_escape(quote: Option<char>, next: char) -> bool {
+    match quote {
+        Some('\'') => false,
+        Some('"') => matches!(next, '$' | '`' | '"' | '\\'),
+        _ => {
+            next.is_whitespace()
+                || matches!(next, '\'' | '"' | '\\' | ';' | '|' | '&' | '`' | '-' | '=')
+        }
     }
-    // Shell quotes group an argument or any part of it. Accept a quote
-    // extending into an attached value, where the option name is complete.
+}
+
+fn shell_argument(raw: &str) -> Cow<'_, str> {
+    if !raw.contains(['\'', '"', '\\']) {
+        return Cow::Borrowed(raw);
+    }
     let mut quote = None;
-    let mut unquoted = String::with_capacity(name.len());
-    for c in name.chars() {
+    let mut argument = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
         match quote {
             Some(open) if open == c => quote = None,
             None if matches!(c, '\'' | '"') => quote = Some(c),
-            _ => unquoted.push(c),
+            _ if c == '\\'
+                && chars
+                    .peek()
+                    .is_some_and(|&next| is_shell_escape(quote, next)) =>
+            {
+                argument.extend(chars.next());
+            }
+            _ => argument.push(c),
         }
     }
-    (quote.is_none() || name.len() < token.len()) && is_cli_option(&unquoted)
+    Cow::Owned(argument)
+}
+
+#[derive(Default)]
+struct CommandSegment {
+    has_head: bool,
+    plausible_head: bool,
+    known_head: bool,
+    confirmed_head: bool,
+    wrapper: bool,
+    named_option: bool,
+    terminator: bool,
+}
+
+impl CommandSegment {
+    fn push(&mut self, raw: &str) {
+        if self.terminator {
+            return;
+        }
+        let arg = shell_argument(raw);
+        let arg = arg.as_ref();
+        if arg == "--" {
+            self.terminator = true;
+            return;
+        }
+        if !self.has_head || self.wrapper {
+            let known = known_cli_program(arg);
+            self.known_head |= known;
+            // These executable names are also ordinary English words.
+            // A spoken dash after one of them is not a hard CLI boundary.
+            self.confirmed_head |= known && !matches!(arg, "cargo" | "curl" | "fish" | "pip");
+        }
+        self.wrapper = !self.has_head && matches!(arg, "command" | "time");
+        if !self.has_head {
+            const PROSE_HEADS: &[&str] = &[
+                "a", "an", "and", "he", "her", "his", "i", "it", "my", "our", "she", "so", "that",
+                "the", "their", "these", "they", "this", "those", "we", "well", "you", "your",
+            ];
+            self.plausible_head = arg.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && arg
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+                && !PROSE_HEADS
+                    .iter()
+                    .any(|word| arg.eq_ignore_ascii_case(word));
+            self.has_head = true;
+        }
+        self.named_option |= is_cli_option(arg);
+    }
+
+    fn has_command_evidence(&self) -> bool {
+        self.known_head || self.named_option
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliCue {
+    None,
+    Syntax,
+    PositionalArguments,
+}
+
+/// Quotes preserve whitespace and separators inside one argument. Only the
+/// active command segment can establish a positional argument boundary.
+fn cli_cue(line: &str) -> CliCue {
+    let mut first_command = None;
+    let mut segment = CommandSegment::default();
+    let mut word_start = None;
+    let mut quote = None;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let separator = matches!(c, ';' | '|' | '&' | '`');
+        if quote.is_none() && (separator || c.is_whitespace()) {
+            if let Some(start) = word_start.take() {
+                segment.push(&line[start..i]);
+            }
+            if separator {
+                first_command.get_or_insert_with(|| segment.has_command_evidence());
+                segment = CommandSegment::default();
+            }
+        } else {
+            word_start.get_or_insert(i);
+            match quote {
+                Some(open) if open == c => quote = None,
+                None if matches!(c, '\'' | '"') => quote = Some(c),
+                _ if c == '\\'
+                    && chars
+                        .peek()
+                        .is_some_and(|&(_, next)| is_shell_escape(quote, next)) =>
+                {
+                    chars.next();
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(start) = word_start.filter(|_| quote.is_none()) {
+        segment.push(&line[start..]);
+    }
+    let command_evidence = segment.has_command_evidence();
+    if segment.terminator
+        && (segment.confirmed_head || (segment.plausible_head && segment.named_option))
+    {
+        CliCue::PositionalArguments
+    } else if command_evidence
+        || first_command == Some(true)
+        || (segment.terminator && (segment.plausible_head || !segment.has_head))
+    {
+        CliCue::Syntax
+    } else {
+        CliCue::None
+    }
+}
+
+fn line_has_positional_cli_arguments(line: &str) -> bool {
+    line.contains("--") && cli_cue(line) == CliCue::PositionalArguments
 }
 
 /// A delimiter marks where a credential response begins. Without that
 /// boundary even an explicit entry phrase can still be an instruction in
 /// progress, so it can only veto spelling refinements.
 fn line_has_credential_prompt(line: &str, require_delimiter: bool) -> bool {
+    let line = if line.contains(['‘', '’']) {
+        Cow::Owned(line.replace(['‘', '’'], "'"))
+    } else {
+        Cow::Borrowed(line)
+    };
+    let line = line.trim();
     let line = line
-        .trim()
-        .trim_end_matches(['\'', '"', '«', '“'])
-        .trim_end();
+        .strip_suffix(['\'', '"', '«', '“'])
+        .map_or(line, str::trim_end);
     let label = line.strip_suffix([':', '：', '>']);
     if require_delimiter && label.is_none() {
         return false;
     }
-    let lower = label.unwrap_or(line).to_lowercase();
+    let clause = label.unwrap_or(line);
+    let clause = if clause.contains(['.', '!', '?']) {
+        &clause[context::last_sentence_boundary(clause)..]
+    } else {
+        clause
+    };
+    let lower = clause.trim_start().to_lowercase();
+    // A greeting can precede the request on the same line or clause. An
+    // arbitrary prose introduction does not make the rest an entry prompt.
+    let body = lower
+        .split_once([',', '—'])
+        .map_or(lower.as_str(), |(lead, rest)| {
+            let mut greeting = lead.split_whitespace();
+            if matches!(
+                greeting.next(),
+                Some("welcome" | "hello" | "hi" | "здравствуйте" | "привет")
+            ) && greeting.take(3).count() <= 2
+            {
+                rest
+            } else {
+                &lower
+            }
+        });
     const PROMPT_PREFIXES: &[&str] = &[
         "please",
         "please,",
@@ -642,7 +780,7 @@ fn line_has_credential_prompt(line: &str, require_delimiter: bool) -> bool {
         "[ssh]",
         "[gpg]",
     ];
-    let mut words = lower
+    let mut words = body
         .split_whitespace()
         .skip_while(|word| PROMPT_PREFIXES.contains(word))
         .peekable();
@@ -694,18 +832,17 @@ fn line_has_credential_prompt(line: &str, require_delimiter: bool) -> bool {
         "текущий",
         "старый",
     ];
-    let credential = words.by_ref().find(|word| {
-        !(MODIFIERS.contains(word)
-            || (label.is_some() && (word.ends_with("'s") || word.ends_with("’s"))))
-    });
+    let credential = words
+        .by_ref()
+        .find(|word| !(MODIFIERS.contains(word) || (label.is_some() && word.ends_with("'s"))));
     let credential = match credential {
         Some(
             "password" | "passphrase" | "passcode" | "passkey" | "pin" | "otp" | "totp" | "пароль"
             | "пин" | "пин-код" | "pin-код",
         ) => true,
-        Some(
-            "verification" | "security" | "recovery" | "backup" | "authenticator" | "2fa" | "mfa",
-        ) => words.next() == Some("code"),
+        Some("verification" | "authenticator" | "2fa" | "mfa") => words.next() == Some("code"),
+        Some("recovery" | "backup") => matches!(words.next(), Some("code" | "phrase" | "key")),
+        Some("security") => matches!(words.next(), Some("code" | "answer")),
         Some("one-time" | "two-factor" | "multi-factor") => match words.next() {
             Some("code" | "password" | "passcode") => true,
             Some("authentication" | "verification" | "security") => words.next() == Some("code"),
@@ -737,23 +874,17 @@ fn line_has_credential_prompt(line: &str, require_delimiter: bool) -> bool {
         "ниже",
         "сейчас",
     ];
-    match words.find(|word| !SUFFIX_MODIFIERS.contains(word)) {
+    match words
+        .by_ref()
+        .map(|word| word.trim_end_matches(','))
+        .find(|word| !SUFFIX_MODIFIERS.contains(word))
+    {
         None => true,
-        Some("for" | "from" | "для" | "из") => words.next().is_some(),
-        Some("to") => {
-            matches!(words.next(), Some("continue" | "proceed")) && words.next().is_none()
+        Some("for" | "from" | "to" | "before" | "для" | "из" | "чтобы") => {
+            (1..=12).contains(&words.take(13).count())
         }
         _ => false,
     }
-}
-
-/// Extra evidence for the spelling-refinement veto. It does not establish
-/// a structural guard or disqualify a previously accepted literal decision.
-pub(crate) fn refinement_syntax_cue(context_before: &str) -> bool {
-    let line = current_line(context_before);
-    !line.trim().is_empty()
-        && (line_has_credential_prompt(line, false)
-            || line.split_whitespace().any(is_quoted_cli_option))
 }
 
 fn has_cue(fragment: &str, cues: &[&str]) -> bool {
@@ -853,7 +984,8 @@ pub(crate) fn sentence_technical_cue(context_before: &str) -> bool {
         || has_code_keyword(line, Direction::ToEn)
         || has_command_identifier_before(line, Direction::ToRu)
         || has_command_identifier_before(line, Direction::ToEn)
-        || line_has_cli_invocation(line)
+        || cli_cue(line) != CliCue::None
+        || line_has_credential_prompt(line, false)
     {
         return true;
     }
@@ -930,6 +1062,7 @@ pub(crate) fn context_pre_guard(context_before: &str) -> bool {
     }
     if line_starts_shell_prompt(line)
         || line_has_credential_prompt(line, true)
+        || line_has_positional_cli_arguments(line)
         || line_has_url_or_path(line)
         || line_has_code_punctuation(line)
         || line_has_sql_statement(line)
@@ -969,7 +1102,7 @@ pub(crate) fn context_guard_reason(
     if line_starts_shell_prompt(line) {
         return Some("guard_shell_prompt");
     }
-    if line_has_credential_prompt(line, true) {
+    if line_has_credential_prompt(line, true) || line_has_positional_cli_arguments(line) {
         return Some("guard_context_structure");
     }
     if line_has_url_or_path(line) {

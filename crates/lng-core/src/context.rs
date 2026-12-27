@@ -28,8 +28,7 @@ pub struct ContextInfo {
     /// (lets `decide_with_context`/`decide_with_info` enforce the same guards
     /// as context-aware calls without retaining raw text).
     pub code_or_shell_context: bool,
-    /// Generic configuration cues or syntax that warrants skipping spelling
-    /// refinement. Generic configuration cues also set `sentence_technical_cue`.
+    /// Generic config/technical domain cue in the current sentence.
     pub technical_domain_cue: bool,
     /// Caret is at an unclosed opening-quote boundary in the current line.
     pub open_quote_boundary: bool,
@@ -427,12 +426,11 @@ pub fn analyze_context(context: &str) -> ContextInfo {
     };
     let cur_conf = cur_den.min(4.0);
     let code_or_shell_context = crate::guard::context_pre_guard(context);
+    let technical_domain_cue = crate::guard::technical_domain_cue(context);
     let open_quote_boundary = crate::guard::context_open_quote_boundary(context);
     let command_argument = crate::guard::context_command_argument(context);
     let casual_address_cue = crate::guard::casual_address_cue(context);
     let sentence_technical_cue = crate::guard::sentence_technical_cue(context);
-    let technical_domain_cue = crate::guard::technical_domain_cue(context)
-        || (!sentence_technical_cue && crate::guard::refinement_syntax_cue(context));
     if den <= 0.0001 {
         return ContextInfo {
             bias: 0.0,

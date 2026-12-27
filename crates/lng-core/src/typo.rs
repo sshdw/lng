@@ -412,6 +412,10 @@ mod tests {
             "tool --output_dir ",
             "tool run --output ",
             "tool run \"--output\" ",
+            "tool run -- ",
+            "tool run \"--\" report ",
+            "tool run \\--output ",
+            "tool run --output\\=report ",
             "tool run '-o' ",
             "tool run --\"output.dir\" ",
             "tool run \"--output\"=report ",
@@ -444,6 +448,31 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_cli_terminators_protect_positional_arguments() {
+        for ctx in [
+            "ls -- ",
+            "./report '--' previous ",
+            "tool run --format brief -- preceding ",
+            "prepare | env bash \"--\" previous ",
+        ] {
+            let info = analyze_context(ctx);
+            assert!(info.code_or_shell_context, "{ctx:?}");
+            for (token, dir) in [("руддщ", ToEn), ("ghbdtn", ToRu), ("ощгкфтд", ToEn)] {
+                for d in [
+                    decide_context(token, dir, ctx, 0.0),
+                    decide_with_info(token, dir, &info, 0.0),
+                    decide_context_personal(token, dir, ctx, 0.0, |_| {
+                        panic!("positional argument reached personalization: {ctx:?}")
+                    }),
+                ] {
+                    assert_eq!(d.action, Action::Keep, "{ctx:?} {token}");
+                    assert_eq!(d.output, token);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn credential_prompts_keep_even_exact_layout_targets() {
         for ctx in [
             "Enter the passphrase: ",
@@ -457,6 +486,14 @@ mod tests {
             "SSH passphrase: ",
             "Please paste the verification code: ",
             "Please paste your verification code here: ",
+            "Welcome back! Enter the unlock passphrase: ",
+            "Hello Alex, enter your recovery phrase: ",
+            "Please enter your passphrase to verify your identity: ",
+            "Enter the recovery phrase: ",
+            "Enter your security answer: ",
+            "Enter your passphrase here, please: ",
+            "Passphrase for private key: ‘",
+            "Passphrase for private key: ’",
             "Paste the verification code here again: ",
             "Verification code from your device: ",
             "Enter your access token to continue: ",
@@ -494,12 +531,49 @@ mod tests {
     }
 
     #[test]
+    fn manual_generic_domain_cue_guards_rare_exact_words() {
+        let token = "мшф";
+        for domain in [false, true] {
+            for sentence in [false, true] {
+                let mut info = analyze_context("The delivery was sent ");
+                info.technical_domain_cue = domain;
+                info.sentence_technical_cue = sentence;
+                let d = decide_with_info(token, ToEn, &info, 0.0);
+                if domain {
+                    assert_eq!(d.action, Action::Keep);
+                } else {
+                    assert_eq!(d.replacement(), Some("via"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manual_sentence_cue_still_controls_both_russian_gates() {
+        for (token, ctx, expected) in [
+            ("cfg", "Привет, ", "сап"),
+            ("ghbdtn", "Today we read a ", "привет"),
+        ] {
+            let mut info = analyze_context(ctx);
+            assert!(!info.sentence_technical_cue);
+            assert_eq!(
+                decide_with_info(token, ToRu, &info, 0.0).replacement(),
+                Some(expected)
+            );
+            info.sentence_technical_cue = true;
+            assert_eq!(
+                decide_with_info(token, ToRu, &info, 0.0).action,
+                Action::Keep
+            );
+        }
+    }
+
+    #[test]
     fn undelimited_credential_phrases_preserve_legacy_prose() {
         for (ctx, next, dir, inverse) in [
             ("Enter the passphrase ", "shown", ToEn, ToRu),
             ("Enter the passphrase ", "via", ToEn, ToRu),
             ("Paste your passphrase ", "below", ToEn, ToRu),
-            ("Enter the passphrase ", "привет", ToRu, ToEn),
         ] {
             let typed = layout::map_string(next, inverse).unwrap();
             let info = analyze_context(ctx);
@@ -511,6 +585,26 @@ mod tests {
                 assert_eq!(d.action, Action::Replace, "{ctx:?} {next}");
                 assert_eq!(d.output, next);
                 assert!(!d.features.typo_corrected);
+            }
+        }
+    }
+
+    #[test]
+    fn undelimited_entry_cue_only_narrows_mixed_russian_rescue() {
+        for (ctx, expected) in [
+            ("The message starts with ", Some("привет")),
+            ("Enter the passphrase ", None),
+        ] {
+            let token = "ghbdtn";
+            let info = analyze_context(ctx);
+            assert!(!info.code_or_shell_context, "{ctx:?}");
+            assert_eq!(info.sentence_technical_cue, expected.is_none(), "{ctx:?}");
+            for d in [
+                decide_context(token, ToRu, ctx, 0.0),
+                decide_with_info(token, ToRu, &info, 0.0),
+                decide_context_personal(token, ToRu, ctx, 0.0, |_| None),
+            ] {
+                assert_eq!(d.replacement(), expected, "{ctx:?}");
             }
         }
     }
@@ -603,6 +697,32 @@ mod tests {
                 "She finished the third-person draft -- now read her ",
                 "journal",
                 true,
+            ),
+            (
+                "ощгкфтд",
+                "she finished the draft -- now read her ",
+                "journal",
+                true,
+            ),
+            (
+                "ощгкфтд",
+                "tool run \"one argument -- with spaces\" ",
+                "journal",
+                true,
+            ),
+            ("ощгкфтд", "tool run -- | she read her ", "journal", true),
+            ("руддщ", "fish -- then she said ", "hello", false),
+            (
+                "руддщ",
+                "She saw '--verbose' -- then she said ",
+                "hello",
+                false,
+            ),
+            (
+                "руддщ",
+                "They explained to her how to enter the passphrase: ",
+                "hello",
+                false,
             ),
             (
                 "ощгкфтд",

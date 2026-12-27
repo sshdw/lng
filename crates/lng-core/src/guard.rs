@@ -504,29 +504,24 @@ fn has_command_identifier_before(line: &str, dir: Direction) -> bool {
     false
 }
 
-/// Recognize a CLI invocation at the start of the active command segment.
-/// Ordinary words used as commands, such as `command` and `find`, need an
-/// option. The result guards spelling refinement of a literal layout flip.
+/// Detect command heads or standalone options on the current line. Options
+/// remain meaningful after wrappers, subcommands and positional arguments.
+/// This guards spelling refinement of an already accepted layout flip.
 fn line_has_cli_invocation(line: &str) -> bool {
     let mut segments = line.split([';', '|', '&', '`']);
-    segments.next().is_some_and(has_cli_head) || segments.next_back().is_some_and(has_cli_head)
+    segments.next().is_some_and(has_cli_syntax) || segments.next_back().is_some_and(has_cli_syntax)
 }
 
-fn has_cli_head(segment: &str) -> bool {
+fn has_cli_syntax(segment: &str) -> bool {
     let mut words = segment.split_whitespace();
-    let Some(program) = words.next() else {
+    let Some(first) = words.next() else {
         return false;
     };
-    if !program
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
-    {
-        return false;
-    }
     const CLI_PROGRAMS: &[&str] = &[
         "apt",
         "awk",
         "bash",
+        "builtin",
         "cargo",
         "cd",
         "chmod",
@@ -535,6 +530,9 @@ fn has_cli_head(segment: &str) -> bool {
         "cp",
         "curl",
         "docker",
+        "doas",
+        "env",
+        "exec",
         "fish",
         "git",
         "gpg",
@@ -543,6 +541,7 @@ fn has_cli_head(segment: &str) -> bool {
         "ls",
         "mkdir",
         "mv",
+        "nohup",
         "npm",
         "npx",
         "openssl",
@@ -563,103 +562,143 @@ fn has_cli_head(segment: &str) -> bool {
         "xargs",
         "zsh",
     ];
-    if CLI_PROGRAMS.contains(&program)
+    // Ambiguous shell builtins only identify a wrapper when followed by
+    // a recognizable command or option.
+    let program = if matches!(first, "command" | "time") {
+        words.clone().next().unwrap_or(first)
+    } else {
+        first
+    };
+    let program = program.trim_matches(['\'', '"']);
+    CLI_PROGRAMS.contains(&program)
+        || ["./", "../", ".\\", "..\\"].iter().any(|prefix| {
+            program
+                .strip_prefix(prefix)
+                .is_some_and(|tail| !tail.is_empty())
+        })
         || program.rsplit_once('.').is_some_and(|(_, ext)| {
             ["exe", "cmd", "bat", "ps1", "sh"]
                 .iter()
                 .any(|suffix| ext.eq_ignore_ascii_case(suffix))
         })
-    {
-        return true;
-    }
-    // Explicit option syntax can identify an executable outside the list.
-    // A hyphenated tool name can also be followed by a subcommand.
-    let window = if program.contains('-') { 2 } else { 1 };
-    (program
-        .as_bytes()
+        || is_cli_option(program)
+        || words.any(is_cli_option)
+}
+
+fn is_cli_option(token: &str) -> bool {
+    let long = token.starts_with("--");
+    let Some(option) = token.strip_prefix(if long { "--" } else { "-" }) else {
+        return false;
+    };
+    let name = option.split('=').next().unwrap_or_default();
+    // Short options need a letter or underscore so negative numbers and
+    // standalone prose dashes don't count as options.
+    name.as_bytes()
         .first()
-        .is_some_and(u8::is_ascii_lowercase)
-        || ["powershell", "pwsh", "cmd"]
-            .iter()
-            .any(|name| program.eq_ignore_ascii_case(name)))
-        && words.take(window).any(|arg| {
-            let option = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
-            option.is_some_and(|option| {
-                let name = option.split('=').next().unwrap_or_default();
-                name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            })
-        })
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || (long && c.is_ascii_digit()))
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
 }
 
 /// Match explicit entry requests and terminal credential labels on the
 /// current line. Mentions of passwords elsewhere in prose are not prompts.
 fn line_has_credential_prompt(line: &str) -> bool {
     let lower = line.trim().to_lowercase();
-    let label = lower.strip_suffix(':');
-    let mut words = label.unwrap_or(&lower).split_whitespace().peekable();
-    if matches!(words.peek(), Some(&"please" | &"пожалуйста," | &"[sudo]")) {
+    let label = lower.strip_suffix([':', '：', '>']);
+    const PROMPT_PREFIXES: &[&str] = &[
+        "please",
+        "please,",
+        "пожалуйста",
+        "пожалуйста,",
+        "[sudo]",
+        "[ssh]",
+        "[gpg]",
+    ];
+    let mut words = label
+        .unwrap_or(&lower)
+        .split_whitespace()
+        .skip_while(|word| PROMPT_PREFIXES.contains(word))
+        .peekable();
+    const ENTRY_VERBS: &[&str] = &[
+        "enter",
+        "re-enter",
+        "reenter",
+        "type",
+        "retype",
+        "re-type",
+        "paste",
+        "input",
+        "confirm",
+        "repeat",
+        "provide",
+        "supply",
+        "введите",
+        "повторите",
+        "подтвердите",
+        "укажите",
+        "вставьте",
+    ];
+    if words.peek().is_some_and(|word| ENTRY_VERBS.contains(word)) {
         words.next();
-    }
-    let entry_request = matches!(
-        words.peek(),
-        Some(
-            &"enter"
-                | &"re-enter"
-                | &"type"
-                | &"confirm"
-                | &"repeat"
-                | &"provide"
-                | &"введите"
-                | &"повторите"
-                | &"подтвердите"
-                | &"укажите"
-        )
-    );
-    if entry_request {
-        words.next();
-        while matches!(
-            words.peek(),
-            Some(
-                &"a" | &"the"
-                    | &"your"
-                    | &"new"
-                    | &"current"
-                    | &"old"
-                    | &"ssh"
-                    | &"gpg"
-                    | &"key"
-                    | &"ваш"
-                    | &"свой"
-                    | &"новый"
-                    | &"текущий"
-                    | &"старый"
-            )
-        ) {
-            words.next();
-        }
     } else if label.is_none() {
         return false;
-    } else if words
-        .peek()
-        .is_some_and(|w| w.ends_with("'s") || w.ends_with("’s"))
-    {
-        words.next();
     }
-    let credential = match words.next() {
-        Some("password" | "passphrase" | "pin" | "пароль" | "пин" | "пин-код") => {
-            true
+    const MODIFIERS: &[&str] = &[
+        "a",
+        "the",
+        "your",
+        "new",
+        "current",
+        "old",
+        "ssh",
+        "gpg",
+        "sudo",
+        "key",
+        "unlock",
+        "login",
+        "master",
+        "admin",
+        "account",
+        "encryption",
+        "temporary",
+        "ваш",
+        "свой",
+        "новый",
+        "текущий",
+        "старый",
+    ];
+    let credential = words.by_ref().find(|word| {
+        !(MODIFIERS.contains(word)
+            || (label.is_some() && (word.ends_with("'s") || word.ends_with("’s"))))
+    });
+    let credential = match credential {
+        Some(
+            "password" | "passphrase" | "passcode" | "passkey" | "pin" | "otp" | "totp" | "пароль"
+            | "пин" | "пин-код" | "pin-код",
+        ) => true,
+        Some(
+            "verification" | "security" | "recovery" | "backup" | "authenticator" | "2fa" | "mfa",
+        ) => words.next() == Some("code"),
+        Some("one-time" | "two-factor" | "multi-factor") => match words.next() {
+            Some("code" | "password" | "passcode") => true,
+            Some("authentication" | "verification" | "security") => words.next() == Some("code"),
+            _ => false,
+        },
+        Some("one") => {
+            words.next() == Some("time") && matches!(words.next(), Some("password" | "code"))
         }
-        Some("verification" | "security" | "2fa") => words.next() == Some("code"),
-        Some("one-time") => matches!(words.next(), Some("password" | "code")),
-        Some("access" | "authentication") => words.next() == Some("token"),
+        Some("access" | "api") => matches!(words.next(), Some("token" | "key")),
+        Some("authentication" | "auth") => matches!(words.next(), Some("code" | "token")),
         Some("код") => matches!(words.next(), Some("подтверждения" | "доступа")),
         _ => false,
     };
     credential
         && match words.next() {
             None => true,
-            Some("again" | "(again)" | "ещё") => words.next().is_none(),
+            Some("again" | "(again)" | "(otp)" | "(totp)" | "(required)" | "ещё") => {
+                words.next().is_none()
+            }
             Some("for" | "для") => label.is_some() && words.next().is_some(),
             _ => false,
         }

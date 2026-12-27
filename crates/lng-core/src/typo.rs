@@ -409,6 +409,14 @@ mod tests {
             "report-tool --output ",
             "prepare; command -v ",
             "PowerShell -Command ",
+            "tool --output_dir ",
+            "tool run --output ",
+            "tool run report --format.v2 ",
+            "tool run --3d_mode ",
+            "env bash -c ",
+            "env worker ",
+            "./tool --output_dir ",
+            ".\\report ",
         ] {
             let info = analyze_context(ctx);
             for (token, action, expected) in [
@@ -419,7 +427,7 @@ mod tests {
                     decide_context(token, ToEn, ctx, 0.0),
                     decide_with_info(token, ToEn, &info, 0.0),
                     decide_context_personal(token, ToEn, ctx, 0.0, |candidate| {
-                        assert_eq!(candidate, "jouranl");
+                        assert_eq!(candidate, "jouranl", "{ctx:?} {token}");
                         Some(0.8)
                     }),
                 ] {
@@ -442,6 +450,17 @@ mod tests {
             "PIN: ",
             "Enter your one-time password: ",
             "Verification code: ",
+            "SSH passphrase: ",
+            "Please paste the verification code: ",
+            "Enter OTP: ",
+            "Enter the unlock passphrase: ",
+            "Retype new password: ",
+            "Paste your 2FA code ",
+            "Master encryption passphrase> ",
+            "API token: ",
+            "One time password (OTP): ",
+            "Enter your two-factor authentication code: ",
+            "Пожалуйста, вставьте код подтверждения: ",
             "Введите пароль: ",
         ] {
             let info = analyze_context(ctx);
@@ -508,6 +527,30 @@ mod tests {
                 true,
             ),
             ("куьуьиук", "The password was easy to ", "remember", false),
+            (
+                "руддщ",
+                "The label on the envelope said password: ",
+                "hello",
+                false,
+            ),
+            (
+                "руддщ",
+                "When she saw --quick in the manual, she said ",
+                "hello",
+                false,
+            ),
+            (
+                "ощгкфтд",
+                "At -5 degrees she wrote in her ",
+                "journal",
+                true,
+            ),
+            (
+                "ощгкфтд",
+                "She finished the third-person draft -- now read her ",
+                "journal",
+                true,
+            ),
             (
                 "ощгкфтд",
                 "bash -c example\nToday we read a ",

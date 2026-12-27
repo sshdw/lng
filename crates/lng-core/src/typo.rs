@@ -447,6 +447,104 @@ mod tests {
         }
     }
 
+    fn r7_outputs(ctx: &str, token: &str) -> [String; 3] {
+        let info = analyze_context(ctx);
+        [
+            decide_context(token, ToEn, ctx, 0.0).output,
+            decide_with_info(token, ToEn, &info, 0.0).output,
+            decide_context_personal(token, ToEn, ctx, 0.0, |_| None).output,
+        ]
+    }
+
+    #[test]
+    fn r7_delimited_credential_response_and_nonprompt_controls() {
+        for ctx in [
+            "Enter your 6-digit verification code: ",
+            "To sign in, enter your passphrase: ",
+            "First, enter your passphrase: ",
+            "GPG: Enter your passphrase: ",
+            "Enter the seed phrase: ",
+            "Enter your recovery phrase (12 words): ",
+            "Enter your recovery phrase: alpha ",
+            "Enter your passphrase to sign in to Example Inc.: ",
+            "Enter your password or PIN: ",
+            "Enter your passphrase below, then press return: ",
+            "Paste your 8-character recovery key: ",
+            "Welcome, password for Alice: ",
+            "Enter your 8-digit code: ",
+            "First, enter Alice’s passphrase: ",
+        ] {
+            for token in ["руддщ", "ощгкфтд"] {
+                assert_eq!(r7_outputs(ctx, token), [token; 3], "{ctx}");
+            }
+        }
+        for ctx in [
+            "They explained how to enter your 6-digit verification code: ",
+            "Enter your 6-digit tracking number: ",
+            "The password manager: ",
+            "Enter the seed phrase: alpha. Then she said ",
+        ] {
+            assert_eq!(r7_outputs(ctx, "руддщ"), ["hello"; 3], "{ctx}");
+        }
+    }
+
+    #[test]
+    fn r7_unfinished_quoted_option_is_not_an_empty_segment() {
+        for ctx in [
+            "tool --output='some space ",
+            "tool --other=\"some; more ",
+            "tool --option=‘one two ",
+        ] {
+            assert_eq!(r7_outputs(ctx, "ощгкфтд"), ["jouranl"; 3], "{ctx}");
+        }
+        // Identifier=value punctuation independently triggers the stronger code guard.
+        assert_eq!(
+            r7_outputs("tool run '--new-option=two words ", "ощгкфтд"),
+            ["ощгкфтд"; 3]
+        );
+        assert_eq!(
+            r7_outputs("She wrote ‘some words ", "ощгкфтд"),
+            ["journal"; 3]
+        );
+    }
+
+    #[test]
+    fn r7_syntax_quotes_have_one_interpretation_across_apis() {
+        for (q, end) in [("'", "'"), ("\"", "\""), ("‘", "’"), ("“", "”")] {
+            for (arg, expected) in [("--", "руддщ"), ("one argument -- with spaces", "hello")]
+            {
+                let ctx = format!("ls {q}{arg}{end} ");
+                assert_eq!(r7_outputs(&ctx, "руддщ"), [expected; 3], "{ctx}");
+            }
+        }
+        assert_eq!(
+            r7_outputs("She doesn’t mind: ‘then she said’ ", "руддщ"),
+            ["hello"; 3]
+        );
+    }
+
+    #[test]
+    fn r7_ambiguous_cli_head_requires_independent_evidence() {
+        for ctx in [
+            "bash the tomatoes -- then add ",
+            "curl the ribbons -- then add ",
+        ] {
+            assert_eq!(r7_outputs(ctx, "руддщ"), ["hello"; 3], "{ctx}");
+            assert_eq!(r7_outputs(ctx, "ощгкфтд"), ["journal"; 3], "{ctx}");
+        }
+        for ctx in [
+            "bash the file -- ",
+            "bash the file -- argument ",
+            "bash the file '--' then add ",
+        ] {
+            assert_eq!(r7_outputs(ctx, "руддщ"), ["руддщ"; 3], "{ctx}");
+        }
+        assert_eq!(r7_outputs("bash script.sh -- ", "руддщ"), ["руддщ"; 3]);
+        assert_eq!(r7_outputs("bash -- ", "руддщ"), ["руддщ"; 3]);
+        assert_eq!(r7_outputs("bash -s -- ", "руддщ"), ["руддщ"; 3]);
+        assert_eq!(r7_outputs("./bash -- ", "руддщ"), ["руддщ"; 3]);
+    }
+
     #[test]
     fn confirmed_cli_terminators_protect_positional_arguments() {
         for ctx in [

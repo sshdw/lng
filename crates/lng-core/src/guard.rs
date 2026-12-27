@@ -622,25 +622,61 @@ struct CommandSegment {
     plausible_head: bool,
     known_head: bool,
     confirmed_head: bool,
+    lexical_head: bool,
+    first_argument: bool,
+    prose_object: bool,
     wrapper: bool,
     named_option: bool,
     terminator: bool,
+    check_continuation: bool,
+    prose_continuation: bool,
 }
 
 impl CommandSegment {
     fn push(&mut self, raw: &str) {
         if self.terminator {
+            if self.check_continuation {
+                self.prose_continuation =
+                    matches!(raw, "then" | "but" | "so" | "and" | "or" | "now");
+                self.check_continuation = false;
+            }
             return;
         }
         let arg = shell_argument(raw);
         let arg = arg.as_ref();
         if arg == "--" {
             self.terminator = true;
+            self.check_continuation = self.prose_object && raw == "--" && !self.named_option;
             return;
         }
+        // An ambiguous verb followed by a noun phrase ("curl the ribbons")
+        // is not a command without independent option syntax.
+        if self.first_argument && self.lexical_head {
+            self.prose_object = matches!(
+                arg,
+                "the"
+                    | "a"
+                    | "an"
+                    | "my"
+                    | "your"
+                    | "his"
+                    | "her"
+                    | "our"
+                    | "their"
+                    | "this"
+                    | "that"
+                    | "these"
+                    | "those"
+            ) && arg == raw;
+        }
+        self.first_argument = !self.has_head;
         if !self.has_head || self.wrapper {
             let known = known_cli_program(arg);
             self.known_head |= known;
+            self.lexical_head = known
+                && crate::tables::lexicon(crate::Lang::En)
+                    .lookup(arg)
+                    .is_some();
             // These executable names are also ordinary English words.
             // A spoken dash after one of them is not a hard CLI boundary.
             self.confirmed_head |= known && !matches!(arg, "cargo" | "curl" | "fish" | "pip");
@@ -664,7 +700,7 @@ impl CommandSegment {
     }
 
     fn has_command_evidence(&self) -> bool {
-        self.known_head || self.named_option
+        (self.known_head && !self.prose_continuation) || self.named_option
     }
 }
 
@@ -678,6 +714,14 @@ enum CliCue {
 /// Quotes preserve whitespace and separators inside one argument. Only the
 /// active command segment can establish a positional argument boundary.
 fn cli_cue(line: &str) -> CliCue {
+    // Canonicalize only shell syntax, not the input to legacy prose/quote guards.
+    let canonical;
+    let line = if line.contains(['‘', '’', '“', '”']) {
+        canonical = line.replace(['‘', '’'], "'").replace(['“', '”'], "\"");
+        canonical.as_str()
+    } else {
+        line
+    };
     let mut first_command = None;
     let mut segment = CommandSegment::default();
     let mut word_start = None;
@@ -709,17 +753,25 @@ fn cli_cue(line: &str) -> CliCue {
             }
         }
     }
-    if let Some(start) = word_start.filter(|_| quote.is_none()) {
-        segment.push(&line[start..]);
+    if let Some(start) = word_start {
+        let partial = &line[start..];
+        // Do not manufacture a positional boundary from an unfinished '--',
+        // but an option name already parsed before its value remains evidence.
+        if quote.is_none() || is_cli_option(&shell_argument(partial)) {
+            segment.push(partial);
+        }
     }
     let command_evidence = segment.has_command_evidence();
     if segment.terminator
-        && (segment.confirmed_head || (segment.plausible_head && segment.named_option))
+        && ((segment.confirmed_head && !segment.prose_continuation)
+            || (segment.plausible_head && segment.named_option))
     {
         CliCue::PositionalArguments
     } else if command_evidence
         || first_command == Some(true)
-        || (segment.terminator && (segment.plausible_head || !segment.has_head))
+        || (segment.terminator
+            && !segment.prose_continuation
+            && (segment.plausible_head || !segment.has_head))
     {
         CliCue::Syntax
     } else {
@@ -741,36 +793,54 @@ fn line_has_credential_prompt(line: &str, require_delimiter: bool) -> bool {
         Cow::Borrowed(line)
     };
     let line = line.trim();
-    let line = line
-        .strip_suffix(['\'', '"', '«', '“'])
-        .map_or(line, str::trim_end);
-    let label = line.strip_suffix([':', '：', '>']);
-    if require_delimiter && label.is_none() {
-        return false;
+    if let Some((label, response)) = line.rsplit_once([':', '：', '>']) {
+        // Keep the active field while a response is being typed; do not
+        // propagate this guard through a prose sentence or another field.
+        if !response
+            .split_whitespace()
+            .any(|word| word.ends_with(['.', '!', '?', ';']))
+            && credential_label(label, true)
+        {
+            return true;
+        }
     }
-    let clause = label.unwrap_or(line);
-    let clause = if clause.contains(['.', '!', '?']) {
-        &clause[context::last_sentence_boundary(clause)..]
+    !require_delimiter && credential_label(line, false)
+}
+
+fn credential_label(label: &str, delimited: bool) -> bool {
+    // A period immediately before the field delimiter can end a service
+    // abbreviation ("Example Inc.:"); only earlier sentence ends reset scope.
+    let label = label.trim();
+    let label = if delimited {
+        label.trim_end_matches('.').trim_end()
     } else {
-        clause
+        label
     };
-    let lower = clause.trim_start().to_lowercase();
-    // A greeting can precede the request on the same line or clause. An
-    // arbitrary prose introduction does not make the rest an entry prompt.
-    let body = lower
-        .split_once([',', '—'])
-        .map_or(lower.as_str(), |(lead, rest)| {
+    let label = &label[if label.contains(['.', '!', '?']) {
+        context::last_sentence_boundary(label)
+    } else {
+        0
+    }..];
+    let lower = label.trim_start().to_lowercase();
+    // A bare noun is a field label only at the start. Introductory clauses may
+    // precede an *imperative*, not an arbitrary mention of a credential.
+    let greeting_label = delimited
+        && lower.split_once([',', '—']).is_some_and(|(lead, rest)| {
             let mut greeting = lead.split_whitespace();
-            if matches!(
+            matches!(
                 greeting.next(),
                 Some("welcome" | "hello" | "hi" | "здравствуйте" | "привет")
             ) && greeting.take(3).count() <= 2
-            {
-                rest
-            } else {
-                &lower
-            }
+                && credential_request(rest.trim_start(), true)
         });
+    greeting_label
+        || credential_request(&lower, delimited)
+        || lower
+            .match_indices([',', ':', '：', '—'])
+            .any(|(i, sep)| credential_request(lower[i + sep.len()..].trim_start(), false))
+}
+
+fn credential_request(body: &str, allow_bare_label: bool) -> bool {
     const PROMPT_PREFIXES: &[&str] = &[
         "please",
         "please,",
@@ -805,7 +875,7 @@ fn line_has_credential_prompt(line: &str, require_delimiter: bool) -> bool {
     ];
     if words.peek().is_some_and(|word| ENTRY_VERBS.contains(word)) {
         words.next();
-    } else if label.is_none() {
+    } else if !allow_bare_label {
         return false;
     }
     const MODIFIERS: &[&str] = &[
@@ -832,31 +902,27 @@ fn line_has_credential_prompt(line: &str, require_delimiter: bool) -> bool {
         "текущий",
         "старый",
     ];
-    let credential = words
-        .by_ref()
-        .find(|word| !(MODIFIERS.contains(word) || (label.is_some() && word.ends_with("'s"))));
-    let credential = match credential {
-        Some(
-            "password" | "passphrase" | "passcode" | "passkey" | "pin" | "otp" | "totp" | "пароль"
-            | "пин" | "пин-код" | "pin-код",
-        ) => true,
-        Some("verification" | "authenticator" | "2fa" | "mfa") => words.next() == Some("code"),
-        Some("recovery" | "backup") => matches!(words.next(), Some("code" | "phrase" | "key")),
-        Some("security") => matches!(words.next(), Some("code" | "answer")),
-        Some("one-time" | "two-factor" | "multi-factor") => match words.next() {
-            Some("code" | "password" | "passcode") => true,
-            Some("authentication" | "verification" | "security") => words.next() == Some("code"),
-            _ => false,
-        },
-        Some("one") => {
-            words.next() == Some("time") && matches!(words.next(), Some("password" | "code"))
-        }
-        Some("access" | "api") => matches!(words.next(), Some("token" | "key")),
-        Some("authentication" | "auth") => matches!(words.next(), Some("code" | "token")),
-        Some("код") => matches!(words.next(), Some("подтверждения" | "доступа")),
-        _ => false,
+    // Parse the credential noun phrase before its optional qualifiers. A
+    // width is a modifier, not a field by itself ("6-digit tracking number").
+    let width = |word: &str| {
+        word.split_once('-').is_some_and(|(n, unit)| {
+            !n.is_empty()
+                && n.bytes().all(|c| c.is_ascii_digit())
+                && matches!(unit, "digit" | "character" | "word" | "letter")
+        })
     };
-    if !credential {
+    let mut words = words.map(|w| w.trim_end_matches(',')).peekable();
+    let mut has_width = false;
+    while let Some(&word) = words.peek() {
+        if width(word) {
+            has_width = true;
+        } else if !MODIFIERS.contains(&word) && !word.ends_with("'s") {
+            break;
+        }
+        words.next();
+    }
+    let width_code = has_width && words.next_if_eq(&"code").is_some();
+    if !width_code && !credential_head(&mut words) {
         return false;
     }
     const SUFFIX_MODIFIERS: &[&str] = &[
@@ -874,15 +940,45 @@ fn line_has_credential_prompt(line: &str, require_delimiter: bool) -> bool {
         "ниже",
         "сейчас",
     ];
-    match words
-        .by_ref()
-        .map(|word| word.trim_end_matches(','))
-        .find(|word| !SUFFIX_MODIFIERS.contains(word))
-    {
+    match words.by_ref().find(|word| !SUFFIX_MODIFIERS.contains(word)) {
         None => true,
-        Some("for" | "from" | "to" | "before" | "для" | "из" | "чтобы") => {
+        Some("or") => credential_head(&mut words) && words.next().is_none(),
+        Some(count)
+            if count
+                .strip_prefix('(')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) =>
+        {
+            matches!(words.next(), Some("words)" | "digits)" | "characters)"))
+                && words.next().is_none()
+        }
+        Some("for" | "from" | "to" | "before" | "then" | "для" | "из" | "чтобы") => {
             (1..=12).contains(&words.take(13).count())
         }
+        _ => false,
+    }
+}
+
+fn credential_head<'a>(words: &mut impl Iterator<Item = &'a str>) -> bool {
+    match words.next() {
+        Some(
+            "password" | "passphrase" | "passcode" | "passkey" | "pin" | "otp" | "totp" | "пароль"
+            | "пин" | "пин-код" | "pin-код",
+        ) => true,
+        Some("verification" | "authenticator" | "2fa" | "mfa") => words.next() == Some("code"),
+        Some("seed") => words.next() == Some("phrase"),
+        Some("recovery" | "backup") => matches!(words.next(), Some("code" | "phrase" | "key")),
+        Some("security") => matches!(words.next(), Some("code" | "answer")),
+        Some("one-time" | "two-factor" | "multi-factor") => match words.next() {
+            Some("code" | "password" | "passcode") => true,
+            Some("authentication" | "verification" | "security") => words.next() == Some("code"),
+            _ => false,
+        },
+        Some("one") => {
+            words.next() == Some("time") && matches!(words.next(), Some("password" | "code"))
+        }
+        Some("access" | "api") => matches!(words.next(), Some("token" | "key")),
+        Some("authentication" | "auth") => matches!(words.next(), Some("code" | "token")),
+        Some("код") => matches!(words.next(), Some("подтверждения" | "доступа")),
         _ => false,
     }
 }

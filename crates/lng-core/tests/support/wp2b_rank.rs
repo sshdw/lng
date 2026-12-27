@@ -177,3 +177,34 @@ fn operation_specific_inclusive_floors() {
         assert_eq!(probe(lit, words, worst, gain - 0.001), None, "{lit}");
     }
 }
+
+#[test]
+fn r3_context_floor_does_not_discard_raw_duplicates_for_later_modes() {
+    with(
+        Fixture {
+            literal: "cater",
+            words: &[("catter", -5.75)],
+            worst: -5.0,
+            gain: 5.0,
+        },
+        || {
+            let mut pool = super::HitPool::default();
+            assert!(pool.search(Lang::En, "cater", Search::Context).is_none());
+            assert_eq!(
+                pool.hits
+                    .iter()
+                    .filter(|h| h.candidate.word == "catter")
+                    .count(),
+                2
+            );
+            for mode in [Search::Refine, Search::Extended] {
+                let x = pool.search(Lang::En, "cater", mode).unwrap();
+                assert_eq!(
+                    (x.word.as_str(), x.index, x.op),
+                    ("catter", 2, TypoOp::Insertion)
+                );
+            }
+            assert_eq!(&pool.lookups[1..], &[0, 0]);
+        },
+    );
+}

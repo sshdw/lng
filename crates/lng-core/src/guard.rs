@@ -490,12 +490,25 @@ fn structural_sql(line: &str) -> bool {
         }
         return false;
     }
-    if !ident(operand) && operand != "*" && !operand.ends_with(',') {
+    // Only UPDATE reaches here. SET follows the relation, optionally
+    // followed by a single alias (with or without AS), not a word list.
+    if !operand.split('.').all(ident) {
         return false;
     }
-    words
-        .take_while(|w| ident(w) || w.ends_with(',') || *w == "*")
-        .any(|w| w.eq_ignore_ascii_case(role))
+    let Some(next) = words.next() else {
+        return false;
+    };
+    if next.eq_ignore_ascii_case("set") {
+        return true;
+    }
+    if next.eq_ignore_ascii_case("as") {
+        if !words.next().is_some_and(ident) {
+            return false;
+        }
+    } else if !ident(next) {
+        return false;
+    }
+    words.next().is_some_and(|w| w.eq_ignore_ascii_case("set"))
 }
 
 fn expression_shape(line: &str) -> bool {
@@ -534,7 +547,18 @@ fn expression_shape(line: &str) -> bool {
         .and_then(|s| s.split_once('.'))
         .is_some_and(|(a, b)| ident(a) && b.split('.').all(ident))
     {
-        return true;
+        // A terminal dotted name alone is an expression; a dotted token
+        // inside a sentence is no longer at the caret after whitespace.
+        // Other independently witnessed code shapes still take precedence.
+        let detached = trimmed.ends_with(char::is_whitespace);
+        let before = trimmed
+            .trim_end()
+            .strip_suffix(last)
+            .unwrap_or("")
+            .trim_end();
+        if !detached || before.is_empty() || before.ends_with(['=', '(', '[', ',', '+', '*']) {
+            return true;
+        }
     }
     let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let marked = |s: &str| {

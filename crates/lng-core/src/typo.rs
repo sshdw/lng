@@ -98,139 +98,228 @@ enum Search {
     Extended,
 }
 
-pub(crate) fn find_typo_candidate(lang: Lang, literal_lower: &str) -> Option<TypoCandidate> {
-    search(lang, literal_lower, Search::Context)
+// Context offers all three modes' spellings. The largest possible offer
+// count is n deletions + (n-1)*alphabet insertions + n*(alphabet-1)
+// substitutions + n-1 swaps. Even conservatively bounding alphabet size
+// by UTF-8 bytes keeps this strictly below the original per-mode cap.
+const fn within_cap(alpha_bytes: usize) -> bool {
+    let n = MAX_LITERAL_LEN;
+    n + (n - 1) * alpha_bytes + n * (alpha_bytes - 1) + n - 1 <= MAX_GENERATED
+}
+const _: () = assert!(within_cap(tables::EN_ALPHA.len()) && within_cap(tables::RU_ALPHA.len()));
+
+struct Hit {
+    candidate: TypoCandidate,
+    refine: bool,
+    extended: bool,
 }
 
-fn search(lang: Lang, literal_lower: &str, mode: Search) -> Option<TypoCandidate> {
-    let chars: Vec<_> = literal_lower.chars().take(MAX_LITERAL_LEN + 1).collect();
-    let n = chars.len();
-    if !(MIN_LITERAL_LEN..=MAX_LITERAL_LEN).contains(&n) {
-        return None;
+// Owned by exactly one mapping (including its direction and suffix).
+// Stored with it only if it wins; never shared across decisions or splits.
+#[derive(Default)]
+pub(crate) struct HitPool {
+    covered: Option<Search>,
+    hits: Vec<Hit>,
+    #[cfg(test)]
+    lookups: [usize; 3],
+}
+
+impl HitPool {
+    pub(crate) fn context(&mut self, lang: Lang, literal: &str) -> Option<TypoCandidate> {
+        self.search(lang, literal, Search::Context)
     }
-    let alpha = alphabet(lang);
-    if !chars.iter().all(|c| alpha.contains(c)) {
-        return None;
-    }
-    let refine = mode != Search::Context;
-    let extended = mode == Search::Extended;
-    let min_score = if refine { -6.5 } else { MIN_CANDIDATE_SCORE };
-    let mut found: Vec<TypoCandidate> = Vec::new();
-    let mut generated = 0;
-    // Reuse one spelling buffer across all misses, including the full
-    // internal-insertion alphabet. Deduplicate alternate edits of a run.
-    let mut scratch = String::with_capacity(literal_lower.len() + 2);
-    let mut offer = |pos: usize, skip: usize, replacement: &[char], bonus: f64, op| {
-        if generated >= MAX_GENERATED {
-            return;
-        }
-        generated += 1;
-        scratch.clear();
-        scratch.extend(&chars[..pos]);
-        scratch.extend(replacement);
-        scratch.extend(&chars[pos + skip..]);
-        let Some(score) = tables::lexicon(lang).lookup(&scratch) else {
-            return;
+
+    fn fill(&mut self, lang: Lang, literal: &str, mode: Search) -> Option<()> {
+        let additional = match (self.covered, mode) {
+            (Some(Search::Context), _)
+            | (Some(Search::Extended), Search::Extended | Search::Refine)
+            | (Some(Search::Refine), Search::Refine) => return Some(()),
+            (Some(Search::Refine), Search::Extended) => true,
+            (None, _) => false,
+            _ => unreachable!("Context precedes refinement for a single mapping"),
         };
-        if score < min_score {
-            return;
+        let chars: Vec<_> = literal.chars().take(MAX_LITERAL_LEN + 1).collect();
+        let n = chars.len();
+        if !(MIN_LITERAL_LEN..=MAX_LITERAL_LEN).contains(&n) {
+            return None;
         }
-        if let Some(existing) = found.iter_mut().find(|c| c.word == scratch) {
-            if score + bonus > existing.adjusted {
-                existing.adjusted = score + bonus;
-                existing.op = op;
-                existing.index = pos;
-                existing.doubled =
-                    op == TypoOp::Deletion && pos > 0 && chars[pos - 1] == chars[pos];
-            }
-            return;
+        let alpha = alphabet(lang);
+        if !chars.iter().all(|c| alpha.contains(c)) {
+            return None;
         }
-        found.push(TypoCandidate {
-            word: scratch.clone(),
-            lex_score: score,
-            adjusted: score + bonus,
-            op,
-            index: pos,
-            doubled: op == TypoOp::Deletion && pos > 0 && chars[pos - 1] == chars[pos],
-        });
-    };
-
-    if n > MIN_CANDIDATE_LEN {
-        for i in 0..n {
-            if !refine
-                || (i > 0 && chars[i - 1] == chars[i])
-                || (extended
-                    && n >= 6
-                    && i > 0
-                    && i + 1 < n
-                    && chars[i - 1] != chars[i]
-                    && chars[i + 1] != chars[i])
+        let mut scratch = String::with_capacity(literal.len() + 2);
+        let mut offer = |pos: usize, skip: usize, replacement: &[char], bonus: f64, op| {
+            #[cfg(test)]
             {
-                offer(i, 1, &[], 0.15, TypoOp::Deletion);
+                self.lookups[mode as usize] += 1;
             }
-        }
-    }
-    // Internal omissions only. Never complete an unfinished token.
-    for pos in 1..n {
-        for &c in &alpha {
-            let bonus = if chars[pos - 1] == c || chars[pos] == c {
-                REPEATED_LETTER_BONUS
-            } else {
-                INSERTION_BONUS
+            scratch.clear();
+            scratch.extend(&chars[..pos]);
+            scratch.extend(replacement);
+            scratch.extend(&chars[pos + skip..]);
+            let Some(score) = tables::lexicon(lang).lookup(&scratch) else {
+                return;
             };
-            offer(pos, 0, &[c], bonus, TypoOp::Insertion);
-        }
-    }
-    // Context retains general substitutions. Refinement can only
-    // substitute a physically adjacent key on the same keyboard.
-    for (i, &ch) in chars.iter().enumerate() {
-        let key = key_position(lang, ch)?;
-        for &c in &alpha {
-            if c != ch && (!refine || adjacent(key, key_position(lang, c)?)) {
-                offer(i, 1, &[c], 0.0, TypoOp::Substitution);
+            let doubled = op == TypoOp::Deletion && pos > 0 && chars[pos - 1] == chars[pos];
+            let refine = match op {
+                TypoOp::Deletion => doubled,
+                TypoOp::Substitution if mode == Search::Context => {
+                    matches!((key_position(lang, chars[pos]), key_position(lang, replacement[0])),
+                        (Some(a), Some(b)) if adjacent(a,b))
+                }
+                _ => true,
+            };
+            let extended = refine
+                || (op == TypoOp::Deletion
+                    && n >= 6
+                    && pos > 0
+                    && pos + 1 < n
+                    && chars[pos - 1] != chars[pos]
+                    && chars[pos + 1] != chars[pos]);
+            let hit = Hit {
+                candidate: TypoCandidate {
+                    word: scratch.clone(),
+                    lex_score: score,
+                    adjusted: score + bonus,
+                    op,
+                    index: pos,
+                    doubled,
+                },
+                refine,
+                extended,
+            };
+            if additional {
+                // Only new internal deletions; restore their original index
+                // among doubled deletions, before insertions and all later ops.
+                let i = self.hits.partition_point(|h| {
+                    h.candidate.op == TypoOp::Deletion && h.candidate.index < pos
+                });
+                self.hits.insert(i, hit);
+            } else {
+                self.hits.push(hit);
+            }
+        };
+        if n > MIN_CANDIDATE_LEN {
+            for i in 0..n {
+                let doubled = i > 0 && chars[i - 1] == chars[i];
+                let internal = n >= 6 && i > 0 && i + 1 < n && !doubled && chars[i + 1] != chars[i];
+                if mode == Search::Context
+                    || (!additional && doubled)
+                    || (mode == Search::Extended && internal)
+                {
+                    offer(i, 1, &[], 0.15, TypoOp::Deletion);
+                }
             }
         }
-    }
-    for (i, pair) in chars.windows(2).enumerate() {
-        if pair[0] != pair[1] {
-            offer(
-                i,
-                2,
-                &[pair[1], pair[0]],
-                TRANSPOSITION_BONUS,
-                TypoOp::Transposition,
-            );
+        if !additional {
+            for pos in 1..n {
+                for &c in &alpha {
+                    let bonus = if chars[pos - 1] == c || chars[pos] == c {
+                        REPEATED_LETTER_BONUS
+                    } else {
+                        INSERTION_BONUS
+                    };
+                    offer(pos, 0, &[c], bonus, TypoOp::Insertion);
+                }
+            }
+            for (i, &ch) in chars.iter().enumerate() {
+                let key = key_position(lang, ch)?;
+                for &c in &alpha {
+                    if c != ch && (mode == Search::Context || adjacent(key, key_position(lang, c)?))
+                    {
+                        offer(i, 1, &[c], 0.0, TypoOp::Substitution);
+                    }
+                }
+            }
+            for (i, pair) in chars.windows(2).enumerate() {
+                if pair[0] != pair[1] {
+                    offer(
+                        i,
+                        2,
+                        &[pair[1], pair[0]],
+                        TRANSPOSITION_BONUS,
+                        TypoOp::Transposition,
+                    );
+                }
+            }
         }
+        self.covered = Some(mode);
+        Some(())
     }
 
-    if found.is_empty() || (mode == Search::Refine && found.len() != 1) {
-        return None;
+    fn search(&mut self, lang: Lang, literal: &str, mode: Search) -> Option<TypoCandidate> {
+        #[cfg(test)]
+        if r3_reference::LEGACY.get() {
+            return r3_reference::legacy(lang, literal, mode);
+        }
+        #[cfg(test)]
+        let before = self.lookups[mode as usize];
+        self.fill(lang, literal, mode)?;
+        #[cfg(test)]
+        r3_reference::trace(mode, self.lookups[mode as usize] - before);
+        let floor = if mode == Search::Context {
+            MIN_CANDIDATE_SCORE
+        } else {
+            -6.5
+        };
+        let mut found: Vec<&TypoCandidate> = Vec::new();
+        for h in &self.hits {
+            let c = &h.candidate;
+            if c.lex_score < floor
+                || mode == Search::Refine && !h.refine
+                || mode == Search::Extended && !h.extended
+            {
+                continue;
+            }
+            if let Some(old) = found.iter_mut().find(|v| v.word == c.word) {
+                if c.adjusted > old.adjusted {
+                    *old = c;
+                }
+            } else {
+                found.push(c);
+            }
+        }
+        if found.is_empty() || mode == Search::Refine && found.len() != 1 {
+            return None;
+        }
+        found.sort_by(|a, b| {
+            b.adjusted
+                .partial_cmp(&a.adjusted)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.word.cmp(&b.word))
+        });
+        if found.len() >= 2
+            && found[0].adjusted - found[1].adjusted
+                < if mode == Search::Extended {
+                    2.0
+                } else {
+                    MIN_SECOND_MARGIN
+                }
+        {
+            return None;
+        }
+        Some(found[0].clone())
     }
-    found.sort_by(|a, b| {
-        b.adjusted
-            .partial_cmp(&a.adjusted)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.word.cmp(&b.word))
-    });
-    if found.len() >= 2
-        && found[0].adjusted - found[1].adjusted < if extended { 2.0 } else { MIN_SECOND_MARGIN }
-    {
-        return None;
-    }
-    Some(found.remove(0))
 }
 
+#[cfg(test)]
+fn search(lang: Lang, literal: &str, mode: Search) -> Option<TypoCandidate> {
+    HitPool::default().search(lang, literal, mode)
+}
 /// Refine an accepted lowercase layout conversion. Compare per-transition
 /// likelihoods so insertion/deletion are not rewarded for shorter strings.
-pub(crate) fn refine_literal(lang: Lang, literal: &str, strong: bool) -> Option<TypoCandidate> {
-    refine_literal_mode(lang, literal, strong, false)
+#[cfg(test)]
+fn refine_literal(lang: Lang, literal: &str, strong: bool) -> Option<TypoCandidate> {
+    refine_literal_mode(&mut HitPool::default(), lang, literal, strong, false)
 }
 
-pub(crate) fn refine_extended(lang: Lang, literal: &str, strong: bool) -> Option<TypoCandidate> {
-    refine_literal_mode(lang, literal, strong, true)
+#[cfg(test)]
+fn refine_extended(lang: Lang, literal: &str, strong: bool) -> Option<TypoCandidate> {
+    refine_literal_mode(&mut HitPool::default(), lang, literal, strong, true)
 }
 
-fn refine_literal_mode(
+pub(crate) fn refine_literal_mode(
+    pool: &mut HitPool,
     lang: Lang,
     literal: &str,
     strong: bool,
@@ -254,7 +343,7 @@ fn refine_literal_mode(
     if worst > if extended { -1.8 } else { -2.5 } {
         return None;
     }
-    let candidate = search(
+    let candidate = pool.search(
         lang,
         literal,
         if extended {
@@ -926,3 +1015,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/wp2b_r3_reference.rs"]
+mod r3_reference;

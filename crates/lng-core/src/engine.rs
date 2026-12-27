@@ -608,7 +608,9 @@ fn accepted(
 /// Bounded DL1 typo correction layered after physical layout mapping. Only
 /// strong current target-language evidence plus a clear gain over the literal
 /// mapped reading can replace an unknown (or merely stretched) literal form.
+#[allow(clippy::too_many_arguments)]
 fn maybe_typo(
+    pool: &mut typo::HitPool,
     m: &Mapping,
     dir: Direction,
     raw: &Analysis,
@@ -646,7 +648,7 @@ fn maybe_typo(
     // (insertion) candidate, or a plausible transposition/substitution to a
     // common lowercase target that uniquely dominates the literal reading.
     // This avoids "fixing" valid rare words, names or slang.
-    let candidate = typo::find_typo_candidate(dir.target(), &m.alt)?;
+    let candidate = pool.context(dir.target(), &m.alt)?;
     let src_len = if m.punct_keys {
         m.raw.chars().filter(|c| c.is_alphabetic()).count()
     } else {
@@ -838,7 +840,9 @@ fn refinement_context_blocked(info: &ContextInfo) -> bool {
         || info.open_quote_boundary
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate(
+    pool: &mut typo::HitPool,
     m: &Mapping,
     dir: Direction,
     info: &ContextInfo,
@@ -940,7 +944,7 @@ fn evaluate(
     // validation and single-letter/all-caps rules so typo targets with
     // punctuation-key letters and uppercase typos can preserve case while
     // all-caps acronym protections still apply otherwise.
-    let typo_candidate = maybe_typo(m, dir, &raw, &alt, info, support, current_support);
+    let typo_candidate = maybe_typo(pool, m, dir, &raw, &alt, info, support, current_support);
 
     if m.punct_keys && m.len <= 2 && alt.known {
         let min_score = if strong_current_target && alt.exact {
@@ -1527,17 +1531,27 @@ fn best_mapped(
     personal: PersonalMode<'_>,
     trace: &mut PersonalTrace,
 ) -> Option<Accepted> {
-    let mut best: Option<(Accepted, Mapping)> = None;
+    let mut best: Option<(Accepted, Mapping, typo::HitPool)> = None;
     for m in token_candidates(token, dir) {
-        if let Some(a) = evaluate(&m, dir, info, session_prior, tech_cue, personal, trace) {
-            if best.as_ref().is_none_or(|(b, _)| a.rank > b.rank) {
-                best = Some((a, m));
+        let mut pool = typo::HitPool::default();
+        if let Some(a) = evaluate(
+            &mut pool,
+            &m,
+            dir,
+            info,
+            session_prior,
+            tech_cue,
+            personal,
+            trace,
+        ) {
+            if best.as_ref().is_none_or(|(b, _, _)| a.rank > b.rank) {
+                best = Some((a, m, pool));
             }
         }
     }
     // Only refine the winning literal. This path can neither turn Keep
     // into Replace nor displace an exact word or a better suffix split.
-    let (literal, m) = best?;
+    let (literal, m, mut pool) = best?;
     let strong = info.current_words
         && info.current_confidence >= TYPO_MIN_CURRENT_CONF
         && current_evidence_support(info, dir) >= TYPO_MIN_CURRENT_SUPPORT;
@@ -1556,7 +1570,7 @@ fn best_mapped(
     }
     let src_ceiling = if strong { TYPO_MAX_SRC_AVG } else { -2.7 };
     let alt = score::analyze(dir.target(), &m.alt);
-    let old = || {
+    let old = |pool: &mut typo::HitPool| {
         if m.punct_keys
             || dir == Direction::ToRu && m.suffix.starts_with(['.', ','])
             || !strong && (info.current_words || literal.features.support < 0.0)
@@ -1571,13 +1585,13 @@ fn best_mapped(
         {
             return None;
         }
-        let candidate = typo::refine_literal(dir.target(), &m.alt, strong)?;
+        let candidate = typo::refine_literal_mode(pool, dir.target(), &m.alt, strong, false)?;
         let gain = candidate.lex_score - alt.score;
         (gain >= TYPO_MIN_GAIN_OVER_LITERAL
             && (!alt.normalized || candidate.op == typo::TypoOp::Deletion))
             .then_some((candidate, gain))
     };
-    let extended = || {
+    let extended = |pool: &mut typo::HitPool| {
         if alt.known
             || alt.normalized
             || (!m.suffix.is_empty() && !matches!(m.suffix.as_str(), "." | "," | "!" | "?"))
@@ -1614,7 +1628,7 @@ fn best_mapped(
         if raw.known || raw.model.is_none_or(|v| v / steps as f64 > src_ceiling) {
             return None;
         }
-        let candidate = typo::refine_extended(dir.target(), &m.alt, strong)?;
+        let candidate = typo::refine_literal_mode(pool, dir.target(), &m.alt, strong, true)?;
         let gain = candidate.lex_score - alt.score;
         if m.punct_keys
             && candidate.op == typo::TypoOp::Insertion
@@ -1628,7 +1642,7 @@ fn best_mapped(
         (gain >= TYPO_MIN_GAIN_OVER_LITERAL && (!m.punct_keys || candidate.lex_score >= -4.8))
             .then_some((candidate, gain))
     };
-    let Some((candidate, gain)) = old().or_else(extended) else {
+    let Some((candidate, gain)) = old(&mut pool).or_else(|| extended(&mut pool)) else {
         return Some(literal);
     };
     let typo = accepted(

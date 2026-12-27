@@ -8,9 +8,9 @@
 //! and verified against the embedded lexicon hashes. The engine protects
 //! known source words and expressive runs before entering this path.
 
-use crate::{layout, score, Lang};
 #[cfg(not(test))]
 use crate::tables;
+use crate::{layout, score, Lang};
 #[cfg(test)]
 #[path = "../tests/support/wp2b_rank.rs"]
 mod fixture_tables;

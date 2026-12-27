@@ -830,6 +830,14 @@ fn personalize_typo(
     Some(typo)
 }
 
+fn refinement_context_blocked(info: &ContextInfo, tech_cue: bool) -> bool {
+    tech_cue
+        || info.sentence_technical_cue
+        || info.command_argument
+        || info.code_or_shell_context
+        || info.open_quote_boundary
+}
+
 fn evaluate(
     m: &Mapping,
     dir: Direction,
@@ -840,10 +848,30 @@ fn evaluate(
     trace: &mut PersonalTrace,
 ) -> Option<Accepted> {
     let (raw, raw_steps): (Analysis, usize) = source_analysis(&m.raw, dir.source(), m.punct_keys);
-    let alt: Analysis = analyze_target(dir.target(), &m.alt);
+    let mut alt = analyze_target(dir.target(), &m.alt);
     let n = m.len;
     let support = effective_support(info, session_prior, dir);
     let current_support = current_evidence_support(info, dir);
+    // A paired run can promote a previously unknown target. Require
+    // current prose evidence and the full context guards before scoring
+    // that reading. Never use it for a source word or punctuation split.
+    if !alt.known
+        && !raw.known
+        && m.case == layout::CaseMode::Lower
+        && !m.punct_keys
+        && m.suffix.is_empty()
+        && (5..=20).contains(&n)
+        && info.current_words
+        && info.current_confidence >= TYPO_MIN_CURRENT_CONF
+        && current_support >= TYPO_MIN_CURRENT_SUPPORT
+        && !refinement_context_blocked(info, tech_cue)
+        && has_long_run(&m.alt)
+        && score::paired_stretch(dir.source(), &m.raw).is_none()
+    {
+        if let Some(paired) = score::paired_stretch(dir.target(), &m.alt) {
+            alt = paired;
+        }
+    }
     let margin = alt.score - raw.score;
     let strong_target = current_support >= 0.55;
     let strong_current_target = info.current_words
@@ -1539,11 +1567,7 @@ fn best_mapped(
         || m.len < 5
         || m.suffix.chars().count() > 1
         || (dir == Direction::ToRu && m.suffix.starts_with(['.', ',']))
-        || tech_cue
-        || info.sentence_technical_cue
-        || info.command_argument
-        || info.code_or_shell_context
-        || info.open_quote_boundary
+        || refinement_context_blocked(info, tech_cue)
         || (!strong && (info.current_words || literal.features.support < 0.0))
         || tables::lexicon(dir.target()).lookup(&m.alt).is_some()
         || has_long_run(&m.alt)

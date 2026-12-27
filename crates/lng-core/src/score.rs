@@ -88,22 +88,6 @@ pub fn analyze(lang: Lang, word: &str) -> Analysis {
             unscorable: false,
         };
     }
-    // A stretch can start from a genuine double ("sleeep" -> "sleep").
-    // Require a common base so rare paired spellings do not displace an
-    // existing literal reading. Keep the original run on output.
-    let paired = limit_runs(word, 3, 2);
-    if paired != word {
-        if let Some(score) = lex.lookup(&paired).filter(|&s| s >= -6.0) {
-            return Analysis {
-                score: score - NORMALIZED_PENALTY,
-                known: true,
-                exact: false,
-                normalized: true,
-                model: tables::trigram(lang).score(&paired),
-                unscorable: false,
-            };
-        }
-    }
     match tables::trigram(lang).score(word) {
         Some(model) => Analysis {
             score: model - UNKNOWN_PENALTY,
@@ -122,6 +106,27 @@ pub fn analyze(lang: Lang, word: &str) -> Analysis {
             unscorable: true,
         },
     }
+}
+
+/// Evidence for an expressive run on an underlying double ("sleeep").
+/// Keep this out of general word and context scoring. Only the engine can
+/// establish whether a mapped target is eligible for this interpretation.
+pub(crate) fn paired_stretch(lang: Lang, word: &str) -> Option<Analysis> {
+    let paired = limit_runs(word, 3, 2);
+    if paired == word {
+        return None;
+    }
+    let score = tables::lexicon(lang)
+        .lookup(&paired)
+        .filter(|&s| s >= -6.0)?;
+    Some(Analysis {
+        score: score - NORMALIZED_PENALTY,
+        known: true,
+        exact: false,
+        normalized: true,
+        model: tables::trigram(lang).score(&paired),
+        unscorable: false,
+    })
 }
 
 /// Explicit project, product and code identifiers that must never be rewritten,

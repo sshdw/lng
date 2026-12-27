@@ -304,8 +304,9 @@ pub(crate) fn has_close_append_completion(lang: Lang, word: &str, target_score: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::analyze_context;
     use crate::Direction::{ToEn, ToRu};
-    use crate::{decide_context, decide_context_personal, decide_prefix, Action};
+    use crate::{decide_context, decide_context_personal, decide_prefix, decide_with_info, Action};
 
     #[test]
     fn keyboard_adjacency_respects_stagger_and_row_edges() {
@@ -373,8 +374,52 @@ mod tests {
             assert_eq!(d.output, expected);
             assert!(!d.features.typo_corrected);
         }
-        assert!(score::analyze(Lang::En, "ballloons").normalized);
-        assert!(score::analyze(Lang::En, "sleeep").normalized);
+        for word in ["ballloons", "sleeep"] {
+            assert!(score::paired_stretch(Lang::En, word).unwrap().normalized);
+            assert!(!score::analyze(Lang::En, word).known);
+        }
+    }
+
+    #[test]
+    fn paired_stretches_cannot_promote_commands_or_configuration_values() {
+        for (token, dir, ctx) in [
+            ("ыдуууууз", ToEn, "git checkout "),
+            ("ыдуууууз", ToEn, "git log --author "),
+            ("ыдуууууз", ToEn, "docker run "),
+            ("rjkkkkkktuf", ToRu, "В конфиге ключ «"),
+        ] {
+            let info = analyze_context(ctx);
+            for d in [
+                decide_context(token, dir, ctx, 0.0),
+                decide_with_info(token, dir, &info, 0.0),
+                decide_context_personal(token, dir, ctx, 0.0, |_| {
+                    panic!("protected candidate reached personalization: {ctx:?}")
+                }),
+            ] {
+                assert_eq!(d.action, Action::Keep, "{token} {ctx:?}");
+                assert_eq!(d.output, token);
+                assert!(!d.features.typo_corrected);
+            }
+        }
+    }
+
+    #[test]
+    fn paired_stretches_keep_their_spelling_in_clean_prose() {
+        for (token, dir, ctx, expected) in [
+            ("ыдуууууз", ToEn, "She tried to ", "sleeeeep"),
+            ("rjkkkkkktuf", ToRu, "Он увидел ", "коллллллега"),
+        ] {
+            let info = analyze_context(ctx);
+            for d in [
+                decide_context(token, dir, ctx, 0.0),
+                decide_with_info(token, dir, &info, 0.0),
+                decide_context_personal(token, dir, ctx, 0.0, |_| None),
+            ] {
+                assert_eq!(d.action, Action::Replace);
+                assert_eq!(d.output, expected);
+                assert!(!d.features.typo_corrected);
+            }
+        }
     }
 
     #[test]

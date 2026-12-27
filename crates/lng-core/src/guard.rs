@@ -1418,59 +1418,120 @@ fn clause(s: &str) -> bool {
     )
 }
 
-// Punctuation inside an ordinary parenthetical or quoted mention is not
-// a new request anchor. This state is only for preface semicolons; active
-// responses and the legacy label/quote grammar keep their own rules.
-#[derive(Default)]
-struct PrefacePunctuation {
-    round: usize,
-    square: usize,
-    quote: Option<char>,
-    escaped: bool,
+// A passive literal has one owner. Its opener records whether the legacy
+// mention policy masks labels and sentence punctuation; all literals contain
+// semicolons, even when their contents remain visible to those other rules.
+#[derive(Clone, Copy)]
+struct Literal {
+    close: char,
+    mention: bool,
 }
-impl PrefacePunctuation {
-    fn separator(&mut self, Event { c, prev, next, .. }: Event) -> bool {
-        if self.escaped {
-            self.escaped = false;
-        } else if c == '\\' {
-            self.escaped = true;
-        } else if let Some(close) = self.quote {
-            let apostrophe = matches!(c, '\'' | '’')
-                && prev.is_some_and(char::is_alphanumeric)
-                && next.is_some_and(char::is_alphanumeric);
-            if c == close && !apostrophe {
-                self.quote = None;
-            }
-        } else {
-            match c {
-                '(' => self.round += 1,
-                ')' => self.round = self.round.saturating_sub(1),
-                '[' => self.square += 1,
-                ']' => self.square = self.square.saturating_sub(1),
-                '“' | '«' | '‘' => self.quote = wrapper(c),
-                '"' | '\'' | '`' if !prev.is_some_and(char::is_alphanumeric) => {
-                    self.quote = Some(c);
-                }
-                ';' => return self.round == 0 && self.square == 0,
-                _ => {}
-            }
-        }
-        false
-    }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassiveRole {
+    Text,
+    EscapeLead,
+    Escaped,
+    Open,
+    Inside,
+    Close,
+    Annotation,
+    SepTop,
+    SepContained,
+}
+
+struct PassiveEvent {
+    role: PassiveRole,
+    mentioned_before: bool,
+    mentioned_after: bool,
 }
 
 #[derive(Default)]
+struct PassiveLex {
+    literal: Option<Literal>,
+    escape_next: bool,
+    round: usize,
+    square: usize,
+}
+
+impl PassiveLex {
+    fn in_mention(&self) -> bool {
+        self.literal.is_some_and(|literal| literal.mention)
+    }
+
+    fn step(&mut self, Event { c, prev, next, .. }: Event) -> PassiveEvent {
+        use PassiveRole::*;
+        let mentioned_before = self.in_mention();
+        let role = if self.escape_next {
+            self.escape_next = false;
+            Escaped
+        } else if c == '\\' {
+            self.escape_next = true;
+            EscapeLead
+        } else if let Some(literal) = self.literal {
+            let word_apostrophe = matches!(c, '\'' | '\u{2019}')
+                && prev.is_some_and(char::is_alphanumeric)
+                && next.is_some_and(char::is_alphanumeric);
+            if c == literal.close && !word_apostrophe {
+                self.literal = None;
+                Close
+            } else if c == ';' {
+                SepContained
+            } else {
+                Inside
+            }
+        } else {
+            let close = match c {
+                '\u{201c}' | '\u{00ab}' | '\u{2018}' => wrapper(c),
+                '"' | '\'' | '\u{0060}' if !prev.is_some_and(char::is_alphanumeric) => Some(c),
+                _ => None,
+            };
+            if let Some(close) = close {
+                self.literal = Some(Literal {
+                    close,
+                    mention: c != '\u{0060}' && prev.is_none_or(char::is_whitespace),
+                });
+                Open
+            } else {
+                match c {
+                    '(' | ')' | '[' | ']' => {
+                        match c {
+                            '(' => self.round += 1,
+                            ')' => self.round = self.round.saturating_sub(1),
+                            '[' => self.square += 1,
+                            _ => self.square = self.square.saturating_sub(1),
+                        }
+                        Annotation
+                    }
+                    ';' if self.round == 0 && self.square == 0 => SepTop,
+                    ';' => SepContained,
+                    _ => Text,
+                }
+            }
+        };
+        PassiveEvent {
+            role,
+            mentioned_before,
+            mentioned_after: self.in_mention(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "guard_ordinary_roles.rs"]
+mod ordinary_roles;
+
+#[derive(Default)]
 struct Response {
-    preface: PrefacePunctuation,
+    passive: PassiveLex,
     start: usize,
     anchor: Anchor,
     active: bool,
     stack: [char; 4],
     depth: usize,
-    escape: bool,
+    active_escape: bool,
     terminal: bool,
     pending: bool,
-    mentioned: Option<char>,
     opaque: bool,
 }
 impl Response {
@@ -1478,28 +1539,23 @@ impl Response {
         if self.opaque {
             return;
         }
-        if !self.active && self.start == i && c.is_whitespace() {
-            self.start += c.len_utf8();
-            return;
-        }
-
         let separated = prev.is_none_or(char::is_whitespace);
         if self.active && self.depth == 0 && self.pending && separated && !c.is_whitespace() {
             if clause(&line[i..]) {
                 self.active = false;
+                self.passive = PassiveLex::default();
                 self.start = i;
                 self.anchor = Anchor::Root;
             }
             self.pending = false;
             self.terminal = false;
         }
-        let preface_separator = !self.active && self.preface.separator(event);
         if self.active {
-            if self.escape {
-                self.escape = false;
+            if self.active_escape {
+                self.active_escape = false;
                 self.terminal = false;
             } else if c == '\\' {
-                self.escape = true;
+                self.active_escape = true;
                 self.terminal = false;
             } else if self.depth > 0
                 && c == self.stack[self.depth - 1]
@@ -1528,17 +1584,26 @@ impl Response {
                 self.terminal = false;
                 self.pending = false;
             }
-        } else if self.mentioned.is_some() {
-            if self.escape {
-                self.escape = false;
-            } else if c == '\\' {
-                self.escape = true;
-            } else if self.mentioned == Some(c) {
-                self.mentioned = None;
+        } else {
+            let observed = self.passive.step(event);
+            if self.start == i && c.is_whitespace() {
+                self.start += c.len_utf8();
+                return;
             }
-        } else if separated && matches!(c, '"' | '“' | '«' | '‘' | '\'') {
-            self.mentioned = wrapper(c);
-        } else if preface_separator {
+            if observed.mentioned_before || observed.mentioned_after {
+                return;
+            }
+            self.passive_punctuation(line, event, observed.role);
+        }
+    }
+
+    fn passive_punctuation(
+        &mut self,
+        line: &str,
+        Event { i, c, next, .. }: Event,
+        role: PassiveRole,
+    ) {
+        if role == PassiveRole::SepTop {
             // A preface licenses an independent imperative, not a bare noun.
             self.start = i + c.len_utf8();
             self.anchor = Anchor::Imperative;
@@ -1546,7 +1611,7 @@ impl Response {
             let chunk = &line[self.start..i];
             if label(chunk, self.anchor, true) {
                 self.active = true;
-                self.preface = PrefacePunctuation::default();
+                self.active_escape = false;
                 self.terminal = false;
                 self.pending = false;
             } else {
@@ -1600,7 +1665,7 @@ fn lexical_facts(line: &str) -> (CliFacts, Field) {
         };
         argv.observe(line, event);
         field.observe(line, event);
-        if argv.retired == i + c.len_utf8() && !field.active && field.mentioned.is_none() {
+        if argv.retired == i + c.len_utf8() && !field.active && !field.passive.in_mention() {
             field.start = argv.retired;
             field.anchor = Anchor::Root;
         }

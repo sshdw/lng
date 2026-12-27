@@ -451,3 +451,43 @@ fn word_punctuation_does_not_mask_new_assignment() {
     check("I met O’Brien; today we read a ", prose(), true);
     check("color='red; O’Brien says ", hard(), true);
 }
+
+#[test]
+fn corroborated_relative_day_after_completed_response() {
+    for lead in ["Yesterday, we read a ", "Tomorrow, she reads a "] {
+        check(lead, prose(), true);
+        for ctx in [
+            format!("Passphrase: (maple.) {lead}"),
+            format!("Passphrase: \"maple.\" {lead}"),
+        ] {
+            check(&ctx, prose(), true);
+        }
+    }
+    let ru = [Some("руддщ"), Some("ощгкфтд"), Some("привет")];
+    check("Вчера, мы читали ", ru, true);
+    check("Passphrase: (maple.) Вчера, мы читали ", ru, true);
+    for ctx in [
+        "Passphrase: (maple. Yesterday, we read a ",
+        "Passphrase: (maple) Yesterday, we read a ",
+        "Passphrase: (maple.) Yesterday, ",
+        "Passphrase: (maple.) Yesterday, we ",
+        "Passphrase: (maple.) Yesterday,, we read a ",
+        "Passphrase: (maple.) Yesterday, these items ",
+        "Passphrase: (maple.) Yesterday, we 123 ",
+    ] {
+        check(ctx, hard(), true);
+    }
+}
+#[test]
+fn comma_run_preserves_request_boundaries() {
+    for size in [1, 2, 16, 155, 395, 763, 795] {
+        let run = ",".repeat(size);
+        check(&format!("Hello{run}: today we read a "), prose(), true);
+        check(&format!("Hello{run}enter your password: "), hard(), true);
+        // The field-label grammar examines at most 768 bytes. When the
+        // label itself is outside that slab, it is not an evidenced opener.
+        if size < 700 {
+            check(&format!("Please enter your password{run}: "), hard(), true);
+        }
+    }
+}

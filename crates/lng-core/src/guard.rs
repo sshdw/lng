@@ -1298,20 +1298,35 @@ fn label(input: &str, anchor: Anchor, bare: bool) -> bool {
         0
     };
     for raw in text.split_whitespace().rev() {
+        // A suffix and its atom share their trailing comma run. Find its
+        // boundary once, not once per delimiter in an overlapping suffix.
+        let trimmed = raw.trim_end_matches(',');
         let start = raw.as_ptr() as usize - text.as_ptr() as usize;
-        for (off, sep) in raw
+        // The final comma contributes the already-collected word tail.
+        // Earlier delimiters in this trailing run would each prepend an
+        // empty word, which cannot start a request (bare or imperative).
+        if trimmed.len() < raw.len()
+            && request(
+                &words[at..],
+                &original,
+                greet && start + raw.len() - 1 <= greet_limit,
+            )
+        {
+            return true;
+        }
+        for (off, sep) in trimmed
             .char_indices()
             .rev()
             .filter(|(_, c)| matches!(c, ',' | '—'))
         {
             let allow_bare = greet && start + off <= greet_limit;
-            let frag = &raw[off + sep.len_utf8()..];
-            if frag.is_empty() {
+            let next = off + sep.len_utf8();
+            if next == raw.len() {
                 if request(&words[at..], &original, allow_bare) {
                     return true;
                 }
-            } else if at > 0 {
-                words[at - 1] = frag.trim_end_matches(',');
+            } else if next < trimmed.len() && at > 0 {
+                words[at - 1] = &trimmed[next..];
                 if request(&words[at - 1..], &original, allow_bare) {
                     return true;
                 }
@@ -1321,7 +1336,7 @@ fn label(input: &str, anchor: Anchor, bare: bool) -> bool {
             return false;
         }
         at -= 1;
-        words[at] = raw.trim_end_matches(',');
+        words[at] = trimmed;
     }
     left == 0
         && anchor != Anchor::Closed
@@ -1377,7 +1392,10 @@ fn clause(s: &str) -> bool {
     }
     let pronoun = |s: &str| subject(s) || is(s, &["мы", "она", "они", "он"]);
     // A relative-day marker alone is not a new sentence.
-    if is(first, &["yesterday", "tomorrow", "вчера", "завтра"]) {
+    // A single adjunct comma is optional; it is not evidence to release
+    // an active response without the same following subject and verb.
+    let day = first.strip_suffix(',').unwrap_or(first);
+    if is(day, &["yesterday", "tomorrow", "вчера", "завтра"]) {
         return w.next().is_some_and(pronoun)
             && w.next().is_some_and(|v| v.chars().all(char::is_alphabetic));
     }

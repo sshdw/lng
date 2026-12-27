@@ -450,6 +450,46 @@ fn structural_sql(line: &str) -> bool {
     if immediate {
         return operand.eq_ignore_ascii_case(role) && words.next().is_some_and(ident);
     }
+    if head.eq_ignore_ascii_case("select") {
+        // An operand can be qualified, and items/expressions must be linked.
+        // Whitespace alone cannot connect two projection operands.
+        let mut need_item = true;
+        let mut alias = false;
+        for token in std::iter::once(operand).chain(words) {
+            if token.eq_ignore_ascii_case(role) {
+                return !need_item;
+            }
+            if !need_item && token.eq_ignore_ascii_case("as") && !alias {
+                need_item = true;
+                alias = true;
+                continue;
+            }
+            for (i, part) in token.split(',').enumerate() {
+                if i > 0 {
+                    if need_item {
+                        return false;
+                    }
+                    need_item = true;
+                    alias = false;
+                }
+                if part.is_empty() {
+                    continue;
+                }
+                if !need_item && !alias && matches!(part, "+" | "-" | "*" | "/") {
+                    need_item = true;
+                    continue;
+                }
+                if !need_item
+                    || !(part.split('.').all(ident)
+                        || !alias && (part == "*" || part.bytes().all(|c| c.is_ascii_digit())))
+                {
+                    return false;
+                }
+                need_item = false;
+            }
+        }
+        return false;
+    }
     if !ident(operand) && operand != "*" && !operand.ends_with(',') {
         return false;
     }
@@ -473,54 +513,49 @@ fn expression_shape(line: &str) -> bool {
             }
         }
     }
-    if trimmed.split_whitespace().any(|word| {
-        word.split_once(['+', '*']).is_some_and(|(a, b)| {
-            !a.is_empty()
-                && !b.is_empty()
-                && a.bytes().all(|c| c.is_ascii_digit())
-                && b.bytes().all(|c| c.is_ascii_digit())
-        })
-    }) {
-        return true;
-    }
-    let mut previous = "";
-    let mut operator = false;
-    for tok in trimmed.split_whitespace() {
-        if operator
-            && (tok
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit() || c == '(')
-                || previous
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit() || c == '('))
-        {
+    // These are open prefixes, not evidence about unrelated words later
+    // on the same line. A completed infix likewise does not survive prose.
+    let mut words = trimmed.split_whitespace().rev();
+    let Some(last) = words.next() else {
+        return false;
+    };
+    if let Some(name) = last.strip_suffix("?.").or_else(|| last.strip_suffix('[')) {
+        if ident(name) {
             return true;
         }
-        if matches!(tok, "+" | "-" | "*" | "/") {
-            operator = true;
-        } else {
-            operator = false;
-            previous = tok;
+    }
+    if let Some(name) = last.strip_prefix('[').and_then(|s| s.strip_suffix('.')) {
+        if ident(name) {
+            return true;
         }
-        if let Some(name) = tok.strip_suffix("?.").or_else(|| tok.strip_suffix('[')) {
-            if ident(name) {
-                return true;
-            }
-        }
-        if let Some(name) = tok.strip_prefix('[').and_then(|s| s.strip_suffix('.')) {
-            if ident(name) {
-                return true;
-            }
-        }
-        if let Some(member) = tok.strip_suffix('.') {
-            if member
-                .split_once('.')
-                .is_some_and(|(a, b)| ident(a) && b.split('.').all(ident))
-            {
-                return true;
-            }
+    }
+    if last
+        .strip_suffix('.')
+        .and_then(|s| s.split_once('.'))
+        .is_some_and(|(a, b)| ident(a) && b.split('.').all(ident))
+    {
+        return true;
+    }
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let marked = |s: &str| {
+        numeric(s)
+            || s.strip_prefix('(')
+                .and_then(|x| x.strip_suffix(')'))
+                .is_some_and(|inside| numeric(inside) || ident(inside))
+    };
+    if last
+        .split_once(['+', '*'])
+        .is_some_and(|(a, b)| numeric(a) && numeric(b))
+    {
+        return true;
+    }
+    if let (Some(op), Some(lhs)) = (words.next(), words.next()) {
+        if matches!(op, "+" | "-" | "*" | "/")
+            && (marked(lhs) && marked(last)
+                || words.next().is_none()
+                    && (marked(lhs) && ident(last) || ident(lhs) && marked(last)))
+        {
+            return true;
         }
     }
     false
@@ -1223,8 +1258,7 @@ impl Argv {
         let proven_syntax = !self.seg.narrative
             && self.quote.is_none()
             && !self.citation
-            && (self.seg.powershell_head
-                || self.seg.new_head && corroborated
+            && ((self.seg.powershell_head || self.seg.new_head) && corroborated
                 || cue != CliCue::None
                     && self.seg.explicit
                     && self.seg.confirmed_option

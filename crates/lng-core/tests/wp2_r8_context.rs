@@ -355,3 +355,99 @@ fn symbol_roles_do_not_override_other_evidence() {
     check(&full, hard(), true);
     check(&full[full.len() - 160..], prose(), true);
 }
+
+#[test]
+fn monotonic_cooked_word_shapes() {
+    for width in [92, 94, 95, 96, 97, 150, 512] {
+        let a = "x".repeat(width);
+        for head in [
+            format!("./{a}"),
+            format!("\"./{a}\""),
+            format!(".\\{a}"),
+            format!("{a}.exe"),
+            format!("tool --{a}"),
+            format!("tool '--{a}'=one"),
+        ] {
+            check(&format!("{head} -- sample "), hard(), true);
+        }
+    }
+    for arg in [
+        "./folder",
+        "../folder",
+        ".\\folder",
+        "..\\folder",
+        "widget.cmd",
+    ] {
+        check(&format!("tool {arg} we saw -- then add "), hard(), true);
+    }
+    for quoted in ["'purple leaf'", "\"purple leaf\"", "purple\\ leaf"] {
+        check(
+            &format!("bash {quoted} ripe tomatoes -- then add "),
+            hard(),
+            true,
+        );
+    }
+}
+#[test]
+fn natural_collisions_and_statement_roles() {
+    for program in ["bash", "Bash", "Curl", "curl"] {
+        check(
+            &format!("{program} fresh ribbons -- then add "),
+            prose(),
+            true,
+        );
+        check(&format!("{program} --verbose -- then add "), hard(), true);
+    }
+    for sep in ["&", ";"] {
+        check(&format!("ls -- row {sep} frog pond "), prose(), true);
+    }
+    for sep in ["&&", "||"] {
+        // Independent code-punctuation guard is stricter than the chain bit.
+        check(&format!("ls -- row {sep} frog pond "), hard(), true);
+    }
+    check(
+        "ls -- row | frog pond ",
+        [Some("hello"), Some("jouranl"), Some("ghbdtn")],
+        true,
+    );
+}
+#[test]
+fn typed_field_equivalences_and_visible_next_clause() {
+    for qualifier in [
+        "(nine digits)",
+        "[nine digits]",
+        "(6 digits required)",
+        "[6 digits required]",
+    ] {
+        check(
+            &format!("Please enter your verification code {qualifier}: "),
+            hard(),
+            true,
+        );
+    }
+    for lead in [
+        "Today we read a ",
+        "Yesterday we read a ",
+        "Tomorrow she reads a ",
+    ] {
+        check(&format!("Passphrase: (maple.) {lead}"), prose(), true);
+    }
+    for ctx in [
+        "Passphrase: (maple.) Yesterday ",
+        "Passphrase: (maple. Yesterday we read a ",
+        "Please enter your passphrase: (Yesterday we read a ",
+    ] {
+        check(ctx, hard(), true);
+    }
+    let timeline = "08:05, 08:10, ".repeat(70);
+    check(&format!("{timeline}enter your password: "), hard(), true);
+    check(&format!("{timeline}we read a "), prose(), true);
+}
+#[test]
+fn word_punctuation_does_not_mask_new_assignment() {
+    for name in ["D'Angelo", "O’Brien", "Angelo", "don't"] {
+        check(&format!("I met {name}; color=\"red blue "), hard(), true);
+    }
+    check("I met O’Brien; today we read a ", prose(), true);
+    check("color='red; O’Brien says ", hard(), true);
+}

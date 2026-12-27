@@ -563,20 +563,48 @@ fn known_cli_program(program: &str) -> bool {
         })
 }
 
-fn is_cli_option(token: &str) -> bool {
-    let long = token.starts_with("--");
-    let Some(option) = token.strip_prefix(if long { "--" } else { "-" }) else {
-        return false;
-    };
-    let name = option.split('=').next().unwrap_or_default();
-    // Short options need a letter or underscore so negative numbers and
-    // standalone prose dashes don't count as options.
-    name.as_bytes()
-        .first()
-        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || (long && c.is_ascii_digit()))
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+// Cooked argv facts must outlive the fixed vocabulary scratch. These states
+// recognize structural shapes; a long unknown name never aliases a short one.
+#[derive(Default)]
+struct WordShape {
+    prefix: [u8; 4],
+    len: usize,
+    ext: [u8; 3],
+    ext_len: Option<usize>,
+    option: u8, // 1: first dash, 2: second dash, 3: name, 4: value, 5: invalid
+}
+impl WordShape {
+    fn accept(&mut self, c: char) {
+        let b = if c.is_ascii() { c as u8 } else { 0xff };
+        if self.len < self.prefix.len() {
+            self.prefix[self.len] = b;
+        }
+        self.len += 1;
+        if c == '.' {
+            self.ext_len = Some(0);
+        } else if let Some(n) = self.ext_len.as_mut() {
+            if *n < self.ext.len() {
+                self.ext[*n] = b.to_ascii_lowercase();
+            }
+            *n = (*n + 1).min(4);
+        }
+        self.option = match (self.option, b) {
+            (0, b'-') => 1,
+            (1, b'-') => 2,
+            (1 | 2, b'a'..=b'z' | b'A'..=b'Z' | b'_') | (2, b'0'..=b'9') => 3,
+            (3, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.') => 3,
+            (3, b'=') | (4, _) => 4,
+            _ => 5,
+        };
+    }
+    fn path(&self) -> bool {
+        let first = &self.prefix[..self.len.min(4)];
+        (self.len > 2 && (first.starts_with(b"./") || first.starts_with(b".\\")))
+            || (self.len > 3 && (first.starts_with(b"../") || first.starts_with(b"..\\")))
+            || self.ext_len.is_some_and(|n| {
+                n <= 3 && matches!(&self.ext[..n], b"exe" | b"cmd" | b"bat" | b"ps1" | b"sh")
+            })
+    }
 }
 
 fn is_shell_escape(quote: Option<char>, next: char) -> bool {
@@ -603,6 +631,7 @@ struct Segment {
     explicit: bool,
     plausible: bool,
     collision: bool,
+    prose_collision: bool,
     bash: bool,
     wrapper: bool,
     dispatch_syntax: bool,
@@ -611,6 +640,7 @@ struct Segment {
     subject: bool,
     option: bool,
     operand: bool,
+    shell_operand: bool,
     plain: usize,
     function: bool,
     term: bool,
@@ -645,6 +675,28 @@ fn shell_quote(c: char) -> Option<char> {
         _ => None,
     }
 }
+fn orthographic(token: &str, i: usize, c: char, prev: Option<char>, next: Option<char>) -> bool {
+    if !matches!(c, '\'' | '’')
+        || !prev.is_some_and(char::is_alphabetic)
+        || !next.is_some_and(char::is_alphabetic)
+    {
+        return false;
+    }
+    let tail = &token[i + c.len_utf8()..];
+    let atom = tail
+        .split(|k: char| !k.is_alphabetic())
+        .next()
+        .unwrap_or("");
+    !tail[atom.len()..]
+        .chars()
+        .next()
+        .is_some_and(|k| shell_quote(k) == Some('\''))
+        && (next.is_some_and(char::is_uppercase)
+            || token.chars().next().is_some_and(char::is_uppercase)
+            || ["t", "s", "d", "m", "ll", "re", "ve"]
+                .iter()
+                .any(|suffix| atom.eq_ignore_ascii_case(suffix)))
+}
 fn assignment_prefix(w: &str) -> bool {
     w.as_bytes()
         .first()
@@ -659,10 +711,19 @@ impl Segment {
         let mut n = 0;
         let mut overflow = false;
         let mut quote = None;
-        let mut it = raw.chars().peekable();
-        let mut name_option = false;
-        while let Some(mut c) = it.next() {
-            if let Some(q) = shell_quote(c) {
+        let mut it = raw.char_indices().peekable();
+        let mut shape = WordShape::default();
+        let mut spelled = false;
+        while let Some((i, mut c)) = it.next() {
+            let inner = orthographic(
+                raw,
+                i,
+                c,
+                raw[..i].chars().next_back(),
+                it.peek().map(|&(_, v)| v),
+            );
+            if let Some(q) = shell_quote(c).filter(|_| !inner) {
+                spelled = true;
                 if quote == Some(q) {
                     quote = None;
                     continue;
@@ -672,12 +733,15 @@ impl Segment {
                     continue;
                 }
             }
-            if c == '\\' && it.peek().is_some_and(|&next| is_shell_escape(quote, next)) {
-                c = it.next().unwrap();
+            if c == '\\'
+                && it
+                    .peek()
+                    .is_some_and(|&(_, next)| is_shell_escape(quote, next))
+            {
+                spelled = true;
+                c = it.next().unwrap().1;
             }
-            if c == '=' && !overflow && !name_option {
-                name_option = is_cli_option(std::str::from_utf8(&buf[..n]).unwrap_or(""));
-            }
+            shape.accept(c);
             let len = c.len_utf8();
             if !overflow && n + len <= buf.len() {
                 c.encode_utf8(&mut buf[n..n + len]);
@@ -707,13 +771,17 @@ impl Segment {
             self.bare_term = w == raw;
             return;
         }
-        let option = name_option || is_cli_option(w);
+        let option = matches!(shape.option, 3 | 4);
+        let path = shape.path();
         if self.words == 0 {
             self.collision = matches!(w, "bash" | "cargo" | "curl" | "fish" | "pip");
+            self.prose_collision = ["bash", "cargo", "curl", "fish", "pip"]
+                .iter()
+                .any(|name| w.eq_ignore_ascii_case(name));
             self.bash = w == "bash";
             self.wrapper = matches!(w, "command" | "time" | "env" | "exec" | "sudo" | "builtin");
             self.dispatch_syntax = self.wrapper && known_cli_program(w);
-            self.explicit = known_cli_program(w) && !self.collision && !self.wrapper;
+            self.explicit = (path || known_cli_program(w)) && !self.collision && !self.wrapper;
             self.narrative = subject(w)
                 || function_word(w)
                 || [
@@ -732,7 +800,7 @@ impl Segment {
                     self.lookup = true;
                     self.wrapper = false;
                 } else if !matches!(w, "command" | "time" | "env" | "exec" | "sudo" | "builtin") {
-                    if known_cli_program(w) {
+                    if path || known_cli_program(w) {
                         self.explicit = true;
                         self.wrapper = false;
                     } else if !w.split_once('=').is_some_and(|(k, _)| assignment_prefix(k)) {
@@ -740,18 +808,12 @@ impl Segment {
                     }
                 }
             }
-            if self.subject && plain && !self.option {
+            if self.subject && plain && !self.option && !self.operand && !self.shell_operand {
                 self.narrative = true;
             }
             self.subject = !self.option && plain && subject(w);
-            self.operand |= w.starts_with("./")
-                || w.starts_with("../")
-                || w.starts_with(".\\")
-                || w.rsplit_once('.').is_some_and(|(_, e)| {
-                    ["sh", "exe", "bat", "cmd", "ps1"]
-                        .iter()
-                        .any(|s| e.eq_ignore_ascii_case(s))
-                });
+            self.operand |= path;
+            self.shell_operand |= spelled && !self.narrative;
             self.function |= plain && function_word(w);
             if plain {
                 self.plain = self.plain.saturating_add(1);
@@ -769,7 +831,10 @@ impl Segment {
         if self.narrative && !self.explicit {
             return CliCue::None;
         }
-        if self.term && self.collision && self.bare_term && self.plain >= 2 && self.resumed {
+        if self.term && self.prose_collision && self.shell_operand && !self.narrative {
+            return CliCue::PositionalArguments;
+        }
+        if self.term && self.prose_collision && self.bare_term && self.plain >= 2 && self.resumed {
             return CliCue::None;
         }
         if self.term && self.bash {
@@ -779,6 +844,7 @@ impl Segment {
             && !self.term
             && !self.option
             && !self.operand
+            && !self.shell_operand
             && self.function
             && self.plain >= 2
         {
@@ -833,19 +899,9 @@ impl Argv {
             return;
         }
 
-        let tail = &line[i + c.len_utf8()..];
-        let contraction = matches!(c, '\'' | '’')
-            && ["t", "s", "d", "m", "ll", "re", "ve"].iter().any(|e| {
-                tail.strip_prefix(e).is_some_and(|r| {
-                    r.chars()
-                        .next()
-                        .is_none_or(|k| !k.is_alphanumeric() && shell_quote(k).is_none())
-                })
-            });
-        let inner_apostrophe = matches!(c, '\'' | '’')
-            && self.quote.is_none()
-            && prev.is_some_and(char::is_alphanumeric)
-            && contraction;
+        let inner_apostrophe = self
+            .start
+            .is_some_and(|s| orthographic(&line[s..], i - s, c, prev, next));
         if !self.citation
             && self.quote.is_none()
             && (c.is_whitespace() || matches!(c, ';' | '|' | '&' | '`'))
@@ -857,7 +913,8 @@ impl Argv {
             if c == '`' && self.seg.narrative {
                 self.citation = true;
             } else if !c.is_whitespace() {
-                if c == ';'
+                let background = c == '&' && prev != Some('&') && next != Some('&');
+                if (c == ';' || background)
                     && self.seg.cue() != CliCue::None
                     && (self.seg.explicit
                         || self.seg.option
@@ -866,8 +923,9 @@ impl Argv {
                 {
                     self.retired = i + c.len_utf8();
                 }
-                self.chain =
-                    matches!(c, '|' | '&') && (self.chain || self.seg.cue() != CliCue::None);
+                self.chain = !background
+                    && matches!(c, '|' | '&')
+                    && (self.chain || self.seg.cue() != CliCue::None);
                 self.seg = Segment::default();
             }
         } else if self.citation {
@@ -1024,7 +1082,25 @@ fn noun(a: &[&str], entry: bool) -> Option<usize> {
     };
     Some(i + n)
 }
-fn entity(a: &[&str], original: &str) -> bool {
+// The normalized terms borrow one slab. A bit at the first folded byte
+// preserves the original case of that *particular* word without rescanning
+// the body or copying an entity name.
+struct OriginalCase {
+    base: usize,
+    upper: [u64; 48],
+}
+impl OriginalCase {
+    fn proper(&self, term: &str) -> bool {
+        if term.is_empty() {
+            return false;
+        }
+        let i = term.as_ptr() as usize - self.base;
+        self.upper
+            .get(i / 64)
+            .is_some_and(|w| w & (1 << (i % 64)) != 0)
+    }
+}
+fn entity(a: &[&str], original: &OriginalCase) -> bool {
     let mut a = a;
     while let ["your" | "my" | "the" | "a" | "this", tail @ ..] = a {
         a = tail;
@@ -1048,37 +1124,14 @@ fn entity(a: &[&str], original: &str) -> bool {
             let names = a.strip_suffix(&["account"]).unwrap_or(a);
             !names.is_empty()
                 && names.len() <= 3
-                && names.iter().all(|n| {
-                    matches!(*n, "inc." | "corp." | "ltd.")
-                        || original.split_whitespace().any(|w| {
-                            w.chars().next().is_some_and(char::is_uppercase)
-                                && w.trim_end_matches('.').to_lowercase() == n.trim_end_matches('.')
-                        })
-                })
+                && names
+                    .iter()
+                    .all(|n| matches!(*n, "inc." | "corp." | "ltd.") || original.proper(n))
         }
         _ => false,
     }
 }
-fn request(body: &str, bare: bool) -> bool {
-    // Long candidates cannot be a supported bounded label. This cap applies
-    // only to labels, never to the lifetime of an already opened field.
-    if body.len() > 768 {
-        return false;
-    }
-    let lower = body
-        .to_lowercase()
-        .replace(['’', '‘'], "'")
-        .replace(['‑', '–', '‐'], "-");
-    let clean = lower.trim().trim_end_matches('.');
-    let words: Vec<&str> = clean
-        .split_whitespace()
-        .take(34)
-        .map(|w| w.trim_end_matches(','))
-        .collect();
-    if words.len() > 32 {
-        return false;
-    }
-    let mut a = words.as_slice();
+fn request(mut a: &[&str], body: &OriginalCase, bare: bool) -> bool {
     while let ["please" | "пожалуйста" | "[sudo]" | "[ssh]" | "[gpg]", tail @ ..] = a {
         a = tail;
     }
@@ -1131,14 +1184,20 @@ fn request(body: &str, bare: bool) -> bool {
                 a = tail;
             }
             [n, u, tail @ ..]
-                if n.strip_prefix('(').is_some_and(numeral)
-                    && u.strip_suffix(')').is_some_and(unit) =>
+                if [('(', ')'), ('[', ']')].iter().any(|&(open, close)| {
+                    n.strip_prefix(open).is_some_and(numeral)
+                        && u.strip_suffix(close).is_some_and(unit)
+                }) =>
             {
                 annotations += 1;
                 a = tail;
             }
-            [n, u, "required)", tail @ ..]
-                if n.strip_prefix('(').is_some_and(numeral) && unit(u) =>
+            [n, u, qualifier, tail @ ..]
+                if unit(u)
+                    && [('(', ')'), ('[', ']')].iter().any(|&(open, close)| {
+                        n.strip_prefix(open).is_some_and(numeral)
+                            && qualifier.strip_suffix(close) == Some("required")
+                    }) =>
             {
                 annotations += 1;
                 a = tail;
@@ -1160,33 +1219,117 @@ fn request(body: &str, bare: bool) -> bool {
         _ => false,
     }
 }
-fn label(s: &str, bare: bool) -> bool {
-    if s.len() > 768 {
+// A field delimiter consumes the preceding grammar segment, including
+// rejected ones. Only the anchor permissions survive it, never its text.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    #[default]
+    Root,
+    Greeting,
+    Imperative,
+    Closed,
+}
+fn greeting(s: &str) -> bool {
+    let mut words = s.split_whitespace();
+    words.next().is_some_and(|w| {
+        ["welcome", "hello", "hi", "здравствуйте", "привет"]
+            .iter()
+            .any(|v| w.chars().flat_map(char::to_lowercase).eq(v.chars()))
+    }) && words.take(3).count() <= 2
+}
+fn label(input: &str, anchor: Anchor, bare: bool) -> bool {
+    // At most 32 words / 768 original bytes per supported production.
+    // A long preface cannot veto a subsequent independently anchored label.
+    let input = input.trim();
+    let mut left = input.len().saturating_sub(768);
+    while !input.is_char_boundary(left) {
+        left += 1;
+    }
+    let span = &input[left..];
+    if !span.chars().any(char::is_alphabetic) {
         return false;
     }
-    let s = s.trim();
-    if request(s, bare) {
-        return true;
-    }
-    // A preface can introduce an explicit imperative, not any later noun.
-    // Colons inside a value never get here.
-    for (i, c) in s
-        .char_indices()
-        .filter(|(_, c)| matches!(c, ',' | '—' | ':' | '：'))
-    {
-        let tail = s[i + c.len_utf8()..].trim_start();
-        let mut lead = s[..i].split_whitespace();
-        let greeting =
-            bare && lead.next().is_some_and(|w| {
-                ["welcome", "hello", "hi", "здравствуйте", "привет"]
-                    .iter()
-                    .any(|s| w.to_lowercase() == *s)
-            }) && lead.take(3).count() <= 2;
-        if request(tail, greeting) {
-            return true;
+    // Unicode lowercase can expand (e.g. dotted I). UTF-8 capacity here is
+    // four times the input bound, not an allocation per token or per suffix.
+    let mut buf = [0u8; 3072];
+    let mut original = OriginalCase {
+        base: buf.as_ptr() as usize,
+        upper: [0; 48],
+    };
+    let mut n = 0;
+    for c in span.chars() {
+        if c.is_uppercase() {
+            original.upper[n / 64] |= 1 << (n % 64);
+        }
+        let c = match c {
+            '‘' | '’' => '\'',
+            '‐' | '‑' | '–' => '-',
+            _ => c,
+        };
+        for folded in c.to_lowercase() {
+            n += folded.encode_utf8(&mut buf[n..]).len();
         }
     }
-    false
+    let text = std::str::from_utf8(&buf[..n])
+        .unwrap()
+        .trim_end_matches('.');
+    // Walk the words once from right to left. Every candidate shares the
+    // same normalized tail; there is no split/collect/normalize per restart.
+    let mut words = [""; 32];
+    let mut at = words.len();
+    // Bare noun restarts after punctuation need a greeting of <=3 atoms.
+    // Mark that bounded prefix once. An offset inside a word counts as one.
+    let first = text
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '—'))
+        .next()
+        .unwrap_or("");
+    let greet = left == 0
+        && anchor == Anchor::Root
+        && bare
+        && matches!(
+            first,
+            "welcome" | "hello" | "hi" | "здравствуйте" | "привет"
+        );
+    let greet_limit = if greet {
+        text.split_whitespace()
+            .nth(3)
+            .map_or(text.len(), |w| w.as_ptr() as usize - text.as_ptr() as usize)
+    } else {
+        0
+    };
+    for raw in text.split_whitespace().rev() {
+        let start = raw.as_ptr() as usize - text.as_ptr() as usize;
+        for (off, sep) in raw
+            .char_indices()
+            .rev()
+            .filter(|(_, c)| matches!(c, ',' | '—'))
+        {
+            let allow_bare = greet && start + off <= greet_limit;
+            let frag = &raw[off + sep.len_utf8()..];
+            if frag.is_empty() {
+                if request(&words[at..], &original, allow_bare) {
+                    return true;
+                }
+            } else if at > 0 {
+                words[at - 1] = frag.trim_end_matches(',');
+                if request(&words[at - 1..], &original, allow_bare) {
+                    return true;
+                }
+            }
+        }
+        if at == 0 {
+            return false;
+        }
+        at -= 1;
+        words[at] = raw.trim_end_matches(',');
+    }
+    left == 0
+        && anchor != Anchor::Closed
+        && request(
+            &words[at..],
+            &original,
+            bare && matches!(anchor, Anchor::Root | Anchor::Greeting),
+        )
 }
 fn wrapper(c: char) -> Option<char> {
     match c {
@@ -1212,33 +1355,55 @@ fn clause(s: &str) -> bool {
     if first.ends_with([':', '：', '>']) && first.chars().next().is_some_and(char::is_alphabetic) {
         return true;
     }
-    let l = first.to_lowercase();
-    if matches!(
-        l.as_str(),
-        "then" | "now" | "next" | "today" | "afterwards" | "после" | "затем" | "теперь"
+    let is = |w: &str, candidates: &[&str]| {
+        candidates
+            .iter()
+            .any(|v| w.chars().flat_map(char::to_lowercase).eq(v.chars()))
+    };
+    if is(
+        first,
+        &[
+            "then",
+            "now",
+            "next",
+            "today",
+            "afterwards",
+            "после",
+            "затем",
+            "теперь",
+        ],
     ) {
         return w.next().is_some();
     }
-    if subject(&l) || matches!(l.as_str(), "он" | "она" | "они" | "мы") {
+    let pronoun = |s: &str| subject(s) || is(s, &["мы", "она", "они", "он"]);
+    // A relative-day marker alone is not a new sentence.
+    if is(first, &["yesterday", "tomorrow", "вчера", "завтра"]) {
+        return w.next().is_some_and(pronoun)
+            && w.next().is_some_and(|v| v.chars().all(char::is_alphabetic));
+    }
+    if pronoun(first) {
         return w.next().is_some();
     }
-    [
-        "enter",
-        "type",
-        "paste",
-        "provide",
-        "введите",
-        "вставьте",
-        "password",
-        "pin",
-        "verification",
-    ]
-    .contains(&l.as_str())
+    is(
+        first,
+        &[
+            "enter",
+            "type",
+            "paste",
+            "provide",
+            "введите",
+            "вставьте",
+            "password",
+            "pin",
+            "verification",
+        ],
+    )
 }
 
 #[derive(Default)]
 struct Response {
     start: usize,
+    anchor: Anchor,
     active: bool,
     stack: [char; 4],
     depth: usize,
@@ -1263,6 +1428,7 @@ impl Response {
             if clause(&line[i..]) {
                 self.active = false;
                 self.start = i;
+                self.anchor = Anchor::Root;
             }
             self.pending = false;
             self.terminal = false;
@@ -1311,11 +1477,22 @@ impl Response {
             }
         } else if separated && matches!(c, '"' | '“' | '«' | '‘' | '\'') {
             self.mentioned = wrapper(c);
-        } else if matches!(c, ':' | '：' | '>') && label(&line[self.start..i], true) {
-            self.active = true;
+        } else if matches!(c, ':' | '：' | '>') {
+            let chunk = &line[self.start..i];
+            if label(chunk, self.anchor, true) {
+                self.active = true;
+                self.terminal = false;
+                self.pending = false;
+            } else {
+                self.anchor = if c == '>' {
+                    Anchor::Closed
+                } else if self.anchor == Anchor::Root && greeting(chunk) {
+                    Anchor::Greeting
+                } else {
+                    Anchor::Imperative
+                };
+            }
             self.start = i + c.len_utf8();
-            self.terminal = false;
-            self.pending = false;
         } else if matches!(c, '.' | '!' | '?' | '…') && next.is_some_and(char::is_whitespace) {
             let abbr = c == '.'
                 && line[self.start..i]
@@ -1327,6 +1504,7 @@ impl Response {
                             .any(|v| w.eq_ignore_ascii_case(v))
                     });
             if !abbr {
+                self.anchor = Anchor::Root;
                 self.start = i + c.len_utf8();
             }
         }
@@ -1334,7 +1512,7 @@ impl Response {
     fn finish(&self, line: &str) -> Field {
         if self.active {
             Field::Active
-        } else if label(&line[self.start..], false) {
+        } else if label(&line[self.start..], self.anchor, false) {
             Field::Weak
         } else {
             Field::None
@@ -1358,6 +1536,7 @@ fn lexical_facts(line: &str) -> (CliFacts, Field) {
         field.observe(line, event);
         if argv.retired == i + c.len_utf8() && !field.active && field.mentioned.is_none() {
             field.start = argv.retired;
+            field.anchor = Anchor::Root;
         }
         prev = Some(c);
     }

@@ -601,11 +601,38 @@ fn is_cli_option(token: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
 }
 
-/// Match explicit entry requests and terminal credential labels on the
-/// current line. Mentions of passwords elsewhere in prose are not prompts.
-fn line_has_credential_prompt(line: &str) -> bool {
-    let lower = line.trim().to_lowercase();
-    let label = lower.strip_suffix([':', '：', '>']);
+fn is_quoted_cli_option(token: &str) -> bool {
+    let name = token.split('=').next().unwrap_or_default();
+    if !name.contains(['\'', '"']) || !name.trim_start_matches(['\'', '"']).starts_with('-') {
+        return false;
+    }
+    // Shell quotes group an argument or any part of it. Accept a quote
+    // extending into an attached value, where the option name is complete.
+    let mut quote = None;
+    let mut unquoted = String::with_capacity(name.len());
+    for c in name.chars() {
+        match quote {
+            Some(open) if open == c => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            _ => unquoted.push(c),
+        }
+    }
+    (quote.is_none() || name.len() < token.len()) && is_cli_option(&unquoted)
+}
+
+/// A delimiter marks where a credential response begins. Without that
+/// boundary even an explicit entry phrase can still be an instruction in
+/// progress, so it can only veto spelling refinements.
+fn line_has_credential_prompt(line: &str, require_delimiter: bool) -> bool {
+    let line = line
+        .trim()
+        .trim_end_matches(['\'', '"', '«', '“'])
+        .trim_end();
+    let label = line.strip_suffix([':', '：', '>']);
+    if require_delimiter && label.is_none() {
+        return false;
+    }
+    let lower = label.unwrap_or(line).to_lowercase();
     const PROMPT_PREFIXES: &[&str] = &[
         "please",
         "please,",
@@ -615,8 +642,7 @@ fn line_has_credential_prompt(line: &str) -> bool {
         "[ssh]",
         "[gpg]",
     ];
-    let mut words = label
-        .unwrap_or(&lower)
+    let mut words = lower
         .split_whitespace()
         .skip_while(|word| PROMPT_PREFIXES.contains(word))
         .peekable();
@@ -693,15 +719,41 @@ fn line_has_credential_prompt(line: &str) -> bool {
         Some("код") => matches!(words.next(), Some("подтверждения" | "доступа")),
         _ => false,
     };
-    credential
-        && match words.next() {
-            None => true,
-            Some("again" | "(again)" | "(otp)" | "(totp)" | "(required)" | "ещё") => {
-                words.next().is_none()
-            }
-            Some("for" | "для") => label.is_some() && words.next().is_some(),
-            _ => false,
+    if !credential {
+        return false;
+    }
+    const SUFFIX_MODIFIERS: &[&str] = &[
+        "again",
+        "(again)",
+        "(otp)",
+        "(totp)",
+        "(required)",
+        "here",
+        "below",
+        "now",
+        "please",
+        "ещё",
+        "здесь",
+        "ниже",
+        "сейчас",
+    ];
+    match words.find(|word| !SUFFIX_MODIFIERS.contains(word)) {
+        None => true,
+        Some("for" | "from" | "для" | "из") => words.next().is_some(),
+        Some("to") => {
+            matches!(words.next(), Some("continue" | "proceed")) && words.next().is_none()
         }
+        _ => false,
+    }
+}
+
+/// Extra evidence for the spelling-refinement veto. It does not establish
+/// a structural guard or disqualify a previously accepted literal decision.
+pub(crate) fn refinement_syntax_cue(context_before: &str) -> bool {
+    let line = current_line(context_before);
+    !line.trim().is_empty()
+        && (line_has_credential_prompt(line, false)
+            || line.split_whitespace().any(is_quoted_cli_option))
 }
 
 fn has_cue(fragment: &str, cues: &[&str]) -> bool {
@@ -877,7 +929,7 @@ pub(crate) fn context_pre_guard(context_before: &str) -> bool {
         return false;
     }
     if line_starts_shell_prompt(line)
-        || line_has_credential_prompt(line)
+        || line_has_credential_prompt(line, true)
         || line_has_url_or_path(line)
         || line_has_code_punctuation(line)
         || line_has_sql_statement(line)
@@ -917,7 +969,7 @@ pub(crate) fn context_guard_reason(
     if line_starts_shell_prompt(line) {
         return Some("guard_shell_prompt");
     }
-    if line_has_credential_prompt(line) {
+    if line_has_credential_prompt(line, true) {
         return Some("guard_context_structure");
     }
     if line_has_url_or_path(line) {

@@ -830,8 +830,8 @@ fn personalize_typo(
     Some(typo)
 }
 
-fn refinement_context_blocked(info: &ContextInfo, tech_cue: bool) -> bool {
-    tech_cue
+fn refinement_context_blocked(info: &ContextInfo) -> bool {
+    info.technical_domain_cue
         || info.sentence_technical_cue
         || info.command_argument
         || info.code_or_shell_context
@@ -1547,7 +1547,7 @@ fn best_mapped(
         || m.len < 5
         || m.suffix.chars().count() > 1
         || (dir == Direction::ToRu && m.suffix.starts_with(['.', ',']))
-        || refinement_context_blocked(info, tech_cue)
+        || refinement_context_blocked(info)
         || (!strong && (info.current_words || literal.features.support < 0.0))
         || tables::lexicon(dir.target()).lookup(&m.alt).is_some()
         || has_long_run(&m.alt)
@@ -1667,8 +1667,10 @@ fn decide_parts(
             return keep("guard_quoted_literal", true, base_features);
         }
     }
-    let tech_cue =
-        context_before.is_some_and(guard::technical_domain_cue) || info.technical_domain_cue;
+    // A configuration-domain cue also marks the sentence as technical.
+    // A domain cue alone only vetoes the new spelling refinement.
+    let tech_cue = context_before.is_some_and(guard::technical_domain_cue)
+        || (info.technical_domain_cue && info.sentence_technical_cue);
     let mut trace = PersonalTrace::default();
     match best_mapped(
         token,

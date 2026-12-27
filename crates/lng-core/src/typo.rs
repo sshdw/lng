@@ -411,6 +411,10 @@ mod tests {
             "PowerShell -Command ",
             "tool --output_dir ",
             "tool run --output ",
+            "tool run \"--output\" ",
+            "tool run '-o' ",
+            "tool run --\"output.dir\" ",
+            "tool run \"--output\"=report ",
             "tool run report --format.v2 ",
             "tool run --3d_mode ",
             "env bash -c ",
@@ -442,7 +446,7 @@ mod tests {
     #[test]
     fn credential_prompts_keep_even_exact_layout_targets() {
         for ctx in [
-            "Enter the passphrase ",
+            "Enter the passphrase: ",
             "Enter SSH key passphrase: ",
             "Please re-enter your new password: ",
             "[sudo] password for user: ",
@@ -452,10 +456,15 @@ mod tests {
             "Verification code: ",
             "SSH passphrase: ",
             "Please paste the verification code: ",
+            "Please paste your verification code here: ",
+            "Paste the verification code here again: ",
+            "Verification code from your device: ",
+            "Enter your access token to continue: ",
+            "Enter the password: \"",
             "Enter OTP: ",
             "Enter the unlock passphrase: ",
             "Retype new password: ",
-            "Paste your 2FA code ",
+            "Paste your 2FA code: ",
             "Master encryption passphrase> ",
             "API token: ",
             "One time password (OTP): ",
@@ -480,6 +489,50 @@ mod tests {
                     assert_eq!(d.action, Action::Keep, "{ctx:?} {token}");
                     assert_eq!(d.output, token);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn undelimited_credential_phrases_preserve_legacy_prose() {
+        for (ctx, next, dir, inverse) in [
+            ("Enter the passphrase ", "shown", ToEn, ToRu),
+            ("Enter the passphrase ", "via", ToEn, ToRu),
+            ("Paste your passphrase ", "below", ToEn, ToRu),
+            ("Enter the passphrase ", "привет", ToRu, ToEn),
+        ] {
+            let typed = layout::map_string(next, inverse).unwrap();
+            let info = analyze_context(ctx);
+            for d in [
+                decide_context(&typed, dir, ctx, 0.0),
+                decide_with_info(&typed, dir, &info, 0.0),
+                decide_context_personal(&typed, dir, ctx, 0.0, |_| None),
+            ] {
+                assert_eq!(d.action, Action::Replace, "{ctx:?} {next}");
+                assert_eq!(d.output, next);
+                assert!(!d.features.typo_corrected);
+            }
+        }
+    }
+
+    #[test]
+    fn undelimited_credential_phrases_veto_refinement() {
+        for ctx in [
+            "Enter the passphrase ",
+            "Paste your verification code here ",
+        ] {
+            let token = "ощгкфтд";
+            let info = analyze_context(ctx);
+            for d in [
+                decide_context(token, ToEn, ctx, 0.0),
+                decide_with_info(token, ToEn, &info, 0.0),
+                decide_context_personal(token, ToEn, ctx, 0.0, |candidate| {
+                    assert_eq!(candidate, "jouranl");
+                    Some(0.8)
+                }),
+            ] {
+                assert_eq!(d.output, "jouranl", "{ctx:?}");
+                assert!(!d.features.typo_corrected);
             }
         }
     }

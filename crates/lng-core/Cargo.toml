@@ -11,3 +11,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "lng-eval"
 path = "src/bin/lng-eval.rs"
+
+[features]
+wp4-trace = []
+
+[[bin]]
+name = "lng-wp4-probe"
+path = "src/bin/lng-wp4-probe.rs"
+required-features = ["wp4-trace"]

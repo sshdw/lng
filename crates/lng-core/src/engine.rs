@@ -507,7 +507,7 @@ fn punct_key_typo_shape_ok(m: &Mapping, dir: Direction) -> bool {
     !punct_key_wrapper_corrupted(&m.raw, dir)
 }
 
-fn apply_candidate_case(candidate: &str, m: &Mapping) -> String {
+pub(crate) fn apply_candidate_case(candidate: &str, m: &Mapping) -> String {
     match m.case {
         layout::CaseMode::CapsPrefix => {
             let upper_prefix = m
@@ -1100,6 +1100,8 @@ fn evaluate(
     let support = effective_support(info, session_prior, dir);
     let current_support = current_evidence_support(info, dir);
     let margin = alt.score - raw.score;
+    #[cfg(feature = "wp4-trace")]
+    crate::wp4_trace::literal(m, &raw, &alt, support, current_support);
     if n == 1 {
         return grammar_decide(m,dir,info,session_prior,personal,trace,observation,margin);
     }
@@ -1898,6 +1900,8 @@ fn best_mapped(
     // Only refine the winning literal. This path can neither turn Keep
     // into Replace nor displace an exact word or a better suffix split.
     let (literal, m, mut pool) = best?;
+    #[cfg(feature = "wp4-trace")]
+    crate::wp4_trace::restore_mapping(&m);
     let strong = info.current_words
         && info.current_confidence >= TYPO_MIN_CURRENT_CONF
         && current_evidence_support(info, dir) >= TYPO_MIN_CURRENT_SUPPORT;

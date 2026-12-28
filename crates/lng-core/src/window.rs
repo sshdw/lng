@@ -353,6 +353,8 @@ impl Window {
             return None;
         }
         let (d, ev) = burst_observe(f.token, f.direction, left, f.prior);
+        #[cfg(feature = "wp4-trace")]
+        crate::wp4_trace::end_direct();
         let plan = match self.plan(&f, left, ev) {
             Ok(p) => p,
             Err(()) => {

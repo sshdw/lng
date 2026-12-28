@@ -279,6 +279,8 @@ impl HitPool {
                 found.push(c);
             }
         }
+        #[cfg(feature = "wp4-trace")]
+        for candidate in &found { crate::wp4_trace::hit(candidate); }
         if found.is_empty() || mode == Search::Refine && found.len() != 1 {
             return None;
         }

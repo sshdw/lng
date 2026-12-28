@@ -18,6 +18,8 @@ pub mod translit;
 pub mod typo;
 pub mod v81;
 pub mod window;
+#[cfg(feature = "wp4-trace")]
+pub mod wp4_trace;
 
 pub use context::{prepare_context, PreparedContext};
 pub use decision::{

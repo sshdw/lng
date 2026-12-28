@@ -42,13 +42,32 @@ fn read_u64(data: &[u8], off: usize) -> u64 {
 #[derive(Clone, Copy)]
 pub struct Lexicon {
     data: &'static [u8],
-    count: usize,
+    buckets: &'static [u32; 257],
 }
 
 impl Lexicon {
-    const fn new(data: &'static [u8]) -> Self {
+    const fn build_buckets(data: &'static [u8]) -> [u32; 257] {
         let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-        Self { data, count }
+        // Sorted little-endian 64-bit keys: locate each high-byte boundary at
+        // compile time. No runtime initialization or input-dependent retention.
+        let mut buckets = [0; 257];
+        let mut b = 1;
+        while b < 256 {
+            let mut lo = buckets[b - 1] as usize;
+            let mut hi = count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if (data[8 + mid * 8 + 7] as usize) < b {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            buckets[b] = lo as u32;
+            b += 1;
+        }
+        buckets[256] = count as u32;
+        buckets
     }
 
     /// Returns the quantized log10 word probability, if this exact word is known.
@@ -58,13 +77,17 @@ impl Lexicon {
     }
 
     pub(crate) fn quantized(&self, word: &str) -> Option<u8> {
-        if word.is_empty() || self.count == 0 {
+        if word.is_empty() || self.len() == 0 {
             return None;
         }
-        let hash = hash_word(word);
+        self.find_hash(hash_word(word))
+    }
+
+    fn find_hash(&self, hash: u64) -> Option<u8> {
+        let b = (hash >> 56) as usize;
         let base = 8usize;
-        let mut lo = 0usize;
-        let mut hi = self.count;
+        let mut lo = self.buckets[b] as usize;
+        let mut hi = self.buckets[b + 1] as usize;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let value = read_u64(self.data, base + mid * 8);
@@ -73,7 +96,7 @@ impl Lexicon {
             } else if value > hash {
                 hi = mid;
             } else {
-                let q = self.data[base + self.count * 8 + mid];
+                let q = self.data[base + self.len() * 8 + mid];
                 return Some(q);
             }
         }
@@ -81,12 +104,20 @@ impl Lexicon {
     }
 
     pub fn len(&self) -> usize {
-        self.count
+        self.buckets[256] as usize
     }
 }
 
-static EN_LEXICON: Lexicon = Lexicon::new(LEX_EN);
-static RU_LEXICON: Lexicon = Lexicon::new(LEX_RU);
+static EN_BUCKETS: [u32; 257] = Lexicon::build_buckets(LEX_EN);
+static EN_LEXICON: Lexicon = Lexicon {
+    data: LEX_EN,
+    buckets: &EN_BUCKETS,
+};
+static RU_BUCKETS: [u32; 257] = Lexicon::build_buckets(LEX_RU);
+static RU_LEXICON: Lexicon = Lexicon {
+    data: LEX_RU,
+    buckets: &RU_BUCKETS,
+};
 
 pub fn lexicon(lang: super::Lang) -> &'static Lexicon {
     match lang {
@@ -127,7 +158,12 @@ impl TrigramModel {
                 None
             }
         } else {
-            self.alphabet.chars().position(|x| x == c).map(|i| i + 1)
+            debug_assert_eq!(self.alphabet, RU_ALPHA);
+            match c {
+                'а'..='я' => Some((c as u32 - 'а' as u32) as usize + 1),
+                'ё' => Some(33),
+                _ => None,
+            }
         }
     }
 
@@ -240,6 +276,36 @@ pub fn trigram(lang: super::Lang) -> &'static TrigramModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_index_parity_for_all_keys_adjacent_misses_and_bucket_edges() {
+        for lex in [&EN_LEXICON, &RU_LEXICON] {
+            let keys: Vec<_> = (0..lex.len())
+                .map(|i| read_u64(lex.data, 8 + i * 8))
+                .collect();
+            assert!(keys.windows(2).all(|v| v[0] < v[1]));
+            let check = |h| {
+                let expected = keys
+                    .binary_search(&h)
+                    .ok()
+                    .map(|i| lex.data[8 + lex.len() * 8 + i]);
+                assert_eq!(lex.find_hash(h), expected);
+            };
+            for h in keys.iter().copied().chain((0..256u64).map(|b| b << 56)) {
+                check(h);
+                check(h.wrapping_add(1));
+                check(h.wrapping_sub(1));
+            }
+        }
+        for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            for m in [&EN_TRI, &RU_TRI] {
+                assert_eq!(
+                    m.index(c),
+                    m.alphabet.chars().position(|x| x == c).map(|i| i + 1)
+                );
+            }
+        }
+    }
 
     #[test]
     fn tables_load_and_score_known_words() {

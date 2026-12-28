@@ -422,7 +422,6 @@ impl Session {
 
     /// Observe the document text up to and including the just-finished word.
     pub fn observe(&mut self, context_before: &str, output_token: &str) {
-        let mut text = String::with_capacity(context_before.len() + output_token.len() + 2);
         // Only the tail matters for context estimation.
         let start = context_before
             .char_indices()
@@ -430,12 +429,13 @@ impl Session {
             .nth(200)
             .map(|(i, _)| i)
             .unwrap_or(0);
+        let mut text = String::with_capacity(context_before.len() - start + output_token.len() + 2);
         text.push_str(&context_before[start..]);
         text.push_str(output_token);
         text.push(' ');
-        let info = context::analyze_context(&text);
-        if info.confidence > 0.2 {
-            self.prior = (self.prior * 0.55 + info.bias * 0.45).clamp(-1.0, 1.0);
+        let (bias, confidence) = context::session_language(&text);
+        if confidence > 0.2 {
+            self.prior = (self.prior * 0.55 + bias * 0.45).clamp(-1.0, 1.0);
         } else {
             self.prior *= 0.9;
         }

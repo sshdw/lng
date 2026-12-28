@@ -241,7 +241,19 @@ fn is_possessive_latin(low: &str) -> bool {
 
 fn context_words(fragment: &str) -> Vec<ContextWord> {
     let mut out = Vec::new();
-    for chunk in fragment.split_whitespace() {
+    // Return newest first, in exactly the order consumed by word_stats.
+    // Older classified words never enter the fixed twelve-word evidence horizon.
+    for chunk in fragment.split_whitespace().rev() {
+        if out.len() == 12 {
+            break;
+        }
+        if chunk.chars().all(char::is_alphabetic) {
+            out.push(ContextWord {
+                text: chunk.to_lowercase(),
+                capitalized: chunk.chars().next().is_some_and(char::is_uppercase),
+            });
+            continue;
+        }
         // Strong URL/email/path markers skip the whole chunk before any
         // splitting or layout analysis.
         let raw_low = chunk.to_lowercase();
@@ -303,7 +315,10 @@ fn context_words(fragment: &str) -> Vec<ContextWord> {
         if is_url_or_path_chunk(trimmed) {
             continue;
         }
-        for w in trimmed.split(|c: char| !(c.is_alphabetic() || c == '\'')) {
+        for w in trimmed.rsplit(|c: char| !(c.is_alphabetic() || c == '\'')) {
+            if out.len() == 12 {
+                break;
+            }
             if w.is_empty() {
                 continue;
             }
@@ -401,8 +416,17 @@ pub fn prepare_context(context: &str) -> PreparedContext {
     let guards = crate::guard::guard_facts(crate::guard::current_line(context));
     let normalized = context.replace(['’', '‘'], "'");
     let tail_start = last_sentence_boundary(&normalized);
+    let info = ContextInfo {
+        code_or_shell_context: guards.reasons.iter().any(Option::is_some),
+        technical_domain_cue: guards.technical,
+        open_quote_boundary: guards.opening_quote,
+        command_argument: guards.command,
+        casual_address_cue: guards.casual,
+        sentence_technical_cue: guards.sentence_technical,
+        ..summarize_language(&normalized, tail_start)
+    };
     PreparedContext {
-        info: summarize(&normalized, tail_start, guards),
+        info,
         guards,
         other_cyrillic: crate::kazakh::contains_context_marker(&normalized[tail_start..]),
     }
@@ -413,7 +437,15 @@ pub fn prepare_context(context: &str) -> PreparedContext {
 pub fn analyze_context(context: &str) -> ContextInfo {
     prepare_context(context).info
 }
-fn summarize(context: &str, tail_start: usize, guards: crate::guard::GuardFacts) -> ContextInfo {
+/// Postcommit prior consumes only these numbers. Pre-edit callers still use
+/// prepare_context, including the original directional and structural facts.
+pub(crate) fn session_language(context: &str) -> (f32, f32) {
+    let normalized = context.replace(['’', '‘'], "'");
+    let info = summarize_language(&normalized, last_sentence_boundary(&normalized));
+    (info.bias, info.confidence)
+}
+
+fn summarize_language(context: &str, tail_start: usize) -> ContextInfo {
     let tail = &context[tail_start..];
     let current = context_words(tail);
     let current_has_words = !current.is_empty();
@@ -446,12 +478,6 @@ fn summarize(context: &str, tail_start: usize, guards: crate::guard::GuardFacts)
         0.0
     };
     let cur_conf = cur_den.min(4.0);
-    let code_or_shell_context = guards.reasons.iter().any(Option::is_some);
-    let technical_domain_cue = guards.technical;
-    let open_quote_boundary = guards.opening_quote;
-    let command_argument = guards.command;
-    let casual_address_cue = guards.casual;
-    let sentence_technical_cue = guards.sentence_technical;
     if den <= 0.0001 {
         return ContextInfo {
             bias: 0.0,
@@ -460,12 +486,7 @@ fn summarize(context: &str, tail_start: usize, guards: crate::guard::GuardFacts)
             current_bias: cur_bias,
             current_confidence: cur_conf,
             current_words: current_has_words,
-            code_or_shell_context,
-            technical_domain_cue,
-            open_quote_boundary,
-            command_argument,
-            casual_address_cue,
-            sentence_technical_cue,
+            ..ContextInfo::default()
         };
     }
     ContextInfo {
@@ -475,21 +496,25 @@ fn summarize(context: &str, tail_start: usize, guards: crate::guard::GuardFacts)
         current_bias: cur_bias,
         current_confidence: cur_conf,
         current_words: current_has_words,
-        code_or_shell_context,
-        technical_domain_cue,
-        open_quote_boundary,
-        command_argument,
-        casual_address_cue,
-        sentence_technical_cue,
+        ..ContextInfo::default()
     }
 }
 
 fn word_stats(words: &[ContextWord], scale: f32) -> (f32, f32) {
     let mut num = 0.0f32;
     let mut den = 0.0f32;
-    for (i, w) in words.iter().rev().take(12).enumerate() {
+    let mut evidence = [None; 12];
+    for (i, w) in words.iter().enumerate() {
         let weight = 0.72f32.powi(i as i32) * scale;
-        if let Some((ev, ww)) = word_evidence(&w.text, w.capitalized) {
+        // Call-local exact memo; capitalization affects unknown-name evidence.
+        evidence[i] = match words[..i]
+            .iter()
+            .position(|old| old.capitalized == w.capitalized && old.text == w.text)
+        {
+            Some(previous) => evidence[previous],
+            None => word_evidence(&w.text, w.capitalized),
+        };
+        if let Some((ev, ww)) = evidence[i] {
             num += ev * weight * ww;
             den += weight * ww;
         }

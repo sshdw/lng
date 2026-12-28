@@ -849,6 +849,16 @@ fn adjacent_equal(s: &str) -> bool {
     s.chars().zip(s.chars().skip(1)).any(|(a, b)| a == b)
 }
 
+// A nonexact reading may not gain ordinary authority from a protected
+// canonical word simply because the stretched bytes are absent from the veto.
+fn forbidden_normalization(word: &str) -> bool {
+    adjacent_equal(word)
+        && [3, 2].into_iter().any(|run| {
+            let base = score::collapse_runs(word, run);
+            base != word && roles::forbidden_word(&base)
+        })
+}
+
 fn denied_base(lang: Lang, w: &str) -> bool {
     if roles::denied(lang, w) {
         return true;
@@ -1093,10 +1103,57 @@ fn evaluate(
     if n == 1 {
         return grammar_decide(m,dir,info,session_prior,personal,trace,observation,margin);
     }
-    if roles::forbidden_word(&m.alt) {return None;}
+    if roles::hard_word(&m.alt)
+        || (!alt.exact && forbidden_normalization(&m.alt))
+        || (!raw.exact && forbidden_normalization(&m.raw))
+    {
+        return None;
+    }
+    let shared_target = kazakh::is_protected_word(&m.alt);
+    if shared_target
+        && (dir != Direction::ToRu
+            || m.punct_keys
+            || !matches!(m.case, layout::CaseMode::Lower | layout::CaseMode::Title)
+            || !matches!(m.suffix.as_str(), "" | "," | "." | "!" | "?")
+            || !m.raw.bytes().all(|c| c.is_ascii_alphabetic())
+            || !m.alt.chars().all(|c| layout::RUS_LO.contains(c))
+            || raw.known
+            || !alt.exact
+            || !roles::evidence(dir.target(), &m.alt).is_some_and(|e| e.empirical && e.denied == 0)
+            || refinement_context_blocked(info)
+            || !session_prior.is_finite()
+            || !support.is_finite()
+            || !current_support.is_finite()
+            || support < 0.0
+            || current_support < 0.0
+            || (info.current_words
+                && (info.current_confidence < COLLISION_STRONG_MIN_CONFIDENCE
+                    || current_support < TYPO_MIN_CURRENT_SUPPORT))
+            || (!info.current_words && margin < LEN2_NO_CTX_MARGIN)
+            || translit_blocked(m, dir))
+    {
+        return None;
+    }
+    // Shared-script vocabulary protects typed sources. A permitted ordinary
+    // physical destination must stand without preference, typo or retro evidence.
+    let support = if shared_target {
+        // Session history may veto, but cannot supply missing proof for this permission.
+        support.min(effective_support(info, 0.0, dir))
+    } else {
+        support
+    };
+    let personal = if shared_target {
+        PersonalMode::Disabled
+    } else {
+        personal
+    };
+    let observation = if shared_target { None } else { observation };
     let source_denied = denied_base(dir.source(), &m.raw)
         || m.punct_keys && m.raw.strip_suffix(['.',',']).is_some_and(|s| denied_base(dir.source(),s));
     if source_denied || denied_base(dir.target(), &m.alt) {
+        if shared_target {
+            return None;
+        }
         return collision_roles(m,dir,info,session_prior,personal,observation);
     }
     if !alt.known && n <= 4 && (roles::evidence(dir.source(),&m.raw).is_some_and(|s|s.top)
@@ -1216,7 +1273,9 @@ fn evaluate(
     // validation and single-letter/all-caps rules so typo targets with
     // punctuation-key letters and uppercase typos can preserve case while
     // all-caps acronym protections still apply otherwise.
-    let typo_candidate = if refinement_context_blocked(info) {None} else {
+    let typo_candidate = if shared_target || refinement_context_blocked(info) {
+        None
+    } else {
         maybe_typo(pool, m, dir, &raw, &alt, info, support, current_support)
     };
 
@@ -2051,6 +2110,7 @@ fn decide_parts_observed(
         && token.chars().skip(1).all(|c| !c.is_uppercase());
     if !title_jq
         && (score::protected_identifier(token_core)
+            || roles::hard_technical_alias(token_core)
             || score::protected_russian_abbreviation(token_core)
             || kazakh::is_protected_word(token_core))
     {
@@ -3828,5 +3888,159 @@ mod role_permission_tests {
         assert_eq!(d.action, Action::Keep);
         assert_eq!(d.output, "z");
         assert!(receipt == BurstEvidence::None);
+    }
+}
+
+#[cfg(test)]
+mod r3_authority_tests {
+    use super::*;
+
+    #[test]
+    fn shared_spelling_is_only_an_ordinary_direct_literal() {
+        // "машина" is independently selected shared Cyrillic vocabulary; raw is its physical Latin layout.
+        for (word, raw, context, expected) in [
+            ("машина", "vfibyf", "Я вижу слово ", "машина"),
+            ("ой", "Jq,", "", "Ой,"),
+        ] {
+            assert!(kazakh::is_protected_word(word));
+            assert!(roles::evidence(Lang::Ru, word).is_some_and(|e| e.empirical && e.denied == 0));
+            let p = context::prepare_context(context);
+            let never = |_: &str| -> Option<f64> {
+                panic!("consulted preference for shared protected target")
+            };
+            for pm in [PersonalMode::Disabled, PersonalMode::Bias(&never)] {
+                let mut ev = BurstEvidence::None;
+                let d = decide_parts_observed(
+                    raw,
+                    Direction::ToRu,
+                    Some(&p),
+                    &p.info,
+                    0.,
+                    Trigger::Boundary,
+                    pm,
+                    Some(&mut ev),
+                );
+                assert_eq!((d.action, d.output.as_str()), (Action::Replace, expected));
+                assert!(!d.features.typo_corrected);
+                assert!(ev == BurstEvidence::None);
+            }
+        }
+        for (raw, ctx, dir) in [
+            ("машина", "This is a sentence ", Direction::ToEn),
+            ("қала", "", Direction::ToEn),
+            ("jq", "", Direction::ToRu),
+            ("vfibyf", "Қазір ", Direction::ToRu),
+            ("vfibyf", "password: ", Direction::ToRu),
+            ("obj.vfibyf", "", Direction::ToRu),
+            ("vfibyf", "git checkout -- ", Direction::ToRu),
+        ] {
+            let p = context::prepare_context(ctx);
+            let never = |_: &str| -> Option<f64> { panic!("hard context callback") };
+            let mut ev = BurstEvidence::None;
+            let d = decide_parts_observed(
+                raw,
+                dir,
+                Some(&p),
+                &p.info,
+                0.,
+                Trigger::Boundary,
+                PersonalMode::Bias(&never),
+                Some(&mut ev),
+            );
+            assert_eq!((d.action, d.output.as_str()), (Action::Keep, raw), "{raw}");
+            assert!(ev == BurstEvidence::None);
+        }
+        let p = context::prepare_context("Я вижу слово ");
+        let mut soft = p.info;
+        soft.sentence_technical_cue = true;
+        let d = decide_parts(
+            "vfibyf",
+            Direction::ToRu,
+            None,
+            &soft,
+            0.,
+            Trigger::Boundary,
+            PersonalMode::Disabled,
+        );
+        assert_eq!(d.action, Action::Keep);
+    }
+
+    #[test]
+    fn derived_spelling_cannot_borrow_a_forbidden_canonical_destination() {
+        // Authored physical mappings for protected canonical bases in each direction.
+        for (word, dir, ctx) in [
+            ("мааашина", Direction::ToRu, "Снова напишем слово "),
+            ("машииина", Direction::ToRu, "Снова напишем слово "),
+            ("sssudo", Direction::ToEn, "We should write this down "),
+            ("chmoood", Direction::ToEn, "We should write this down "),
+        ] {
+            let src = word
+                .chars()
+                .map(|c| {
+                    layout::map_char(
+                        c,
+                        if dir == Direction::ToRu {
+                            Direction::ToEn
+                        } else {
+                            Direction::ToRu
+                        },
+                    )
+                    .unwrap()
+                })
+                .collect::<String>();
+            let (d, ev) = burst_observe(&src, dir, ctx, 0.);
+            assert_ne!(d.output, word, "{word} acquired regularization authority");
+            assert!(ev == BurstEvidence::None);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod r3_technical_tests {
+    use super::*;
+    #[test]
+    fn hard_technical_words_have_input_authority_independent_of_membership() {
+        for word in [
+            "argv",
+            "stdout",
+            "openssl",
+            "chown",
+            "rsync",
+            "kubectl",
+            "systemctl",
+        ] {
+            assert!(roles::hard_word(word));
+            for raw in [word.to_owned(), format!("{word},")] {
+                let p = context::prepare_context("Он сказал сегодня слово ");
+                let never = |_: &str| -> Option<f64> { panic!("hard token reached preference") };
+                let mut ev = BurstEvidence::None;
+                let d = decide_parts_observed(
+                    &raw,
+                    Direction::ToRu,
+                    Some(&p),
+                    &p.info,
+                    0.0,
+                    Trigger::Boundary,
+                    PersonalMode::Bias(&never),
+                    Some(&mut ev),
+                );
+                assert_eq!(
+                    (d.action, d.output.as_str(), d.reason),
+                    (Action::Keep, raw.as_str(), "protected_identifier"),
+                    "{raw}"
+                );
+                assert!(ev == BurstEvidence::None);
+            }
+            let src = layout::map_string(word, Direction::ToRu).unwrap();
+            for ctx in [
+                "Today I can write the complete sentence ",
+                "git checkout -- ",
+            ] {
+                let (d, ev) = burst_observe(&src, Direction::ToEn, ctx, 0.);
+                assert_ne!(d.output, word);
+                assert!(ev == BurstEvidence::None);
+            }
+        }
     }
 }

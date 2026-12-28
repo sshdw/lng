@@ -472,7 +472,12 @@ impl Window {
         if ev == BurstEvidence::None {
             return Ok(None);
         }
-        if matches!(ev,BurstEvidence::Await(0)) {return Ok(None);}
+        if ev == BurstEvidence::Await(0) {
+            // This token may start a new prefix, but its zero gain cannot
+            // certify a terminal or revive an older clipped receipt.
+            self.expire_prefix(first);
+            return Ok(None);
+        }
         if !licensed(f.token,f.direction,ev) {return Err(());}
         for i in first..n {
             let old = &left[starts[i]..];
@@ -509,10 +514,14 @@ impl Window {
         }
         // A prior whose complete original view was lost can never reappear
         // just because a later caller supplies a wider slice.
-        for _ in 0..first {
+        self.expire_prefix(first);
+        Ok(None)
+    }
+
+    fn expire_prefix(&mut self, count: usize) {
+        for _ in 0..count {
             self.remove_first();
         }
-        Ok(None)
     }
 }
 
@@ -550,6 +559,9 @@ fn licensed(raw: &str, dir: crate::Direction, ev: BurstEvidence) -> bool {
                     | ("j", "о")
                     | ("z", "я")
             );
+    }
+    if roles::forbidden_word(raw) || roles::forbidden_word(alt) {
+        return false;
     }
     let Some(t) = roles::evidence(dir.target(), alt) else {
         return false;
@@ -809,6 +821,100 @@ mod tests {
         .unwrap();
         scrubbed(&w);
     }
+    #[test]
+    fn r3_neutral_clipping_is_irreversible_but_not_a_full_reset() {
+        assert_eq!(std::mem::size_of::<Window>(), 128);
+        for (view, base, live, result) in [
+            ("z b ", 0, "zb", "я и он "),
+            (" b ", 1, "b", "z и он "),
+            ("b ", 2, "b", "z и он "),
+            ("x b ", 0, "", "z b он "),
+        ] {
+            let mut w = first();
+            w.event(
+                stamp(4, 4),
+                Event::Start {
+                    byte: 2,
+                    origin: Origin::AfterPhysicalSpace,
+                },
+            );
+            w.event(
+                stamp(5, 5),
+                Event::Position {
+                    before: 2,
+                    bytes: 1,
+                },
+            );
+            w.boundary(
+                stamp(6, 6),
+                Frame {
+                    snapshot: view,
+                    byte_base: base,
+                    token: "b",
+                    direction: Direction::ToRu,
+                    prior: 0.,
+                },
+                |tx| {
+                    assert_eq!(tx.decision().reason, "no_confident_correction");
+                    assert!(tx.preview().is_none());
+                    assert_eq!(tx.commit(), view);
+                },
+            )
+            .unwrap();
+            assert_eq!(&w.arena[..usize::from(w.state[2])], live.as_bytes());
+            assert_eq!(w.state[1] as usize, live.len());
+            assert!(w.receipts[..live.len()].iter().all(|r| r.gain == 0));
+            if live.is_empty() {
+                scrubbed(&w);
+            }
+            for (i, ev) in [
+                Event::Start {
+                    byte: 4,
+                    origin: Origin::AfterPhysicalSpace,
+                },
+                Event::Position {
+                    before: 4,
+                    bytes: 1,
+                },
+                Event::Position {
+                    before: 5,
+                    bytes: 1,
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let n = 7 + i as u64;
+                w.event(stamp(n, n), ev);
+            }
+            let f = || Frame {
+                snapshot: "z b jy ",
+                byte_base: 0,
+                token: "jy",
+                direction: Direction::ToRu,
+                prior: 0.,
+            };
+            w.boundary(stamp(10, 10), f(), |tx| {
+                assert_eq!(tx.decision().reason, "layout_exact_target");
+                assert_eq!(tx.decision().output, "он");
+                assert_eq!(
+                    tx.preview()
+                        .map(|p| (p.count, p.old_span_chars, p.replacement_span.as_str())),
+                    match live.len() {
+                        2 => Some((3, 6, "я и он")),
+                        1 => Some((2, 4, "и он")),
+                        _ => None,
+                    }
+                );
+                assert_eq!(tx.commit(), result);
+            })
+            .unwrap();
+            scrubbed(&w);
+            assert!(w.boundary(stamp(10, 10), f(), |_| ()).is_none());
+        }
+    }
+
+
     #[test]
     fn wider_later_view_must_not_resurrect_clipped_member() {
         let mut w = first();

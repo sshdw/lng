@@ -94,51 +94,58 @@ pub(crate) fn command(w: &str) -> bool {
         )
 }
 pub(crate) fn forbidden_word(w: &str) -> bool {
+    kazakh::is_protected_word(w) || hard_word(w)
+}
+// Unlike the protective typed-source vocabulary, these structural and
+// technical denials apply on both sides, including ordinary direct output.
+pub(crate) fn hard_word(w: &str) -> bool {
     score::protected_identifier(w)
         || score::protected_russian_abbreviation(w)
-        || kazakh::is_protected_word(w)
         || w.contains(['@', '/', '\\', '_'])
         || w.contains("://")
         || w.starts_with("www.")
-        || matches!(
-            w,
-            "chmod"
-                | "chown"
-                | "kubectl"
-                | "sudo"
-                | "argv"
-                | "stdout"
-                | "stdin"
-                | "stderr"
-                | "nullptr"
-                | "async"
-                | "cmd"
-                | "doas"
-                | "mkdir"
-                | "nohup"
-                | "npx"
-                | "openssl"
-                | "pwsh"
-                | "rsync"
-                | "scp"
-                | "ssh"
-                | "systemctl"
-                | "wget"
-                | "xargs"
-                | "zsh"
-                | "pwd"
-                | "rmdir"
-                | "rustc"
-                | "gcc"
-                | "exe"
-                | "dll"
-                | "json"
-                | "yaml"
-                | "toml"
-                | "ini"
-                | "http"
-                | "https"
-        )
+        || hard_technical_alias(w)
+}
+pub(crate) fn hard_technical_alias(w: &str) -> bool {
+    matches!(
+        w,
+        "chmod"
+            | "chown"
+            | "kubectl"
+            | "sudo"
+            | "argv"
+            | "stdout"
+            | "stdin"
+            | "stderr"
+            | "nullptr"
+            | "async"
+            | "cmd"
+            | "doas"
+            | "mkdir"
+            | "nohup"
+            | "npx"
+            | "openssl"
+            | "pwsh"
+            | "rsync"
+            | "scp"
+            | "ssh"
+            | "systemctl"
+            | "wget"
+            | "xargs"
+            | "zsh"
+            | "pwd"
+            | "rmdir"
+            | "rustc"
+            | "gcc"
+            | "exe"
+            | "dll"
+            | "json"
+            | "yaml"
+            | "toml"
+            | "ini"
+            | "http"
+            | "https"
+    )
 }
 // Numeric scores become usable only for this exact physical collision. This function is not
 // exposed to context voting, guard release, normalizers, typo enumeration, or public scoring.

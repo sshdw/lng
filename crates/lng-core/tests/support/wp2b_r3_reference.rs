@@ -332,3 +332,41 @@ fn decision_phase_counters_and_lazy_controls() {
         assert_eq!(TRACE.replace(None).unwrap(), expected, "{literal}");
     }
 }
+
+#[test]
+fn r3_ordinary_membership_controls_lookup_work_without_legacy_counts() {
+    use crate::{
+        decide_context,
+        Direction::{ToEn, ToRu},
+        Lang::En,
+    };
+    let ctx = "Today we will write some familiar words ";
+    for (spelling, exact) in [("garden", true), ("gadrens", false)] {
+        assert_eq!(crate::tables::lexicon(En).lookup(spelling).is_some(), exact);
+        let token = layout::map_string(spelling, ToRu).unwrap();
+        for (context, allow_search) in [
+            (ctx, !exact),
+            ("password: ", false),
+            ("git checkout -- ", false),
+        ] {
+            TRACE.set(Some([(0, 0); 3]));
+            let d = decide_context(&token, ToEn, context, 0.0);
+            let counts = TRACE.replace(None).unwrap();
+            if context != ctx {
+                assert_eq!(d.action, crate::decision::Action::Keep);
+                assert_eq!(d.output, token);
+            }
+            if allow_search {
+                let n = spelling.len();
+                // Per-literal deletions + swaps + insertion/substitution using the real
+                // alphabet. Once Context covered the set, no second enumeration.
+                let bound = n + (n - 1) + (n + 1) * 26 + n * 26;
+                assert_eq!(counts[0].0, 1);
+                assert!((1..=bound).contains(&counts[0].1));
+                assert_eq!((counts[1].1, counts[2].1), (0, 0));
+            } else {
+                assert_eq!(counts, [(0, 0); 3]);
+            }
+        }
+    }
+}

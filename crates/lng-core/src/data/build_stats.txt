@@ -1,9 +1,9 @@
-WP1+ R2 local experimental candidate; not approved for distribution.
-en: ordinary=143000; empirical_pre_guard=44416; pool=145382; denied=2382; canonical_pair_witnesses=71; empirical_token_count=11751940
-ru: ordinary=85654; empirical_pre_guard=82120; pool=85724; denied=70; canonical_pair_witnesses=71; empirical_token_count=4901084
-en.lex: 1287008 bytes; SHA-256 677b82c0dc0b44eff7f8561933e06bc07301929c93909b0aa5af8d2f6cf4d924
-en.roles: 61222 bytes; SHA-256 c583815b163da988e20953e9cbebb033e3fd83db3489c4e07f7d1bea527ed48a
-en.tri: 19688 bytes; SHA-256 fe4743dbfd0c40a2ff3502743dae66725392058992b6572a1ad45c5775b1ce0e
-ru.lex: 770894 bytes; SHA-256 b9e88faea0ccfa53b3e7d19247268e6c494c644cb9a6c1dcc7437a3036bfa863
-ru.roles: 23372 bytes; SHA-256 4a2b74c07861fc6392deb7a6dfe749b5e4f0018768fa18513347965176d9a91c
-ru.tri: 39309 bytes; SHA-256 6d59ca3c1af65fac533bc24115c1a8ef91312e87aa3a4f28fa9a978d94d5c806
+WP1+ R3 local experimental candidate; not approved for distribution.
+en: ordinary=143000; empirical_pre_guard=44413; pool=145380; denied=2380; canonical_pair_witnesses=71; empirical_token_count=11749443
+ru: ordinary=85652; empirical_pre_guard=82118; pool=85722; denied=70; canonical_pair_witnesses=71; empirical_token_count=4900898
+en.lex: 1287008 bytes; SHA-256 4076d6501743b9bcdadb51f4c6a4b8117fe77842db1160b1f338a5dc612d3192
+en.roles: 61202 bytes; SHA-256 8746746b4e223be79775612cb8224343e698d394a423912932d84e07157d9d2c
+en.tri: 19688 bytes; SHA-256 6528c8006f6b3ee4d03cc30134ef923c275a9adaeedf41931f0b9e4afc797986
+ru.lex: 770876 bytes; SHA-256 916f7278934856d9a742e721d5590ca2ba036a962f0ecaac373db526ae8d2dc7
+ru.roles: 23372 bytes; SHA-256 c81e3577aad655acd208bbf82043e8161cbddcd3f78f62185514d3953312f7ac
+ru.tri: 39309 bytes; SHA-256 e7c96d3057a13cc60510f608c10f2cfdd4cff355818000ad7263f074027e07b6

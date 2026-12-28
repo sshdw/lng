@@ -157,12 +157,18 @@ struct Receipt {
 #[repr(C)]
 #[derive(Default)]
 pub struct Window {
-    epoch: Epoch,
+    // All unbounded identities stay full-width. Only the two admitted layout
+    // values can ever match an incoming valid epoch (neither matches UNKNOWN).
+    identity: [u64; 5],
+    widths: u64, // 2 bits per scalar for positions 0..31
     seq: u64,
     ms: u64,
     start: u64,
-    // State, count, arena used, current scalar/byte length, reserved, tick age LE.
-    state: [u8; 8],
+    // Phase, receipt count, arena used, current scalar length, current byte length.
+    state: [u8; 5],
+    // Low 2 bits: layout tag; next 2: width of scalar 32; bit 4: line start.
+    meta: u8,
+    age: u16,
     receipts: [Receipt; 2],
     arena: [u8; 32],
 }
@@ -181,9 +187,35 @@ fn direction(layout: u64) -> Option<Direction> {
         _ => None,
     }
 }
+const LAYOUT_MASK: u8 = 0b11;
+const LINE_START: u8 = 1 << 4;
+fn layout_tag(layout: u64) -> u8 {
+    match direction(layout) {
+        Some(Direction::ToRu) => 1,
+        Some(Direction::ToEn) => 2,
+        None => 0,
+    }
+}
 impl Window {
+    // Keep the last forward epoch even when a bad event scrubs everything
+    // else: the first stamp of a new epoch is a barrier, not a word start.
+    fn clear_word(&mut self) {
+        self.widths = 0;
+        self.meta &= LAYOUT_MASK;
+        self.state[3..5].fill(0);
+    }
+    fn width(&self, index: u8) -> u8 {
+        let bits = if index < 32 {
+            (self.widths >> (2 * index)) as u8
+        } else {
+            self.meta >> 2
+        };
+        (bits & 3) + 1
+    }
     fn scrub(&mut self) {
-        self.state = [0; 8];
+        self.clear_word();
+        self.state = [0; 5];
+        self.age = 0;
         self.receipts = [Receipt::default(); 2];
         self.arena.fill(0);
         self.start = 0;
@@ -193,16 +225,16 @@ impl Window {
         let next = self.seq.checked_add(1) == Some(s.seq);
         let forward = s.seq > self.seq;
         let clock = s.ms >= self.ms;
-        let last_physical = self.ms.checked_sub(u64::from(u16::from_le_bytes([
-            self.state[6],
-            self.state[7],
-        ])));
+        let last_physical = self.ms.checked_sub(u64::from(self.age));
         let gap = last_physical.and_then(|v| s.ms.checked_sub(v));
-        let same = self.seq == 0 || self.epoch == e;
+        let identity = [e.serial, e.root, e.input, e.caps, e.field];
+        let tag = layout_tag(e.layout);
+        let same = self.seq == 0 || (self.identity == identity && self.meta & LAYOUT_MASK == tag);
         self.seq = self.seq.max(s.seq);
         self.ms = self.ms.max(s.ms);
         if forward {
-            self.epoch = e;
+            self.identity = identity;
+            self.meta = (self.meta & !LAYOUT_MASK) | tag;
         }
         if !(next
             && clock
@@ -215,20 +247,19 @@ impl Window {
             && e.input != 0
             && e.caps != 0
             && e.field != 0
-            && direction(e.layout).is_some()
+            && tag != 0
             && (self.state[0] == IDLE || gap.is_some_and(|v| v <= 1500)))
         {
             self.scrub();
             return false;
         }
         if self.state[0] != IDLE {
-            let age = (gap.unwrap() as u16).to_le_bytes();
-            self.state[6..8].copy_from_slice(&age);
+            self.age = gap.unwrap() as u16;
         }
         true
     }
     fn physical(&mut self) {
-        self.state[6..8].fill(0);
+        self.age = 0;
     }
     pub fn event(&mut self, s: Stamp, event: Event) {
         if !self.check(s) {
@@ -245,13 +276,11 @@ impl Window {
                             && matches!(origin, Origin::AfterPhysicalSpace))) =>
             {
                 self.state[0] = TYPING;
-                self.state[5] = if matches!(origin, Origin::LineStart) {
-                    1
-                } else {
-                    2
-                };
+                self.clear_word();
+                if matches!(origin, Origin::LineStart) {
+                    self.meta |= LINE_START;
+                }
                 self.start = byte;
-                self.state[3..5].fill(0);
                 self.physical();
             }
             Event::Position { before, bytes }
@@ -261,6 +290,12 @@ impl Window {
                     && before.checked_add(u64::from(bytes)).is_some()
                     && self.start.checked_add(u64::from(self.state[4])) == Some(before) =>
             {
+                let index = self.state[3];
+                if index < 32 {
+                    self.widths |= u64::from(bytes - 1) << (2 * index);
+                } else {
+                    self.meta |= (bytes - 1) << 2;
+                }
                 self.state[3] += 1;
                 self.state[4] += bytes;
                 self.physical();
@@ -300,13 +335,15 @@ impl Window {
             || !(-1.0..=1.0).contains(&f.prior)
             || left.len() > u16::MAX as usize
             || self.state[4] as usize != f.token.len()
-            || self.state[3] as usize != f.token.chars().count()
+            || !(0..self.state[3])
+                .map(|i| self.width(i) as usize)
+                .eq(f.token.chars().map(char::len_utf8))
             || direction(s.epoch.layout) != Some(f.direction)
             || rest.strip_suffix(' ') != Some(f.token)
             || end.is_none()
             || f.token.chars().any(char::is_whitespace)
             || (!left.is_empty()
-                && !(if self.state[5] == 1 {
+                && !(if self.meta & LINE_START != 0 {
                     left.ends_with(['\n', '\r'])
                 } else {
                     left.ends_with(' ')
@@ -334,7 +371,7 @@ impl Window {
             self.remember(left, f.token, f.prior, g);
             self.state[0] = AFTER;
             self.start = end.unwrap();
-            self.state[3..5].fill(0);
+            self.clear_word();
             self.physical();
         } else {
             self.scrub();
@@ -526,7 +563,10 @@ mod tests {
         w
     }
     fn scrubbed(w: &Window) {
-        assert_eq!(w.state, [0; 8]);
+        assert_eq!(w.state, [0; 5]);
+        assert_eq!(w.age, 0);
+        assert_eq!(w.widths, 0);
+        assert_eq!(w.meta & !LAYOUT_MASK, 0);
         assert_eq!(w.arena, [0; 32]);
         assert!(w
             .receipts

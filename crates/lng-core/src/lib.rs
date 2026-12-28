@@ -16,6 +16,7 @@ pub mod tables;
 pub mod translit;
 pub mod typo;
 pub mod v81;
+pub mod window;
 
 pub use context::{prepare_context, PreparedContext};
 pub use decision::{

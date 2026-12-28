@@ -850,6 +850,7 @@ fn evaluate(
     tech_cue: bool,
     personal: PersonalMode<'_>,
     trace: &mut PersonalTrace,
+    observation: Option<&mut BurstEvidence>,
 ) -> Option<Accepted> {
     let (raw, raw_steps): (Analysis, usize) = source_analysis(&m.raw, dir.source(), m.punct_keys);
     let alt = analyze_target(dir.target(), &m.alt);
@@ -857,6 +858,31 @@ fn evaluate(
     let support = effective_support(info, session_prior, dir);
     let current_support = current_evidence_support(info, dir);
     let margin = alt.score - raw.score;
+    let observable = || {
+        observation.is_some()
+            && personal.is_disabled()
+            && session_prior.is_finite()
+            && current_support.is_finite()
+            && support.is_finite()
+            && margin.is_finite()
+            && support >= 0.0
+            && current_support >= 0.0
+            && (info.current_words
+                || info.confidence <= 0.0001
+                || f64::from(info.bias) * dir.sign() >= 0.0)
+            && !refinement_context_blocked(info)
+            && m.case == layout::CaseMode::Lower
+            && !m.punct_keys
+            && m.suffix.is_empty()
+            && m.raw.chars().all(char::is_alphabetic)
+            && m.alt.chars().all(char::is_alphabetic)
+            && alt.exact
+            && !alt.unscorable
+            && !raw.unscorable
+            && !raw.normalized
+            && !translit_blocked(m, dir)
+    };
+    let mut waiting = false;
     let strong_target = current_support >= 0.55;
     let strong_current_target = info.current_words
         && info.current_confidence >= 0.30
@@ -1008,7 +1034,10 @@ fn evaluate(
         let current_ru = info.current_words && current_support >= COLLISION_TARGET_CTX;
         let prev_ru = !info.current_words && info.confidence >= 0.2 && info.bias >= 0.35;
         if !(current_ru || prev_ru) {
-            return None;
+            if !observable() || !raw.exact || margin <= 0.0 {
+                return None;
+            }
+            waiting = true;
         }
     }
 
@@ -1126,7 +1155,18 @@ fn evaluate(
                     }
                 }
                 if !(enough_ctx && eff_freq_ok) {
-                    return None;
+                    if enough_ctx
+                        || !eff_freq_ok
+                        || !observable()
+                        || !raw.exact
+                        || source_protected
+                        || (dir == Direction::ToEn && n <= 2 && alt.score < -4.5)
+                        || alt.score < raw.score - COLLISION_FREQ_DEFICIT
+                        || margin <= 0.0
+                    {
+                        return None;
+                    }
+                    waiting = true;
                 }
                 if personal_delta > 0.0 && eff_freq_ok && !legacy_freq_ok {
                     personal_rescued = true;
@@ -1332,6 +1372,34 @@ fn evaluate(
         if personal_rescued {
             literal.reason = "personal_prefer_rescued";
         }
+        if waiting {
+            // Reached the normal literal return after every other check. Never
+            // return an acceptance, mutate the original decision or rank a vote.
+            if typo_candidate.is_none() {
+                if let (Some(out), Some(source), Some(target)) = (
+                    observation,
+                    tables::lexicon(dir.source()).quantized(&m.raw),
+                    tables::lexicon(dir.target()).quantized(&m.alt),
+                ) {
+                    if let Some(g) = target.checked_sub(source).filter(|&g| g > 0) {
+                        *out = BurstEvidence::Await(g);
+                    }
+                }
+            }
+            return None;
+        }
+        if observable()
+            && typo_candidate.is_none()
+            && margin >= 3.0
+            && !(raw.known
+                && dir == Direction::ToEn
+                && n <= 3
+                && raw.score >= COLLISION_COMMON_SOURCE_SCORE)
+        {
+            if let Some(out) = observation {
+                *out = BurstEvidence::Anchor;
+            }
+        }
         if let Some(typo) = typo_candidate {
             if typo.rank > literal.rank {
                 return personalize_typo(typo, personal, trace);
@@ -1522,6 +1590,7 @@ fn token_candidates(token: &str, dir: Direction) -> Vec<Mapping> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn best_mapped(
     token: &str,
     dir: Direction,
@@ -1530,6 +1599,7 @@ fn best_mapped(
     tech_cue: bool,
     personal: PersonalMode<'_>,
     trace: &mut PersonalTrace,
+    mut observation: Option<&mut BurstEvidence>,
 ) -> Option<Accepted> {
     let mut best: Option<(Accepted, Mapping, typo::HitPool)> = None;
     for m in token_candidates(token, dir) {
@@ -1543,6 +1613,7 @@ fn best_mapped(
             tech_cue,
             personal,
             trace,
+            observation.as_deref_mut(),
         ) {
             if best.as_ref().is_none_or(|(b, _, _)| a.rank > b.rank) {
                 best = Some((a, m, pool));
@@ -1670,6 +1741,67 @@ fn decide_parts(
     trigger: Trigger,
     personal: PersonalMode<'_>,
 ) -> Decision {
+    decide_parts_observed(
+        token,
+        dir,
+        prepared,
+        info,
+        session_prior,
+        trigger,
+        personal,
+        None,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BurstEvidence {
+    None,
+    Await(u8),
+    Anchor,
+}
+
+// Private fused observation; only reachable by the detached synthetic window.
+// Capture is permitted for exactly one suffix-free alphabetic mapping.
+pub(crate) fn burst_observe(
+    token: &str,
+    dir: Direction,
+    left: &str,
+    prior: f32,
+) -> (Decision, BurstEvidence) {
+    let p = context::prepare_context(left);
+    let mut ev = BurstEvidence::None;
+    let enable = prior.is_finite() && token.chars().all(|c| c.is_lowercase() && c.is_alphabetic());
+    let d = decide_parts_observed(
+        token,
+        dir,
+        Some(&p),
+        &p.info,
+        prior,
+        Trigger::Boundary,
+        PersonalMode::Disabled,
+        enable.then_some(&mut ev),
+    );
+    let ev = match (d.action, d.reason, ev) {
+        (Action::Keep, "no_confident_correction", BurstEvidence::Await(g)) => {
+            BurstEvidence::Await(g)
+        }
+        (Action::Replace, "layout_exact_target", BurstEvidence::Anchor) => BurstEvidence::Anchor,
+        _ => BurstEvidence::None,
+    };
+    (d, ev)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_parts_observed(
+    token: &str,
+    dir: Direction,
+    prepared: Option<&context::PreparedContext>,
+    info: &ContextInfo,
+    session_prior: f32,
+    trigger: Trigger,
+    personal: PersonalMode<'_>,
+    observation: Option<&mut BurstEvidence>,
+) -> Decision {
     let support = effective_support(info, session_prior, dir);
     let current_support = current_evidence_support(info, dir);
     let base_features = DecisionFeatures {
@@ -1746,6 +1878,7 @@ fn decide_parts(
         tech_cue,
         personal,
         &mut trace,
+        observation,
     ) {
         Some(a) => Decision {
             action: Action::Replace,

@@ -1,0 +1,815 @@
+//! Detached synthetic experiment. No host hooks, callbacks, text storage outside
+//! this fixed-size value, or authority to perform an edit on a real document.
+use crate::engine::{burst_observe, BurstEvidence};
+use crate::{layout, Decision, Direction};
+
+/// Supplied by a closed, gap-free synthetic stream. Incarnations are exact
+/// identities, not hashes; a field/line, capability or layout change is a barrier.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct Epoch {
+    pub serial: u64,
+    pub root: u64,
+    pub input: u64,
+    pub layout: u64,
+    pub caps: u64,
+    pub field: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Policy {
+    SyntheticEditableNoPersonal,
+    Unknown,
+    Personalized,
+    Protected,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Stamp {
+    pub epoch: Epoch,
+    pub seq: u64,
+    pub ms: u64,
+    pub policy: Policy,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Origin {
+    LineStart,
+    AfterPhysicalSpace,
+    Unknown,
+}
+/// Every unclassified event, including own injections and all kinds of
+/// backspace, must be submitted as a barrier. A tick is not typing.
+#[derive(Clone, Copy, Debug)]
+pub enum Event {
+    Start { byte: u64, origin: Origin },
+    Position { before: u64, bytes: u8 },
+    Tick,
+    Barrier,
+    Invalidate(Invalidation),
+}
+/// Closed vocabulary for synthetic invalidation fixtures. Every variant clears
+/// immediately, even a move with no click or a backspace inside the current word.
+#[derive(Clone, Copy, Debug)]
+pub enum Invalidation {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Delete,
+    Enter,
+    Tab,
+    Escape,
+    BackspaceWithin,
+    BackspaceAcross,
+    Control,
+    Alt,
+    Win,
+    MouseMove,
+    MouseButton,
+    MouseWheel,
+    Focus,
+    Layout,
+    Caps,
+    Selection,
+    Caret,
+    Line,
+    Paste,
+    ForeignInjection,
+    OwnInjection,
+    Ime,
+    DeadKey,
+    Touch,
+    AutoFill,
+    AutoCorrect,
+    Programmatic,
+    Undo,
+    Redo,
+    Pause,
+    Disabled,
+    Unknown,
+}
+/// A bounded, immutable pre-edit view, ending with the current physical Space.
+/// byte_base is its absolute UTF-8 offset. The caller attests append-only field
+/// provenance: unchanged bytes elsewhere cannot authenticate a live document.
+pub struct Frame<'a> {
+    pub byte_base: u64,
+    pub snapshot: &'a str,
+    pub token: &'a str,
+    pub direction: Direction,
+    pub prior: f32,
+}
+/// Data preview only, never an editable native range or a delayed permit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetroPlan {
+    pub count: u8,
+    pub old_span_chars: usize,
+    pub replacement_span: String,
+    pub target_dir: Direction,
+}
+/// Non-cloneable, synchronous transaction for this immutable synthetic frame.
+/// Its private lifetime cannot escape the higher-ranked callback.
+pub struct BoundaryTxn<'a> {
+    decision: &'a Decision,
+    plan: Option<&'a RetroPlan>,
+    snapshot: &'a str,
+    token: &'a str,
+}
+impl BoundaryTxn<'_> {
+    pub fn decision(&self) -> &Decision {
+        self.decision
+    }
+    pub fn preview(&self) -> Option<&RetroPlan> {
+        self.plan
+    }
+    /// Consume once and materialize exactly one action, never both. No host
+    /// callback or external mutable document participates in this operation.
+    pub fn commit(self) -> String {
+        let end = self.snapshot.len() - 1;
+        let (start, replacement) = if let Some(p) = self.plan {
+            let start = self.snapshot[..end]
+                .char_indices()
+                .rev()
+                .nth(p.old_span_chars - 1)
+                .expect("range validated on the same borrowed snapshot")
+                .0;
+            (start, p.replacement_span.as_str())
+        } else {
+            (end - self.token.len(), self.decision.output.as_str())
+        };
+        let mut out = String::with_capacity(start + replacement.len() + 1);
+        out.push_str(&self.snapshot[..start]);
+        out.push_str(replacement);
+        out.push(' ');
+        out
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Receipt {
+    prior: u32,
+    left: u16,
+    len: u8,
+    gain: u8,
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct Window {
+    epoch: Epoch,
+    seq: u64,
+    ms: u64,
+    start: u64,
+    // State, count, arena used, current scalar/byte length, reserved, tick age LE.
+    state: [u8; 8],
+    receipts: [Receipt; 2],
+    arena: [u8; 32],
+}
+const _: () = assert!(std::mem::size_of::<Window>() == 128);
+const _: () = assert!(std::mem::size_of::<Receipt>() == 8);
+const IDLE: u8 = 0;
+const AFTER: u8 = 1;
+const TYPING: u8 = 2;
+fn enough(numerator: u32) -> bool {
+    numerator >= 765
+}
+fn direction(layout: u64) -> Option<Direction> {
+    match layout {
+        0x409 => Some(Direction::ToRu),
+        0x419 => Some(Direction::ToEn),
+        _ => None,
+    }
+}
+impl Window {
+    fn scrub(&mut self) {
+        self.state = [0; 8];
+        self.receipts = [Receipt::default(); 2];
+        self.arena.fill(0);
+        self.start = 0;
+    }
+    fn check(&mut self, s: Stamp) -> bool {
+        let e = s.epoch;
+        let next = self.seq.checked_add(1) == Some(s.seq);
+        let forward = s.seq > self.seq;
+        let clock = s.ms >= self.ms;
+        let last_physical = self.ms.checked_sub(u64::from(u16::from_le_bytes([
+            self.state[6],
+            self.state[7],
+        ])));
+        let gap = last_physical.and_then(|v| s.ms.checked_sub(v));
+        let same = self.seq == 0 || self.epoch == e;
+        self.seq = self.seq.max(s.seq);
+        self.ms = self.ms.max(s.ms);
+        if forward {
+            self.epoch = e;
+        }
+        if !(next
+            && clock
+            && same
+            && s.seq != u64::MAX
+            && s.ms != u64::MAX
+            && s.policy == Policy::SyntheticEditableNoPersonal
+            && e.serial != 0
+            && e.root != 0
+            && e.input != 0
+            && e.caps != 0
+            && e.field != 0
+            && direction(e.layout).is_some()
+            && (self.state[0] == IDLE || gap.is_some_and(|v| v <= 1500)))
+        {
+            self.scrub();
+            return false;
+        }
+        if self.state[0] != IDLE {
+            let age = (gap.unwrap() as u16).to_le_bytes();
+            self.state[6..8].copy_from_slice(&age);
+        }
+        true
+    }
+    fn physical(&mut self) {
+        self.state[6..8].fill(0);
+    }
+    pub fn event(&mut self, s: Stamp, event: Event) {
+        if !self.check(s) {
+            return;
+        }
+        match event {
+            Event::Start { byte, origin }
+                if !matches!(origin, Origin::Unknown)
+                    && byte != u64::MAX
+                    && (byte != 0 || matches!(origin, Origin::LineStart))
+                    && self.state[0] != TYPING
+                    && (self.state[0] != AFTER
+                        || (self.start == byte
+                            && matches!(origin, Origin::AfterPhysicalSpace))) =>
+            {
+                self.state[0] = TYPING;
+                self.state[5] = if matches!(origin, Origin::LineStart) {
+                    1
+                } else {
+                    2
+                };
+                self.start = byte;
+                self.state[3..5].fill(0);
+                self.physical();
+            }
+            Event::Position { before, bytes }
+                if self.state[0] == TYPING
+                    && (1..=4).contains(&bytes)
+                    && self.state[3] < 33
+                    && before.checked_add(u64::from(bytes)).is_some()
+                    && self.start.checked_add(u64::from(self.state[4])) == Some(before) =>
+            {
+                self.state[3] += 1;
+                self.state[4] += bytes;
+                self.physical();
+            }
+            Event::Tick => {}
+            _ => self.scrub(),
+        }
+    }
+    /// One callback on a proven current frame. A returned clone of its preview
+    /// is inert. The stream serial is spent before callback; there is no apply
+    /// method or independently supplied decision. A callback declining a plan
+    /// cannot retry it. Invalid frames do not evaluate or perform any action.
+    pub fn boundary<T>(
+        &mut self,
+        s: Stamp,
+        f: Frame<'_>,
+        consume: impl for<'a> FnOnce(BoundaryTxn<'a>) -> T,
+    ) -> Option<T> {
+        if !self.check(s) {
+            return None;
+        }
+        let left_offset = self
+            .start
+            .checked_sub(f.byte_base)
+            .and_then(|n| usize::try_from(n).ok());
+        let parts = left_offset.and_then(|n| Some((f.snapshot.get(..n)?, f.snapshot.get(n..)?)));
+        let Some((left, rest)) = parts else {
+            self.scrub();
+            return None;
+        };
+        let end = self
+            .start
+            .checked_add(f.token.len() as u64)
+            .and_then(|v| v.checked_add(1));
+        if self.state[0] != TYPING
+            || self.state[3] == 0
+            || !(-1.0..=1.0).contains(&f.prior)
+            || left.len() > u16::MAX as usize
+            || self.state[4] as usize != f.token.len()
+            || self.state[3] as usize != f.token.chars().count()
+            || direction(s.epoch.layout) != Some(f.direction)
+            || rest.strip_suffix(' ') != Some(f.token)
+            || end.is_none()
+            || f.token.chars().any(char::is_whitespace)
+            || (!left.is_empty()
+                && !(if self.state[5] == 1 {
+                    left.ends_with(['\n', '\r'])
+                } else {
+                    left.ends_with(' ')
+                }))
+        {
+            self.scrub();
+            return None;
+        }
+        let (d, ev) = burst_observe(f.token, f.direction, left, f.prior);
+        let plan = match self.plan(&f, left, ev) {
+            Ok(p) => p,
+            Err(()) => {
+                self.scrub();
+                return Some(consume(BoundaryTxn {
+                    decision: &d,
+                    plan: None,
+                    snapshot: f.snapshot,
+                    token: f.token,
+                }));
+            }
+        };
+        if plan.is_some() {
+            self.scrub();
+        } else if let BurstEvidence::Await(g) = ev {
+            self.remember(left, f.token, f.prior, g);
+            self.state[0] = AFTER;
+            self.start = end.unwrap();
+            self.state[3..5].fill(0);
+            self.physical();
+        } else {
+            self.scrub();
+        }
+        Some(consume(BoundaryTxn {
+            decision: &d,
+            plan: plan.as_ref(),
+            snapshot: f.snapshot,
+            token: f.token,
+        }))
+    }
+    fn remove_first(&mut self) {
+        let n = self.receipts[0].len as usize;
+        let used = self.state[2] as usize;
+        self.arena.copy_within(n..used, 0);
+        self.arena[used - n..].fill(0);
+        self.receipts[0] = self.receipts[1];
+        self.receipts[1] = Receipt::default();
+        self.state[1] -= 1;
+        self.state[2] -= n as u8;
+    }
+    fn remember(&mut self, left: &str, token: &str, prior: f32, g: u8) {
+        if token.len() > 32 || left.len() > u16::MAX as usize {
+            self.scrub();
+            return;
+        }
+        while self.state[1] >= 2 || usize::from(self.state[2]) + token.len() > 32 {
+            self.remove_first();
+        }
+        let i = self.state[1] as usize;
+        let offset = self.state[2] as usize;
+        self.receipts[i] = Receipt {
+            prior: prior.to_bits(),
+            left: left.len() as u16,
+            len: token.len() as u8,
+            gain: g,
+        };
+        self.arena[offset..offset + token.len()].copy_from_slice(token.as_bytes());
+        self.state[2] += token.len() as u8;
+        self.state[1] += 1;
+    }
+    fn plan(
+        &mut self,
+        f: &Frame<'_>,
+        left: &str,
+        ev: BurstEvidence,
+    ) -> Result<Option<RetroPlan>, ()> {
+        if self.state[1] == 0 {
+            return Ok(None);
+        }
+        let n = self.state[1] as usize;
+        let mut pos = left.len();
+        let mut arena_end = self.state[2] as usize;
+        let mut starts = [0; 2];
+        let mut first = n;
+        for i in (0..n).rev() {
+            let r = self.receipts[i];
+            let len = r.len as usize;
+            let Some(end) = pos.checked_sub(1) else { break };
+            let Some(start) = end.checked_sub(len) else {
+                break;
+            };
+            // Local clipping can invalidate only the oldest prefix, never justify
+            // skipping a failed middle. A byte mismatch contradicts provenance.
+            if left.as_bytes().get(end) != Some(&b' ')
+                || left.as_bytes().get(start..end) != Some(&self.arena[arena_end - len..arena_end])
+            {
+                return Err(());
+            }
+            let Some(old_left) = start.checked_sub(usize::from(r.left)) else {
+                break;
+            };
+            if left.get(old_left..start).is_none() {
+                break;
+            }
+            // With the documented append-only event premise these operands
+            // are byte-identical to the original call: same source, original
+            // bounds/prior, direction, immutable tables and disabled personal.
+            #[cfg(test)]
+            {
+                let (d, replayed) = burst_observe(
+                    &left[start..end],
+                    f.direction,
+                    &left[old_left..start],
+                    f32::from_bits(r.prior),
+                );
+                if replayed != BurstEvidence::Await(r.gain) || d.reason != "no_confident_correction"
+                {
+                    return Err(());
+                }
+            }
+            starts[i] = start;
+            first = i;
+            pos = start;
+            arena_end -= len;
+        }
+        if ev == BurstEvidence::None {
+            return Ok(None);
+        }
+        for i in first..n {
+            let old = &left[starts[i]..];
+            if let BurstEvidence::Await(g) = ev {
+                let sum = self.receipts[i..n]
+                    .iter()
+                    .map(|r| u32::from(r.gain))
+                    .sum::<u32>()
+                    + u32::from(g);
+                if !enough(8 * sum)
+                    || !old
+                        .split_terminator(' ')
+                        .chain(std::iter::once(f.token))
+                        .any(|t| t.chars().count() > 1)
+                    || !old.split_terminator(' ').any(|t| t != f.token)
+                {
+                    continue;
+                }
+            }
+            let mut replacement_span = String::new();
+            for ch in old.chars().chain(f.token.chars()) {
+                if ch == ' ' {
+                    replacement_span.push(ch);
+                } else {
+                    replacement_span.push(layout::map_char(ch, f.direction).ok_or(())?);
+                }
+            }
+            return Ok(Some(RetroPlan {
+                count: (n - i + 1) as u8,
+                old_span_chars: old.chars().count() + f.token.chars().count(),
+                replacement_span,
+                target_dir: f.direction,
+            }));
+        }
+        // A prior whose complete original view was lost can never reappear
+        // just because a later caller supplies a wider slice.
+        for _ in 0..first {
+            self.remove_first();
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn stamp(seq: u64, ms: u64) -> Stamp {
+        Stamp {
+            seq,
+            ms,
+            epoch: Epoch {
+                serial: 1,
+                root: 2,
+                input: 3,
+                layout: 0x409,
+                caps: 4,
+                field: 5,
+            },
+            policy: Policy::SyntheticEditableNoPersonal,
+        }
+    }
+    fn first() -> Window {
+        let mut w = Window::default();
+        w.event(
+            stamp(1, 1),
+            Event::Start {
+                byte: 0,
+                origin: Origin::LineStart,
+            },
+        );
+        w.event(
+            stamp(2, 2),
+            Event::Position {
+                before: 0,
+                bytes: 1,
+            },
+        );
+        w.boundary(
+            stamp(3, 3),
+            Frame {
+                snapshot: "z ",
+                token: "z",
+                byte_base: 0,
+                direction: Direction::ToRu,
+                prior: 0.,
+            },
+            |t| assert!(t.preview().is_none()),
+        )
+        .unwrap();
+        assert_eq!(w.state[1], 1);
+        w
+    }
+    fn scrubbed(w: &Window) {
+        assert_eq!(w.state, [0; 8]);
+        assert_eq!(w.arena, [0; 32]);
+        assert!(w
+            .receipts
+            .iter()
+            .all(|r| r.prior == 0 && r.left == 0 && r.len == 0 && r.gain == 0));
+    }
+    #[test]
+    fn all_barriers_and_identity() {
+        use Invalidation::*;
+        for why in [
+            Left,
+            Right,
+            Up,
+            Down,
+            Home,
+            End,
+            PageUp,
+            PageDown,
+            Delete,
+            Enter,
+            Tab,
+            Escape,
+            BackspaceWithin,
+            BackspaceAcross,
+            Control,
+            Alt,
+            Win,
+            MouseMove,
+            MouseButton,
+            MouseWheel,
+            Focus,
+            Layout,
+            Caps,
+            Selection,
+            Caret,
+            Line,
+            Paste,
+            ForeignInjection,
+            OwnInjection,
+            Ime,
+            DeadKey,
+            Touch,
+            AutoFill,
+            AutoCorrect,
+            Programmatic,
+            Undo,
+            Redo,
+            Pause,
+            Disabled,
+            Unknown,
+        ] {
+            let mut w = first();
+            w.event(stamp(4, 4), Event::Invalidate(why));
+            scrubbed(&w);
+            w.event(
+                stamp(5, 5),
+                Event::Position {
+                    before: 2,
+                    bytes: 1,
+                },
+            );
+            scrubbed(&w);
+            w.event(
+                stamp(6, 6),
+                Event::Start {
+                    byte: 2,
+                    origin: Origin::AfterPhysicalSpace,
+                },
+            );
+            assert_eq!(w.state[0], TYPING);
+        }
+        for field in 0..10 {
+            let mut w = first();
+            let mut s = stamp(4, 4);
+            match field {
+                0 => s.epoch.serial += 1,
+                1 => s.epoch.root += 1,
+                2 => s.epoch.input += 1,
+                3 => s.epoch.layout = 0x419,
+                4 => s.epoch.caps += 1,
+                5 => s.epoch.field += 1,
+                6 => s.policy = Policy::Protected,
+                7 => s.policy = Policy::Unknown,
+                8 => s.policy = Policy::Personalized,
+                _ => s.epoch.layout = 0,
+            }
+            w.event(s, Event::Tick);
+            scrubbed(&w);
+            w.event(stamp(5, 5), Event::Tick);
+            scrubbed(&w);
+        }
+    }
+    #[test]
+    fn time_sequence_geometry() {
+        for (delay, clear) in [(1499, false), (1500, false), (1501, true)] {
+            let mut w = first();
+            w.event(stamp(4, 703), Event::Tick);
+            w.event(stamp(5, 3 + delay), Event::Tick);
+            assert_eq!(w.state[1] == 0, clear);
+        }
+        for s in [
+            stamp(3, 4),
+            stamp(2, 4),
+            stamp(5, 4),
+            stamp(u64::MAX, 4),
+            stamp(4, 2),
+            stamp(4, u64::MAX),
+        ] {
+            let mut w = first();
+            w.event(s, Event::Tick);
+            scrubbed(&w);
+            assert!(w.seq >= 3 && w.ms >= 3);
+        }
+        let mut w = first();
+        w.event(stamp(4, 100), Event::Tick);
+        w.event(stamp(5, 80), Event::Tick);
+        scrubbed(&w);
+        for (byte, origin) in [
+            (3, Origin::AfterPhysicalSpace),
+            (2, Origin::LineStart),
+            (2, Origin::Unknown),
+        ] {
+            let mut w = first();
+            w.event(stamp(4, 4), Event::Start { byte, origin });
+            scrubbed(&w);
+        }
+    }
+    fn seed_two() -> Window {
+        let mut w = first();
+        w.event(
+            stamp(4, 4),
+            Event::Start {
+                byte: 2,
+                origin: Origin::AfterPhysicalSpace,
+            },
+        );
+        w.event(
+            stamp(5, 5),
+            Event::Position {
+                before: 2,
+                bytes: 1,
+            },
+        );
+        w.event(
+            stamp(6, 6),
+            Event::Position {
+                before: 3,
+                bytes: 1,
+            },
+        );
+        w
+    }
+    #[test]
+    fn authentic_replay_clipping_and_nonreissuance() {
+        for (view, base, allowed) in [
+            ("z yt ", 0, true),
+            (" yt ", 1, false),
+            ("yt ", 2, false),
+            ("x yt ", 0, false),
+            ("z  yt ", 0, false),
+            ("z\tyt ", 0, false),
+            ("z yt\u{a0}", 0, false),
+        ] {
+            let mut w = seed_two();
+            let f = || Frame {
+                snapshot: view,
+                byte_base: base,
+                token: "yt",
+                direction: Direction::ToRu,
+                prior: 0.,
+            };
+            let r = w.boundary(stamp(7, 7), f(), |t| t.preview().is_some());
+            assert_eq!(r == Some(true), allowed, "{view}");
+            assert!(w.boundary(stamp(7, 7), f(), |_| ()).is_none());
+        }
+        let mut w = seed_two();
+        let f = Frame {
+            snapshot: "z yt ",
+            byte_base: 0,
+            token: "yt",
+            direction: Direction::ToRu,
+            prior: 0.,
+        };
+        w.boundary(stamp(7, 7), f, |tx| {
+            assert!(tx.preview().is_some());
+            // Dropping the uncommitted transaction issues no edit.
+        })
+        .unwrap();
+        scrubbed(&w);
+    }
+    #[test]
+    fn wider_later_view_must_not_resurrect_clipped_member() {
+        let mut w = first();
+        w.event(
+            stamp(4, 4),
+            Event::Start {
+                byte: 2,
+                origin: Origin::AfterPhysicalSpace,
+            },
+        );
+        w.event(
+            stamp(5, 5),
+            Event::Position {
+                before: 2,
+                bytes: 1,
+            },
+        );
+        w.boundary(
+            stamp(6, 6),
+            Frame {
+                snapshot: "b ",
+                byte_base: 2,
+                token: "b",
+                direction: Direction::ToRu,
+                prior: 0.,
+            },
+            |tx| assert!(tx.preview().is_none()),
+        )
+        .unwrap();
+        w.event(
+            stamp(7, 7),
+            Event::Start {
+                byte: 4,
+                origin: Origin::AfterPhysicalSpace,
+            },
+        );
+        w.event(
+            stamp(8, 8),
+            Event::Position {
+                before: 4,
+                bytes: 1,
+            },
+        );
+        w.event(
+            stamp(9, 9),
+            Event::Position {
+                before: 5,
+                bytes: 1,
+            },
+        );
+        let n = w.boundary(
+            stamp(10, 10),
+            Frame {
+                snapshot: "z b ns ",
+                byte_base: 0,
+                token: "ns",
+                direction: Direction::ToRu,
+                prior: 0.,
+            },
+            |tx| tx.preview().unwrap().count,
+        );
+        assert_eq!(n, Some(2));
+    }
+
+    #[test]
+    fn retained_arena_units_and_no_surviving_gap() {
+        assert!(!enough(764));
+        assert!(enough(765));
+        assert!(enough(766));
+        assert!(!enough(8 * 95));
+        assert!(enough(8 * 96));
+        let mut w = Window::default();
+        for n in [31, 32, 33] {
+            w.remember("", &"a".repeat(n), 0., 1);
+            assert_eq!(w.state[2] as usize, if n <= 32 { n } else { 0 });
+        }
+        w.remember("", "яя", 0., 1);
+        assert_eq!(w.state[2], 4);
+        w.remember("", "b", 0., 1);
+        w.remember("", "cd", 0., 1);
+        assert_eq!(&w.arena[..3], b"bcd");
+        w.remember("", "x", 0., 1);
+        assert_eq!(&w.arena[..3], b"cdx");
+        w.remember(&" ".repeat(65536), "x", 0., 1);
+        scrubbed(&w);
+        let sample = "a е\u{301} 🙂";
+        assert_eq!(
+            (
+                sample.chars().count(),
+                sample.len(),
+                sample.encode_utf16().count()
+            ),
+            (6, 11, 7)
+        );
+    }
+}

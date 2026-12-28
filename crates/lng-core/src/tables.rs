@@ -53,6 +53,11 @@ impl Lexicon {
 
     /// Returns the quantized log10 word probability, if this exact word is known.
     pub fn lookup(&self, word: &str) -> Option<f64> {
+        self.quantized(word)
+            .map(|q| LEX_LOGP_MIN + f64::from(q) * LEX_LOGP_SPAN / 255.0)
+    }
+
+    pub(crate) fn quantized(&self, word: &str) -> Option<u8> {
         if word.is_empty() || self.count == 0 {
             return None;
         }
@@ -69,7 +74,7 @@ impl Lexicon {
                 hi = mid;
             } else {
                 let q = self.data[base + self.count * 8 + mid];
-                return Some(LEX_LOGP_MIN + f64::from(q) * LEX_LOGP_SPAN / 255.0);
+                return Some(q);
             }
         }
         None

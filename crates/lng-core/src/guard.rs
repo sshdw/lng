@@ -1029,7 +1029,7 @@ fn has_command_identifier_before(line: &str, dir: Direction) -> bool {
     false
 }
 
-fn known_cli_program(program: &str) -> bool {
+pub(crate) fn known_cli_program(program: &str) -> bool {
     const CLI_PROGRAMS: &[&str] = &[
         "apt",
         "awk",

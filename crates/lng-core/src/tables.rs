@@ -3,6 +3,9 @@
 //! probabilities. Character tables hold quantized smoothed trigram
 //! conditional log10 probabilities with shared start/end sentinels.
 
+#[path = "roles.rs"]
+pub(crate) mod roles;
+
 pub const EN_ALPHA: &str = "abcdefghijklmnopqrstuvwxyz";
 pub const RU_ALPHA: &str = "абвгдежзийклмнопрстуфхцчшщъыьэюяё";
 pub const LEX_LOGP_MIN: f64 = -8.0;

@@ -47,12 +47,12 @@ rus.bin for baseline evaluation and rollback reference; legacy tracked copies
 of the tables and profiles remain under src/correction/. The v9/v10 engine is an
 independent implementation; its research notes are in docs/research/.
 
-Experimental WP1+ four-table candidate (local only; not cleared for redistribution)
+Experimental WP1+ R2 tables and role sidecars (local only; not cleared for redistribution)
 ----------------------------------------------------------------------------------
-The current en.lex, ru.lex, en.tri and ru.tri under crates/lng-core/src/data are
+The current en.lex, ru.lex, en.tri, ru.tri, en.roles and ru.roles under crates/lng-core/src/data are
 new frequency and character models derived from the following independently selected data.
 The older v9/v10 sections below describe historical artifacts, NOT the source mix or split
-for these four files. The v8.1 eng.bin and rus.bin profiles are unchanged.
+for these six files. The v8.1 eng.bin and rus.bin profiles are unchanged.
 
 Tatoeba Association and the contributing authors of the individual sentences,
 https://tatoeba.org/ . English and Russian ordinary sentence exports dated 2026-12-26:
@@ -91,6 +91,10 @@ A word qualifies with two additional BY documents or three shared-family Tatoeba
 or with three CV prompts / three OASST trees in one family, or via authorized curation.
 Preselection counts, ranks, bidirectional physical-layout pruning and clamped quantization
 produce the lexicons. Only empirical letter-only tokens inform the character trigrams.
+R2 filters entire OA messages with structural programming or markup signatures before counting.
+The same sources and unchanged Tatoeba credit inventories apply to both role sidecars.
+Sidecars retain sparse denied scores/reasons, role flags, and exact short spelling witnesses
+for qualifying reversible pairs; they do not contain source sentences or extra training sources.
 Table sizes and SHA-256 are in crates/lng-core/src/data/build_stats.txt.
 
 SCOWL 2020.12.07 bundled upstream Copyright (verbatim)

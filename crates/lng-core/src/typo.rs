@@ -298,7 +298,9 @@ impl HitPool {
         {
             return None;
         }
-        Some(found[0].clone())
+        // A protected competitor still participates in ambiguity checks: never
+        // promote the runner-up merely by deleting a forbidden winner.
+        (!crate::tables::roles::forbidden_word(&found[0].word)).then(|| found[0].clone())
     }
 }
 

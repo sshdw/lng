@@ -463,6 +463,7 @@ impl Window {
                     return Err(());
                 }
             }
+            if !licensed(&left[start..end], f.direction, BurstEvidence::Await(r.gain)) { return Err(()); }
             starts[i] = start;
             first = i;
             pos = start;
@@ -471,6 +472,8 @@ impl Window {
         if ev == BurstEvidence::None {
             return Ok(None);
         }
+        if matches!(ev,BurstEvidence::Await(0)) {return Ok(None);}
+        if !licensed(f.token,f.direction,ev) {return Err(());}
         for i in first..n {
             let old = &left[starts[i]..];
             if let BurstEvidence::Await(g) = ev {
@@ -510,6 +513,55 @@ impl Window {
             self.remove_first();
         }
         Ok(None)
+    }
+}
+
+// Revalidate immutable lexical roles against actual verified bytes, without allocation.
+// Capture certified the original guard/context. Epoch, timing and exact arena equality
+// above, plus immutable tables/grammar, bind that receipt to this same physical span.
+fn licensed(raw: &str, dir: crate::Direction, ev: BurstEvidence) -> bool {
+    use crate::tables::roles;
+    let mut buf = [0u8; 128];
+    let mut used = 0;
+    for c in raw.chars() {
+        let Some(ch) = layout::map_char(c, dir) else {
+            return false;
+        };
+        let end = used + ch.len_utf8();
+        if end > buf.len() {
+            return false;
+        }
+        ch.encode_utf8(&mut buf[used..end]);
+        used = end;
+    }
+    let Ok(alt) = std::str::from_utf8(&buf[..used]) else {
+        return false;
+    };
+    if ev == BurstEvidence::Await(0) {
+        return dir == crate::Direction::ToRu
+            && matches!(
+                (raw, alt),
+                ("d", "в")
+                    | ("r", "к")
+                    | ("c", "с")
+                    | ("e", "у")
+                    | ("f", "а")
+                    | ("b", "и")
+                    | ("j", "о")
+                    | ("z", "я")
+            );
+    }
+    let Some(t) = roles::evidence(dir.target(), alt) else {
+        return false;
+    };
+    if t.denied != 0 || !t.empirical {
+        return false;
+    }
+    match ev {
+        BurstEvidence::Anchor => true,
+        BurstEvidence::Await(g) => roles::evidence(dir.source(), raw)
+            .is_some_and(|s| s.empirical && t.q.checked_sub(s.q) == Some(g)),
+        BurstEvidence::None => false,
     }
 }
 

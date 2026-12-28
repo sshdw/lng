@@ -379,14 +379,6 @@ pub(crate) fn current_evidence_support(info: &ContextInfo, dir: Direction) -> f6
     }
 }
 
-fn is_valid_russian_single_letter(word: &str) -> bool {
-    matches!(word, "в" | "к" | "с" | "у" | "и" | "а" | "о" | "я")
-}
-
-fn is_valid_russian_single_letter_source(raw: &str) -> bool {
-    matches!(raw, "d" | "r" | "c" | "e" | "f" | "b" | "j" | "z")
-}
-
 impl Direction {
     pub fn source(self) -> Lang {
         match self {
@@ -465,17 +457,12 @@ fn margin_bucket(margin: f64) -> i64 {
 }
 
 fn has_long_run(word: &str) -> bool {
-    let chars: Vec<char> = word.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let mut j = i + 1;
-        while j < chars.len() && chars[j] == chars[i] {
-            j += 1;
-        }
-        if j - i >= 3 {
-            return true;
-        }
-        i = j;
+    let mut last = None;
+    let mut run = 0;
+    for c in word.chars() {
+        run = if last == Some(c) { run + 1 } else { 1 };
+        if run >= 3 { return true; }
+        last = Some(c);
     }
     false
 }
@@ -832,6 +819,251 @@ fn personalize_typo(
     Some(typo)
 }
 
+use crate::tables::roles;
+
+// A closed, physical grammar. Neither score::analyze nor the lexicon sees these as words.
+fn grammar_pair(m: &Mapping, dir: Direction) -> bool {
+    if m.len != 1 || m.punct_keys {
+        return false;
+    }
+    match dir {
+        Direction::ToEn => {
+            m.suffix.is_empty()
+                && matches!((m.raw.as_str(), m.alt.as_str()), ("ф", "a") | ("ш", "i"))
+        }
+        Direction::ToRu => matches!(
+            (m.raw.as_str(), m.alt.as_str()),
+            ("d", "в")
+                | ("r", "к")
+                | ("c", "с")
+                | ("e", "у")
+                | ("f", "а")
+                | ("b", "и")
+                | ("j", "о")
+                | ("z", "я")
+        ),
+    }
+}
+
+fn adjacent_equal(s: &str) -> bool {
+    s.chars().zip(s.chars().skip(1)).any(|(a, b)| a == b)
+}
+
+fn denied_base(lang: Lang, w: &str) -> bool {
+    if roles::denied(lang, w) {
+        return true;
+    }
+    if adjacent_equal(w) {
+        for run in [3, 2] {
+            let s = score::collapse_runs(w, run);
+            if s != w && roles::denied(lang, &s) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// A non-lexical long-run layout may proceed only when one excess physical keystroke
+// inside a repeated run has an exact ordinary base. Never emit that canonical base.
+fn single_excess(lang: Lang, word: &str) -> bool {
+    let mut found = false;
+    let mut run = 0;
+    let mut prev = None;
+    for (i, c) in word.char_indices() {
+        run = if prev == Some(c) { run + 1 } else { 1 };
+        prev = Some(c);
+        if run == 3 {
+            let mut s = String::from(&word[..i]);
+            s.push_str(&word[i + c.len_utf8()..]);
+            if roles::denied(lang, &s) || roles::forbidden_word(&s) {
+                return false;
+            }
+            if tables::lexicon(lang).lookup(&s).is_some() {
+                if found {
+                    return false;
+                }
+                found = true;
+            }
+        }
+    }
+    found
+}
+
+fn grammar_decide(
+    m: &Mapping,
+    dir: Direction,
+    info: &ContextInfo,
+    prior: f32,
+    personal: PersonalMode<'_>,
+    trace: &mut PersonalTrace,
+    observation: Option<&mut BurstEvidence>,
+    margin: f64,
+) -> Option<Accepted> {
+    if !grammar_pair(m, dir) || refinement_context_blocked(info) || !prior.is_finite() {
+        return None;
+    }
+    let cur = current_evidence_support(info, dir);
+    let support = effective_support(info, prior, dir);
+    if !(cur.is_finite() && support.is_finite()) {
+        return None;
+    }
+    let allowed = match dir {
+        Direction::ToRu => {
+            info.current_words && cur >= COLLISION_TARGET_CTX
+                || !info.current_words && info.confidence >= 0.2 && info.bias >= 0.35
+        }
+        Direction::ToEn => {
+            cur >= -0.55
+                && (info.current_words
+                    || info.confidence < 0.25
+                    || f64::from(info.bias) * dir.sign() * 0.82 >= -0.2)
+        }
+    };
+    if !allowed {
+        if dir == Direction::ToRu
+            && cur >= 0.0
+            && support >= 0.0
+            && (info.current_words
+                || info.confidence <= 0.0001
+                || f64::from(info.bias) * dir.sign() >= 0.0)
+            && m.case == layout::CaseMode::Lower
+            && m.suffix.is_empty()
+            && personal.is_disabled()
+        {
+            if let Some(out) = observation {
+                *out = BurstEvidence::Await(0);
+            }
+        }
+        return None;
+    }
+    let delta = personal_candidate_delta(personal, m);
+    if delta < 0.0 && margin + delta < PERSONAL_KEEP_MIN_MARGIN {
+        trace.suppress(delta);
+        return None;
+    }
+    Some(accepted(
+        m.cased_alt.clone() + &m.suffix,
+        (
+            4,
+            1,
+            0,
+            -(m.suffix.chars().count() as i64),
+            margin_bucket(margin),
+        ),
+        "layout_grammar",
+        dir,
+        1,
+        info,
+        support,
+        cur,
+        margin,
+        false,
+        0.0,
+    ))
+}
+
+// Numeric evidence can issue a pending receipt, never an edit by itself. For a denied
+// operand only a separate, current-sentence exact-pair permission can return a literal.
+#[allow(clippy::too_many_arguments)]
+fn collision_roles(
+    m: &Mapping,
+    dir: Direction,
+    info: &ContextInfo,
+    prior: f32,
+    personal: PersonalMode<'_>,
+    observation: Option<&mut BurstEvidence>,
+) -> Option<Accepted> {
+    if m.case != layout::CaseMode::Lower
+        || m.punct_keys
+        || !m.suffix.is_empty()
+        || m.len < 2
+        || !personal.is_disabled()
+        || refinement_context_blocked(info)
+        || !prior.is_finite()
+        || !m.raw.chars().all(char::is_alphabetic)
+        || !m.alt.chars().all(char::is_alphabetic)
+        || translit_blocked(m, dir)
+        || roles::forbidden_word(&m.raw)
+        || roles::forbidden_word(&m.alt)
+        || roles::command(&m.raw)
+        || roles::command(&m.alt)
+        || guard::looks_like_technical_abbreviation(&m.raw)
+        || guard::looks_like_technical_abbreviation(&m.alt)
+    {
+        return None;
+    }
+    let source = roles::evidence(dir.source(), &m.raw)?;
+    let target = roles::evidence(dir.target(), &m.alt)?;
+    if !source.empirical || !target.empirical || target.denied & !6 != 0 || source.denied & !6 != 0
+    {
+        return None;
+    }
+    let s = source.logp();
+    let t = target.logp();
+    let margin = t - s;
+    let cur = current_evidence_support(info, dir);
+    let support = effective_support(info, prior, dir);
+    if !(cur.is_finite() && support.is_finite()) {
+        return None;
+    }
+    if m.len == 2
+        && (!valid_word_initial(dir.target(), &m.alt)
+            || t < SHORT_TARGET_MIN_SCORE
+            || s >= COMMON_KNOWN_SOURCE_FLOOR
+                && t < COMMON_SOURCE_TARGET_FLOOR
+                && t < s
+                && !info.casual_address_cue)
+    {
+        return None;
+    }
+    if info.current_words
+        && info.current_confidence >= COLLISION_STRONG_MIN_CONFIDENCE
+        && cur >= COLLISION_STRONG_TARGET_CTX
+    {
+        roles::paired(dir.source(), &m.raw, dir.target(), &m.alt)?;
+        return Some(accepted(
+            m.cased_alt.clone(),
+            (4, 1, (t * 100.0) as i64, 0, margin_bucket(margin)),
+            "layout_context_collision",
+            dir,
+            m.len,
+            info,
+            support,
+            cur,
+            margin,
+            false,
+            0.0,
+        ));
+    }
+    // No denied destination may be retro-released merely from a right-hand score;
+    // only ordinary empirical T participates here. The terminal must independently qualify.
+    if target.denied != 0
+        || support < 0.0
+        || cur < 0.0
+        || margin <= 0.0
+        || (!info.current_words
+            && info.confidence > 0.0001
+            && f64::from(info.bias) * dir.sign() < 0.0)
+        || dir == Direction::ToEn
+            && (m.len <= 3 && s >= COLLISION_COMMON_SOURCE_SCORE || m.len <= 2 && t < -4.5)
+        || support >= COLLISION_TARGET_CTX
+            && (info.current_words
+                || info.confidence > 0.0001
+                || m.len != 2
+                || margin.abs() <= COLLISION_PRIOR_ONLY_MAX_FREQ_GAP
+                    && t <= COMMON_SOURCE_TARGET_FLOOR)
+    {
+        return None;
+    }
+    if let Some(out) = observation {
+        if let Some(g) = target.q.checked_sub(source.q).filter(|&g| g > 0) {
+            *out = BurstEvidence::Await(g);
+        }
+    }
+    None
+}
+
 fn refinement_context_blocked(info: &ContextInfo) -> bool {
     info.technical_domain_cue
         || info.sentence_technical_cue
@@ -858,6 +1090,19 @@ fn evaluate(
     let support = effective_support(info, session_prior, dir);
     let current_support = current_evidence_support(info, dir);
     let margin = alt.score - raw.score;
+    if n == 1 {
+        return grammar_decide(m,dir,info,session_prior,personal,trace,observation,margin);
+    }
+    if roles::forbidden_word(&m.alt) {return None;}
+    let source_denied = denied_base(dir.source(), &m.raw)
+        || m.punct_keys && m.raw.strip_suffix(['.',',']).is_some_and(|s| denied_base(dir.source(),s));
+    if source_denied || denied_base(dir.target(), &m.alt) {
+        return collision_roles(m,dir,info,session_prior,personal,observation);
+    }
+    if !alt.known && n <= 4 && (roles::evidence(dir.source(),&m.raw).is_some_and(|s|s.top)
+        || roles::command(&m.raw)) {return None;}
+    if has_long_run(&m.alt) && (!alt.known && !single_excess(dir.target(), &m.alt)
+        || raw.known || single_excess(dir.source(), &m.raw)) {return None;}
     let observable = || {
         observation.is_some()
             && personal.is_disabled()
@@ -877,6 +1122,7 @@ fn evaluate(
             && m.raw.chars().all(char::is_alphabetic)
             && m.alt.chars().all(char::is_alphabetic)
             && alt.exact
+            && roles::evidence(dir.target(), &m.alt).is_some_and(|s|s.empirical && s.denied==0)
             && !alt.unscorable
             && !raw.unscorable
             && !raw.normalized
@@ -970,7 +1216,9 @@ fn evaluate(
     // validation and single-letter/all-caps rules so typo targets with
     // punctuation-key letters and uppercase typos can preserve case while
     // all-caps acronym protections still apply otherwise.
-    let typo_candidate = maybe_typo(pool, m, dir, &raw, &alt, info, support, current_support);
+    let typo_candidate = if refinement_context_blocked(info) {None} else {
+        maybe_typo(pool, m, dir, &raw, &alt, info, support, current_support)
+    };
 
     if m.punct_keys && m.len <= 2 && alt.known {
         let min_score = if strong_current_target && alt.exact {
@@ -1000,44 +1248,6 @@ fn evaluate(
             }
         } else if !punct_key_unknown_allowed(m, dir, &raw, raw_steps, &alt) {
             return None;
-        }
-    }
-
-    // Single-character ToEn is ambiguous for valid Russian words (я, в, к, с,
-    // у, и, а, о); only the non-word Russian letters ф/Ф and ш/Ш may map to
-    // the frequent English one-letter words a/A and i/I. Trailing punctuation
-    // forms such as "Ф." are protected.
-    let single_toen_word_letter = dir == Direction::ToEn
-        && n == 1
-        && m.suffix.is_empty()
-        && matches!(m.raw.as_str(), "ф" | "ш")
-        && matches!(m.alt.as_str(), "a" | "i");
-    if dir == Direction::ToEn && n == 1 {
-        if !single_toen_word_letter || current_support < -0.55 {
-            return None;
-        }
-    }
-
-    // Single-character ToRu from the eight Latin letter keys d/r/c/e/f/b/j/z
-    // to the eight Russian one-letter words requires positive Russian
-    // evidence from the current sentence or current context (never neutral,
-    // empty, English, or prior-only).
-    let single_toru_word_letter = dir == Direction::ToRu
-        && n == 1
-        && !m.punct_keys
-        && is_valid_russian_single_letter_source(&m.raw)
-        && is_valid_russian_single_letter(&m.alt);
-    if dir == Direction::ToRu && n == 1 {
-        if !single_toru_word_letter {
-            return None;
-        }
-        let current_ru = info.current_words && current_support >= COLLISION_TARGET_CTX;
-        let prev_ru = !info.current_words && info.confidence >= 0.2 && info.bias >= 0.35;
-        if !(current_ru || prev_ru) {
-            if !observable() || !raw.exact || margin <= 0.0 {
-                return None;
-            }
-            waiting = true;
         }
     }
 
@@ -1104,7 +1314,7 @@ fn evaluate(
             // otherwise require directional language support (current sentence
             // or reduced previous-sentence/session evidence supporting the
             // target language, never English/Russian contradiction).
-            if !single_toen_word_letter && !single_toru_word_letter {
+            {
                 // A valid known common source word is not flipped to a rarer
                 // target without an explicit casual/social address cue.
                 if n == 2
@@ -1378,7 +1588,7 @@ fn evaluate(
             if typo_candidate.is_none() {
                 if let (Some(out), Some(source), Some(target)) = (
                     observation,
-                    tables::lexicon(dir.source()).quantized(&m.raw),
+                    roles::evidence(dir.source(), &m.raw).filter(|s|s.empirical).map(|s|s.q),
                     tables::lexicon(dir.target()).quantized(&m.alt),
                 ) {
                     if let Some(g) = target.checked_sub(source).filter(|&g| g > 0) {
@@ -1629,6 +1839,7 @@ fn best_mapped(
     // Only the winning literal is eligible; the original search remains
     // first, including its historical neutral-context successes.
     if literal.features.typo_corrected
+        || matches!(literal.reason,"layout_grammar"|"layout_context_collision")
         || m.case != layout::CaseMode::Lower
         || m.len < 5
         || m.suffix.chars().count() > 1
@@ -1682,7 +1893,7 @@ fn best_mapped(
             } {
                 let mut whole = m.alt.clone();
                 whole.push(key);
-                if tables::lexicon(dir.target()).lookup(&whole).is_some() {
+                if tables::lexicon(dir.target()).lookup(&whole).is_some() || denied_base(dir.target(), &whole) {
                     return None;
                 }
             }
@@ -1868,6 +2079,9 @@ fn decide_parts_observed(
             return keep("guard_quoted_literal", true, base_features);
         }
     }
+    let soft=refinement_context_blocked(info);
+    let personal=if soft {PersonalMode::Disabled} else {personal};
+    let observation=if soft {None} else {observation};
     let tech_cue = info.technical_domain_cue;
     let mut trace = PersonalTrace::default();
     match best_mapped(
@@ -3525,5 +3739,94 @@ mod tests {
             correction_context("Не", Direction::ToEn, "Hello. ", 0.0),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod role_permission_tests {
+    use super::*;
+    #[test]
+    fn finite_grammar_and_neutral_receipts_are_not_lexicon_entries() {
+        for (lang, dir, letters) in [
+            (Lang::En, Direction::ToRu, "abcdefghijklmnopqrstuvwxyz"),
+            (Lang::Ru, Direction::ToEn, tables::RU_ALPHA),
+        ] {
+            for c in letters.chars() {
+                let raw = c.to_string();
+                let Some(m) = layout::map_core(&raw, dir) else {
+                    continue;
+                };
+                let allowed = match dir {
+                    Direction::ToRu => "drcefbjz".contains(c),
+                    Direction::ToEn => "фш".contains(c),
+                };
+                assert_eq!(grammar_pair(&m, dir), allowed);
+                assert!(tables::lexicon(lang).lookup(&raw).is_none());
+                let (d, ev) = burst_observe(&raw, dir, "", 0.0);
+                assert!(ev != BurstEvidence::Anchor);
+                if let BurstEvidence::Await(g) = ev {
+                    assert_eq!(g, 0);
+                    assert!(allowed);
+                    assert_eq!(d.action, Action::Keep);
+                }
+                if !allowed {
+                    assert_eq!(d.action, Action::Keep);
+                }
+            }
+        }
+    }
+    #[test]
+    fn soft_context_no_callback_before_or_after_literal_ranking() {
+        let mut info = context::prepare_context("We should write this down ").info;
+        info.technical_domain_cue = true;
+        for token in ["ырщкт", "ырщкт!", "ф", "ыееещф", "сщккусе"] {
+            for prior in [-1., 0., 1.] {
+                let never =
+                    |_: &str| -> Option<f64> { panic!("soft context queried personal target") };
+                let a = decide_parts(
+                    token,
+                    Direction::ToEn,
+                    None,
+                    &info,
+                    prior,
+                    Trigger::Boundary,
+                    PersonalMode::Bias(&never),
+                );
+                let b = decide_parts(
+                    token,
+                    Direction::ToEn,
+                    None,
+                    &info,
+                    prior,
+                    Trigger::Boundary,
+                    PersonalMode::Disabled,
+                );
+                assert_eq!(
+                    (a.action, a.output, a.reason),
+                    (b.action, b.output, b.reason)
+                );
+                assert!(!a.features.typo_corrected);
+            }
+        }
+    }
+    #[test]
+    fn hard_command_never_issues_receipt_or_calls_personal() {
+        let mut info = context::prepare_context("These words belong here ").info;
+        info.command_argument = true;
+        let mut receipt = BurstEvidence::None;
+        let never = |_: &str| -> Option<f64> { panic!("hard context queried personal preference") };
+        let d = decide_parts_observed(
+            "z",
+            Direction::ToRu,
+            None,
+            &info,
+            0.0,
+            Trigger::Boundary,
+            PersonalMode::Bias(&never),
+            Some(&mut receipt),
+        );
+        assert_eq!(d.action, Action::Keep);
+        assert_eq!(d.output, "z");
+        assert!(receipt == BurstEvidence::None);
     }
 }

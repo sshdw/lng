@@ -4,6 +4,7 @@
 //! benchmarked on any platform. The Windows binary in the parent package adds
 //! keyboard-layout discovery, UI Automation and replacement.
 
+pub mod boundary;
 pub mod context;
 pub mod decision;
 pub mod engine;

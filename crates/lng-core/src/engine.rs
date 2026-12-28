@@ -1121,10 +1121,7 @@ fn evaluate(
             || !alt.exact
             || !roles::evidence(dir.target(), &m.alt).is_some_and(|e| e.empirical && e.denied == 0)
             || refinement_context_blocked(info)
-            || !session_prior.is_finite()
-            || !support.is_finite()
             || !current_support.is_finite()
-            || support < 0.0
             || current_support < 0.0
             || (info.current_words
                 && (info.current_confidence < COLLISION_STRONG_MIN_CONFIDENCE
@@ -1138,7 +1135,16 @@ fn evaluate(
     // physical destination must stand without preference, typo or retro evidence.
     let support = if shared_target {
         // Session history may veto, but cannot supply missing proof for this permission.
-        support.min(effective_support(info, 0.0, dir))
+        let independent = effective_support(info, 0.0, dir);
+        if !session_prior.is_finite()
+            || !support.is_finite()
+            || !independent.is_finite()
+            || support < 0.0
+            || independent < 0.0
+        {
+            return None;
+        }
+        support.min(independent)
     } else {
         support
     };
@@ -4040,6 +4046,68 @@ mod r3_technical_tests {
                 let (d, ev) = burst_observe(&src, Direction::ToEn, ctx, 0.);
                 assert_ne!(d.output, word);
                 assert!(ev == BurstEvidence::None);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod r4_prior_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_nonshared_uses_its_actual_prior() {
+        // Physical English output is not a shared RU/KZ destination. Its
+        // documented support feature must still respond to the actual prior.
+        let raw = layout::map_string("paint", Direction::ToRu).unwrap();
+        let left = "They chose the ";
+        let p = context::prepare_context(left);
+        let mut support = Vec::new();
+        for prior in [-1., 0., 1.] {
+            let (d, _) = burst_observe(&raw, Direction::ToEn, left, prior);
+            assert_eq!(d.output, "paint");
+            assert_eq!(
+                d.features.support,
+                effective_support(&p.info, prior, Direction::ToEn) as f32
+            );
+            support.push(d.features.support);
+        }
+        assert!(support[0] > support[1] && support[1] > support[2]);
+    }
+
+    #[test]
+    fn shared_prior_veto_is_monotone_on_authored_spellings() {
+        for (raw, expected) in [("vfibyf", "машина"), ("fkvf", "алма")] {
+            for left in ["музей forest. ", "школа bridge. "] {
+                let info = context::prepare_context(left);
+                assert!(effective_support(&info.info, 0., Direction::ToRu) < 0.);
+                assert!(effective_support(&info.info, 1., Direction::ToRu) >= 0.);
+                for prior in [
+                    -1.0,
+                    0.,
+                    0.25,
+                    0.5,
+                    0.75,
+                    1.,
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                ] {
+                    let (d, r) = burst_observe(raw, Direction::ToRu, left, prior);
+                    assert_eq!((d.action, d.output.as_str()), (Action::Keep, raw));
+                    assert!(r == BurstEvidence::None);
+                }
+            }
+            for prior in [-1., 0., 1.] {
+                let (d, r) = burst_observe(raw, Direction::ToRu, "сегодня мы пишем слова ", prior);
+                assert_eq!(d.output, expected);
+                assert!(r == BurstEvidence::None);
+                let (d, _) = burst_observe(raw, Direction::ToRu, "These are normal words ", prior);
+                assert_eq!(d.output, raw);
+            }
+            for (prior, output) in [(-1., raw), (0., expected), (1., expected)] {
+                let (d, _) = burst_observe(raw, Direction::ToRu, "", prior);
+                assert_eq!(d.output, output);
             }
         }
     }

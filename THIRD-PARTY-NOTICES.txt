@@ -47,7 +47,7 @@ rus.bin for baseline evaluation and rollback reference; legacy tracked copies
 of the tables and profiles remain under src/correction/. The v9/v10 engine is an
 independent implementation; its research notes are in docs/research/.
 
-Experimental WP1+ R3 tables and role sidecars (local only; not cleared for redistribution)
+Experimental WP1+ R4 tables and role sidecars (local only; not cleared for redistribution)
 ----------------------------------------------------------------------------------
 The current en.lex, ru.lex, en.tri, ru.tri, en.roles and ru.roles under crates/lng-core/src/data are
 new frequency and character models derived from the following independently selected data.
@@ -73,11 +73,11 @@ This local candidate is not a public release; no endorsement implied.
 Mozilla Common Voice and its text contributors: only the en/ru sentence-collector.txt files at
 https://github.com/common-voice/common-voice/tree/b5b5967a2acfd6c7d206f24b635af395c6e6ff1e/server/data .
 Contributed prompts: CC0 1.0 Universal as cited above. No audio, speaker or account data.
-OpenAssistant contributors (Kopf et al.): original English/Russian reviewed human messages in
+Historical credit only (R1-R3): OpenAssistant contributors (Kopf et al.), English/Russian messages in
 the OASST2 train split, historical OASST1 train metadata used only for exclusions;
 https://huggingface.co/datasets/OpenAssistant/oasst1 and https://huggingface.co/datasets/OpenAssistant/oasst2 .
 Apache License, Version 2.0 (complete existing text below); https://www.apache.org/licenses/LICENSE-2.0 .
-Selected, deduplicated, filtered and converted to aggregate token/trigram statistics by LNG.
+OASST was used in earlier candidates, not in the current six payloads. Original local research inputs remain unchanged.
 SCOWL 2020.12.07: Kevin Atkinson and the credited upstream authors; publisher:
 https://wordlist.aspell.net/ . Only final English and American word lists through level 70;
 membership only, never token counts. Complete original bundled SCOWL notices follow.
@@ -88,10 +88,10 @@ Only Tatoeba residues 0..6 are admitted; every normalized text in 7,8,9 across b
 is excluded. Source-specific deduplication and global reserved checks occur before counting.
 No raw sentences, previous table scores, CC BY-SA or GPL vocabulary are embedded in these tables.
 A word qualifies with two additional BY documents or three shared-family Tatoeba documents,
-or with three CV prompts / three OASST trees in one family, or via authorized curation.
+or with three CV prompts, or via authorized curation (membership only).
 Preselection counts, ranks, bidirectional physical-layout pruning and clamped quantization
 produce the lexicons. Only empirical letter-only tokens inform the character trigrams.
-R3 excludes entire OA messages with recognized structural programming or markup signatures before ownership and counting.
+R4 excludes OASST as a whole source before ownership, lexical/trigram counting, ranking and role construction.
 The same sources and unchanged Tatoeba credit inventories apply to both role sidecars.
 Sidecars retain sparse denied scores/reasons, role flags, and exact short spelling witnesses
 for qualifying reversible pairs; they do not contain source sentences or extra training sources.

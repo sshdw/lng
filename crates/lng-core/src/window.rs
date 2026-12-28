@@ -637,6 +637,49 @@ mod tests {
             .iter()
             .all(|r| r.prior == 0 && r.left == 0 && r.len == 0 && r.gain == 0));
     }
+
+    #[test]
+    fn unproven_completion_spends_stamp_and_erases_live_window() {
+        use crate::boundary::BoundaryEvidence::*;
+        for evidence in [Partial, Unknown] {
+            let mut w = first();
+            let frame = || Frame {
+                byte_base: 0,
+                snapshot: "z b ",
+                token: "b",
+                direction: Direction::ToRu,
+                prior: 1.,
+            };
+            w.event(
+                stamp(4, 4),
+                Event::Start {
+                    byte: 2,
+                    origin: Origin::AfterPhysicalSpace,
+                },
+            );
+            w.event(
+                stamp(5, 5),
+                Event::Position {
+                    before: 2,
+                    bytes: 1,
+                },
+            );
+            assert_eq!(w.state[1], 1);
+            assert!(w
+                .boundary_checked(evidence, stamp(6, 6), frame(), |_| panic!(
+                    "unproven transaction"
+                ))
+                .is_none());
+            scrubbed(&w);
+            assert!(w
+                .boundary_checked(VerifiedCompleted, stamp(6, 6), frame(), |_| panic!(
+                    "reissued spent stamp"
+                ))
+                .is_none());
+            scrubbed(&w);
+        }
+    }
+
     #[test]
     fn all_barriers_and_identity() {
         use Invalidation::*;

@@ -1,9 +1,10 @@
-WP1+ R3 local experimental candidate; not approved for distribution.
-en: ordinary=143000; empirical_pre_guard=44413; pool=145380; denied=2380; canonical_pair_witnesses=71; empirical_token_count=11749443
-ru: ordinary=85652; empirical_pre_guard=82118; pool=85722; denied=70; canonical_pair_witnesses=71; empirical_token_count=4900898
-en.lex: 1287008 bytes; SHA-256 4076d6501743b9bcdadb51f4c6a4b8117fe77842db1160b1f338a5dc612d3192
-en.roles: 61202 bytes; SHA-256 8746746b4e223be79775612cb8224343e698d394a423912932d84e07157d9d2c
-en.tri: 19688 bytes; SHA-256 6528c8006f6b3ee4d03cc30134ef923c275a9adaeedf41931f0b9e4afc797986
-ru.lex: 770876 bytes; SHA-256 916f7278934856d9a742e721d5590ca2ba036a962f0ecaac373db526ae8d2dc7
-ru.roles: 23372 bytes; SHA-256 c81e3577aad655acd208bbf82043e8161cbddcd3f78f62185514d3953312f7ac
-ru.tri: 39309 bytes; SHA-256 e7c96d3057a13cc60510f608c10f2cfdd4cff355818000ad7263f074027e07b6
+WP1+ R4 local experimental candidate; not approved for distribution.
+Frequency sources: immutable credited Tatoeba prefix and original Common Voice prompts only. OASST excluded before ownership, TF/DF, ranks, trigrams and role construction. SCOWL/slang supply membership only.
+en: ordinary=143000; empirical_pre_guard=43783; pool=145211; denied=2211; canonical_pair_witnesses=64; empirical_token_count=10908013; oa_tf=0; oa_df_cells=0; oa_ownership=0
+ru: ordinary=85497; empirical_pre_guard=81936; pool=85558; denied=61; canonical_pair_witnesses=64; empirical_token_count=4809375; oa_tf=0; oa_df_cells=0; oa_ownership=0
+en.lex: 1287008 bytes; SHA-256 7004f271d067722b807b93a58bc1eb94aa7e511add2c45eab6d448228219e439
+en.roles: 59370 bytes; SHA-256 d722ca270fc17d818b0babfa424f3f6b5c858d2d3e543e35b1813a93ff84bf22
+en.tri: 19688 bytes; SHA-256 2907f54d6b6ec7839725105bf69472b17372e0d453c6656e0ca5383dc13d28b8
+ru.lex: 769481 bytes; SHA-256 7d981fa08b6f63e6b792b5ab6b6afe8ed316047beba8cca5a3fb7c3a44549e24
+ru.roles: 23126 bytes; SHA-256 ef9b373480f84a1f9225a293a22360d9b75143c5d4ac476b353e2b4c02e8ff6a
+ru.tri: 39309 bytes; SHA-256 b33186f23baaec4adc0e6bd1495f30a37347cf572bd10f58452e90a257862528

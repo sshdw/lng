@@ -1,2 +1,7 @@
-en: {'sentences': 1634714, 'tokens': 12624344, 'types': 74890, 'lex': 46076, 'corpus_lex': 45000, 'slang_added': 1076, 'tri_bytes': 19683, 'sha': '39080818f25ad6d79294348dc7e62ab37d385daab3d953579d7fd417f3dad7a9'}
-ru: {'sentences': 996485, 'tokens': 5697190, 'types': 147505, 'lex': 78658, 'corpus_lex': 75000, 'slang_added': 3658, 'tri_bytes': 39304, 'sha': '5a6412f0993c005b97022012a58f2bd5a9f70799c992c31f578630e5642af1cd'}
+WP1+ R1 local experimental candidate. Source leakage checks are independent of evaluation; this is not a release sign-off.
+en: selected=143000 lexicon entries; pre_guard=145395; post_guard=145282; tokens=11763086; selected_without_corpus_observations=82600
+ru: selected=85652 lexicon entries; pre_guard=85724; post_guard=85652; tokens=4901769; selected_without_corpus_observations=2910
+en.lex: 1287008 bytes; SHA-256 aba594012bfb536c374864617b199595e620a4116bc233587a52d630c29e21f7
+ru.lex: 770876 bytes; SHA-256 1de33c58c51aeb110eb5b1f9bbeaa32128c4b1db3c1e41da38da123436e5bd90
+en.tri: 19688 bytes; SHA-256 c9b4aa49b73e6f9ec71dccbb32c3c762d7bfcf08709b8498c04ed4b896f0c512
+ru.tri: 39309 bytes; SHA-256 decca39b4b4468de055d06a7e46d7581157e5b79ffd437589f582e6945612b0c

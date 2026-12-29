@@ -167,6 +167,7 @@ pub struct Actor {
     seq: u64,
     suspended: bool,
     ime: bool,
+    // Last snapshot is for diagnostics only while this latch is set.
     uncertain: bool,
     pub pending: Option<Id>,
     start: Option<usize>,
@@ -220,7 +221,11 @@ impl Actor {
     }
     pub fn invalidate(&mut self) {
         self.epoch += 1;
-        self.pending = None;
+        // Losing the dispatch is not evidence that the editor rejected it.
+        // A purely causal barrier (e.g. idle) otherwise preserves known geometry.
+        if self.pending.take().is_some() {
+            self.uncertain = true;
+        }
         self.start = None;
         self.anchor = Anchor::Unknown;
         self.fresh = None;
@@ -232,7 +237,7 @@ impl Actor {
         self.invalidate();
         self.rev += 1;
         self.view = v;
-        self.uncertain = false;
+        self.uncertain = false; // authoritative replacement, even with identical bytes
     }
     pub fn select_layout(&mut self, l: Option<Layout>) {
         self.layout = l;
@@ -244,17 +249,31 @@ impl Actor {
     pub fn focus(&mut self, on: bool) {
         self.suspended = !on;
         self.layout = None;
-        self.invalidate();
+        self.uncertain(); // focus notifications do not carry an editor snapshot
     }
     pub fn ime(&mut self, on: bool) {
         self.ime = on;
-        self.invalidate();
+        self.uncertain(); // composition may change text, selection or bounds
     }
     /// Unknown producer or unsupported insertion: the editor may have changed in an
     /// unobservable way. Never continue until a fresh external view is supplied.
     pub fn uncertain(&mut self) {
         self.uncertain = true;
         self.invalidate();
+    }
+    /// A matched disposition proves no insertion; an old wire ordinal does not.
+    pub fn reject(&mut self, id: Option<Id>) -> bool {
+        let matched = self
+            .pending
+            .take()
+            .zip(id)
+            .is_some_and(|(p, id)| Rc::ptr_eq(&p, &id));
+        if matched {
+            self.invalidate();
+        } else {
+            self.uncertain();
+        }
+        matched
     }
     pub fn down(&mut self, id: &str, shift: bool) -> Option<Id> {
         if self.pending.is_some() {

@@ -47,6 +47,7 @@ enum Op<'a> {
     Ack(usize),
     Reject(usize),
     Barrier,
+    Mouse,
     Focus(bool),
     Ime(bool),
     Unknown,
@@ -58,7 +59,10 @@ fn op(s: &str) -> R<Op<'_>> {
     Ok(match s {
         _ if s.starts_with("ack:") => Op::Ack(offset(&s[4..])?),
         _ if s.starts_with("reject:") => Op::Reject(offset(&s[7..])?),
-        "idle" | "mouse" => Op::Barrier,
+        // Idle alone is elapsed time, not a change to the editor. A mouse
+        // notification carries no resulting caret/selection; supply view: to rebind.
+        "idle" => Op::Barrier,
+        "mouse" => Op::Mouse,
         "focus-out" => Op::Focus(false),
         "focus-in" => Op::Focus(true),
         "ime-on" => Op::Ime(true),
@@ -187,21 +191,17 @@ fn execute(line: &str, capture: bool, diagnostics: bool) -> R<Vec<String>> {
             }
             Op::Ack(n) => a.accept(dispatched.take().filter(|(at, _)| *at == n).map(|(_, t)| t)),
             Op::Reject(n) => {
-                if dispatched.take().is_some_and(|(at, t)| {
-                    at == n
-                        && a.pending
-                            .as_ref()
-                            .is_some_and(|p| std::rc::Rc::ptr_eq(p, &t))
-                }) {
-                    a.invalidate();
+                if a.reject(dispatched.take().filter(|(at, _)| *at == n).map(|(_, t)| t)) {
                     out.push(format!("I2\t{i}\trejected"));
-                } else {
-                    a.uncertain();
                 }
                 None
             }
             Op::Barrier => {
                 a.invalidate();
+                None
+            }
+            Op::Mouse => {
+                a.uncertain();
                 None
             }
             Op::Layout(l) => {

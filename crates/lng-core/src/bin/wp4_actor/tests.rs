@@ -183,6 +183,11 @@ fn moving_paste_ime_idle_selection_and_layout_do_not_restore_space() {
             }
             _ => unreachable!(),
         }
+        if matches!(mode, 1 | 4) {
+            assert_eq!(x.status(), "unknown_editor");
+            assert!(x.stroke("Space", false).is_none());
+            x.external(v("k ", 2));
+        }
         word(&mut x, "GHBDTN");
         let o = space(&mut x);
         assert_eq!(o.reason, "unknown_anchor");
@@ -319,4 +324,125 @@ fn no_extra_opportunity_on_long_or_punctuation_fragments() {
     let o = space(&mut x);
     assert_eq!(o.anchor, Anchor::Unknown);
     inert(&o);
+}
+
+// The acceptance arms use the very same physical keys, not a supplied prediction.
+// The fresh EOF and fresh interior differ only in the newly certified successor.
+fn reset_script(prefix: &[&str], successor: Option<&str>) -> Vec<String> {
+    let mut row = "K2\tUS\t1\t1\t0\t0\t".to_owned();
+    for event in prefix {
+        row.push('\t');
+        row.push_str(event);
+    }
+    if let Some(s) = successor {
+        row.push_str(&format!("\tview:1:1:0:0:{s}"));
+    }
+    row.push_str("\tlayout:US\tk:KeyG:0\tk:KeyJ:0\tk:KeyR:0\tk:KeyF:0\tk:Space:0");
+    execute(&row, true, true).unwrap()
+}
+fn triple(prefix: &[&str]) {
+    let unknown = reset_script(prefix, None);
+    assert!(unknown.iter().all(|s| !s.starts_with("B2\t")), "{prefix:?}");
+    assert!(unknown.last().unwrap().ends_with("\tunknown_editor"));
+    let good = reset_script(prefix, Some(""));
+    let interior = reset_script(prefix, Some("Z"));
+    let find = |ss: Vec<String>| {
+        let bb: Vec<_> = ss.iter().filter(|r| r.starts_with("B2\t")).collect();
+        assert_eq!(bb.len(), 1);
+        bb[0].split('\t').map(str::to_owned).collect::<Vec<_>>()
+    };
+    let g = find(good);
+    let i = find(interior);
+    assert_eq!(&g[4..7], &["Start", "VerifiedCompleted", "admitted"]);
+    assert_eq!(&g[17..19], &["1", "1"]);
+    assert_eq!(&g[22..27], &["1", "0", "0", "4", "пока"]);
+    assert_eq!(&i[4..7], &["Start", "Partial", "right_not_complete"]);
+    assert_eq!(&i[17..20], &["0", "0", ""]);
+    assert_eq!(&i[22..28], &["0", "0", "", "", "", ""]);
+    assert_eq!(i[14], "gjrf Z");
+}
+#[test]
+fn unresolved_dispatch_cannot_be_erased_by_a_barrier() {
+    for events in [
+        &["idle"][..],
+        &["mouse"],
+        &["focus-out", "focus-in"],
+        &["ime-on", "ime-off"],
+        &["layout:RU"],
+        &["layout:US"],
+        &["layout:other"],
+        &["k:KeyY:0"],
+        &["d:KeyY:0"],
+        &["unknown"],
+        &["repeat"],
+        &["shortcut"],
+        &["dead"],
+        &["injected"],
+        &["ack:99"],
+        &["reject:99"],
+    ] {
+        let mut seq = vec!["d:KeyA:0"];
+        seq.extend_from_slice(events);
+        triple(&seq);
+    }
+    for extra in ["", "\tlayout:US"] {
+        let rows = execute(
+            &format!("K2\tUS\t1\t1\t0\t0\t\td:KeyA:0\tidle{extra}\tk:Space:0\tk:KeyG:0\tk:Space:0"),
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!rows.iter().any(|s| s.starts_with("B2\t")));
+    }
+}
+#[test]
+fn movement_or_composition_needs_a_current_snapshot_even_without_a_dispatch() {
+    for ev in [
+        &["mouse"][..],
+        &["focus-out", "focus-in"],
+        &["ime-on", "ime-off"],
+        &["focus-out", "view:1:1:0:0:", "focus-in"],
+        &["ime-on", "view:1:1:0:0:", "ime-off"],
+    ] {
+        triple(ev);
+    }
+}
+#[test]
+fn pure_idle_layout_and_matched_rejection_do_not_poison_a_known_editor() {
+    for ev in [
+        &["idle"][..],
+        &["layout:RU"],
+        &["layout:other"],
+        &["d:KeyA:0", "reject:0"],
+        &["d:KeyA:0", "field:1:1:0:0:"],
+        &["mouse", "caret:1:1:0:0:"],
+    ] {
+        let rr = reset_script(ev, None);
+        assert!(
+            rr.iter()
+                .any(|s| s.contains("\tVerifiedCompleted\tadmitted\t")
+                    && s.split('\t').nth(26) == Some("пока")),
+            "{ev:?}"
+        );
+    }
+    let mut known = a("", 0);
+    known.invalidate();
+    inert(&space(&mut known));
+    word(&mut known, "GJRF");
+    let direct = space(&mut known);
+    assert_eq!(direct.anchor, Anchor::Space);
+    assert_eq!(direct.edits, Some((1, 5, "пока".into())));
+}
+#[test]
+fn only_the_current_live_dispatch_may_be_rejected_not_late_duplicate_or_aba() {
+    for bad in [
+        &["d:KeyA:0", "idle", "reject:0"][..],
+        &["d:KeyA:0", "idle", "ack:0"],
+        &["d:KeyA:0", "reject:0", "reject:0"],
+        &["d:KeyA:0", "ack:0", "reject:0"],
+        &["d:KeyA:0", "view:1:1:0:0:", "d:KeyA:0", "reject:0"],
+        &["d:KeyA:0", "view:1:1:0:0:", "d:KeyA:0", "ack:0"],
+    ] {
+        triple(bad);
+    }
 }

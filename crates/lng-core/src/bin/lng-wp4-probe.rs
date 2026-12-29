@@ -1,358 +1,312 @@
-//! Observed input only: each line resets the actor; hex(initial document), then
-//! layout:hex(word) pairs. The driver itself types scalars and an explicit Space.
-//! No candidate, goal, label, permission override or intention accepted.
-use lng_core::{
-    boundary::BoundaryEvidence as Evidence,
-    window::{Epoch, Event, Frame, Origin, Policy, Stamp, Window},
-    wp4_trace, Action, Direction, Session,
-};
+//! WP4-K2: a strict local UTF-8 TSV physical-event protocol, not a native adapter.
+//! Input: K2, layout, left/right real-bound flags, lo/hi UTF-8 offsets, initial
+//! literal text, zero or more explicit events (tab-separated). No word shorthand,
+//! arbitrary Unicode as typed input, implicit final Space, gold, or permission flags.
+mod wp4_actor;
 use std::io::{self, BufRead, Write};
-fn dec(s: &str) -> String {
-    assert!(s.len().is_multiple_of(2));
-    String::from_utf8(
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect(),
-    )
-    .unwrap()
-}
-fn hex(s: &str) -> String {
-    let mut v = String::with_capacity(2 * s.len());
-    for b in s.bytes() {
-        use std::fmt::Write;
-        write!(&mut v, "{b:02x}").unwrap();
+use wp4_actor::{Actor, Layout, Outcome, View};
+type R<T> = Result<T, &'static str>;
+fn layout(s: &str) -> R<Layout> {
+    match s {
+        "US" => Ok(Layout::Us),
+        "RU" => Ok(Layout::Ru),
+        _ => Err("layout"),
     }
-    v
 }
-#[derive(Clone, Copy, PartialEq)]
-struct Target {
-    field: u64,
-    caret: usize,
-    selection: usize,
-    right_known: bool,
-}
-fn classify(
-    pre: &str,
-    post: &str,
-    before: Target,
-    after: Target,
-    key: char,
-    start: usize,
-    word: &str,
-) -> Evidence {
-    if !before.right_known
-        || !after.right_known
-        || before.field != after.field
-        || before.caret != before.selection
-        || after.caret != after.selection
-        || key != ' '
-        || after.caret != before.caret + 1
-        || word.is_empty()
-        || word.chars().any(char::is_whitespace)
-    {
-        return Evidence::Unknown;
+fn bit(s: &str) -> R<bool> {
+    match s {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err("bit"),
     }
-    let Some((left, right)) = pre.split_at_checked(before.caret) else {
-        return Evidence::Unknown;
+}
+fn offset(s: &str) -> R<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || s.len() > 1 && s.starts_with('0') {
+        Err("offset")
+    } else {
+        s.parse().map_err(|_| "offset")
+    }
+}
+fn view<'a>(mut it: impl Iterator<Item = &'a str>) -> R<View> {
+    let mut get = || it.next().ok_or("missing view field");
+    let v = View {
+        field_start: bit(get()?)?,
+        field_end: bit(get()?)?,
+        lo: offset(get()?)?,
+        hi: offset(get()?)?,
+        text: get()?.to_owned(),
     };
-    if right.chars().next().is_some_and(|c| !c.is_whitespace()) {
-        return Evidence::Partial;
+    if !v.valid() {
+        return Err("view offset not UTF-8 boundary/selection");
     }
-    if left.get(start..) != Some(word)
-        || !(start == 0 || left.get(..start).is_some_and(|s| s.ends_with(' ')))
-        || post.get(..before.caret) != Some(left)
-        || post.get(before.caret..after.caret) != Some(" ")
-        || post.get(after.caret..) != Some(right)
+    Ok(v)
+}
+enum Op<'a> {
+    Stroke(&'a str, bool),
+    Down(&'a str, bool),
+    Ack(usize),
+    Reject(usize),
+    Barrier,
+    Focus(bool),
+    Ime(bool),
+    Unknown,
+    External(View),
+    ExternalField(View),
+    Layout(Option<Layout>),
+}
+fn op(s: &str) -> R<Op<'_>> {
+    Ok(match s {
+        _ if s.starts_with("ack:") => Op::Ack(offset(&s[4..])?),
+        _ if s.starts_with("reject:") => Op::Reject(offset(&s[7..])?),
+        "idle" | "mouse" => Op::Barrier,
+        "focus-out" => Op::Focus(false),
+        "focus-in" => Op::Focus(true),
+        "ime-on" => Op::Ime(true),
+        "ime-off" => Op::Ime(false),
+        // No text, including the next key, is assumed after a producer we cannot simulate.
+        "injected" | "repeat" | "shortcut" | "dead" | "unknown" => Op::Unknown,
+        "layout:other" => Op::Layout(None),
+        _ if s.starts_with("layout:") => Op::Layout(Some(layout(&s[7..])?)),
+        _ if s.starts_with("view:")
+            || s.starts_with("paste:")
+            || s.starts_with("ime:")
+            || s.starts_with("preload:")
+            || s.starts_with("caret:")
+            || s.starts_with("field:") =>
+        {
+            let (tag, tail) = s.split_once(':').unwrap();
+            let v = view(tail.splitn(5, ':'))?;
+            if tag == "field" {
+                return Ok(Op::ExternalField(v));
+            }
+            Op::External(v)
+        }
+        _ => {
+            let mut p = s.split(':');
+            let action = p.next();
+            let key = p.next().ok_or("event")?;
+            let shift = bit(p.next().ok_or("modifier")?)?;
+            if key.is_empty()
+                || !key.bytes().all(|c| c.is_ascii_alphanumeric())
+                || p.next().is_some()
+            {
+                return Err("physical key syntax");
+            }
+            match action {
+                Some("k") => Op::Stroke(key, shift),
+                Some("d") => Op::Down(key, shift),
+                _ => return Err("unknown event"),
+            }
+        }
+    })
+}
+// Percent escape only the list/field delimiters. All other UTF-8 stays literal.
+fn esc(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+        .replace('|', "%7C")
+}
+fn emit(n: usize, o: Outcome, diagnostics: bool) -> String {
+    let (a, b) = o.typed.map_or((String::new(), String::new()), |(a, b)| {
+        (a.to_string(), b.to_string())
+    });
+    let (ea, eb, rep) = o.edits.map_or(
+        (String::new(), String::new(), String::new()),
+        |(a, b, r)| (a.to_string(), b.to_string(), r),
+    );
+    let diag = if diagnostics {
+        o.candidates
+            .iter()
+            .map(|s| esc(s))
+            .collect::<Vec<_>>()
+            .join("|")
+    } else {
+        String::new()
+    };
+    [
+        "B2".into(),
+        n.to_string(),
+        o.epoch.to_string(),
+        format!("{:?}", o.layout),
+        format!("{:?}", o.anchor),
+        format!("{:?}", o.edge),
+        o.reason.into(),
+        a,
+        b,
+        o.pre.lo.to_string(),
+        esc(&o.pre.text),
+        o.post_key.lo.to_string(),
+        esc(&o.post_key.text),
+        o.after.lo.to_string(),
+        esc(&o.after.text),
+        o.prior.to_string(),
+        o.next_prior.to_string(),
+        o.callbacks.to_string(),
+        o.observations.to_string(),
+        esc(&o.decision),
+        esc(&o.direct),
+        o.why.to_owned(),
+        u8::from(o.replace).to_string(),
+        o.retro.to_string(),
+        ea,
+        eb,
+        esc(&rep),
+        diag,
+    ]
+    .join("\t")
+}
+fn execute(line: &str, capture: bool, diagnostics: bool) -> R<Vec<String>> {
+    if line
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0' | '\u{feff}') || (c.is_control() && c != '\t'))
     {
-        return Evidence::Unknown;
+        return Err("forbidden transport scalar");
     }
-    Evidence::VerifiedCompleted
-}
-fn run(line: &str, capture: bool) -> Vec<String> {
-    run_mode(line, capture, false).0
-}
-fn run_mode(line: &str, capture: bool, audit: bool) -> (Vec<String>, Vec<u128>) {
-    let mut times = Vec::new();
     let mut it = line.split('\t');
-    let mut doc = dec(it.next().unwrap());
-    let mut window = Window::default();
-    let mut ses = Session::default();
-    let mut seq = 0;
-    let mut last = 0;
-    let mut serial = 1;
-    let mut results = vec![];
-    for unit in it {
-        let (ds, word) = unit.split_once(':').unwrap();
-        let dir = match ds {
-            "E" => Direction::ToRu,
-            "R" => Direction::ToEn,
-            _ => panic!("unknown layout"),
-        };
-        let layout = if dir == Direction::ToRu { 0x409 } else { 0x419 };
-        let tok = dec(word);
-        assert!(
-            !tok.is_empty() && tok.chars().count() <= 33 && !tok.chars().any(char::is_whitespace)
+    if it.next() != Some("K2") {
+        return Err("expected K2");
+    }
+    let l = layout(it.next().ok_or("missing layout")?)?;
+    let v = view(it.by_ref().take(5))?;
+    let ops = it.map(op).collect::<R<Vec<_>>>()?;
+    let mut a = Actor::new(v, l, capture);
+    let mut out = vec![];
+    let mut dispatched = None;
+    for (i, op) in ops.into_iter().enumerate() {
+        let was_input = matches!(
+            op,
+            Op::Down(..) | Op::Stroke(..) | Op::Ack(..) | Op::Reject(..) | Op::Unknown
         );
-        if last != 0 && last != layout {
-            serial += 1;
-            ses = Session::default();
-        }
-        let epoch = Epoch {
-            serial,
-            root: 1,
-            input: 1,
-            caps: 1,
-            field: 1,
-            layout,
-        };
-        let mut stamp = || {
-            seq += 1;
-            Stamp {
-                epoch,
-                seq,
-                ms: seq * 2,
-                policy: Policy::SyntheticEditableNoPersonal,
+        let o = match op {
+            Op::Stroke(k, s) => a.stroke(k, s),
+            Op::Down(k, s) => {
+                dispatched = a.down(k, s).map(|t| (i, t));
+                None
             }
-        };
-        if last != 0 && last != layout {
-            window.event(stamp(), Event::Barrier)
-        }
-        last = layout;
-        let tm = std::time::Instant::now();
-        let start = doc.len();
-        let left = doc.clone();
-        assert!(left.is_empty() || left.ends_with(' '));
-        window.event(
-            stamp(),
-            Event::Start {
-                byte: start as u64,
-                origin: if start == 0 {
-                    Origin::LineStart
+            Op::Ack(n) => a.accept(dispatched.take().filter(|(at, _)| *at == n).map(|(_, t)| t)),
+            Op::Reject(n) => {
+                if dispatched.take().is_some_and(|(at, t)| {
+                    at == n
+                        && a.pending
+                            .as_ref()
+                            .is_some_and(|p| std::rc::Rc::ptr_eq(p, &t))
+                }) {
+                    a.invalidate();
+                    out.push(format!("I2\t{i}\trejected"));
                 } else {
-                    Origin::AfterPhysicalSpace
-                },
-            },
-        );
-        for ch in tok.chars() {
-            let before = doc.len();
-            doc.push(ch);
-            window.event(
-                stamp(),
-                Event::Position {
-                    before: before as u64,
-                    bytes: ch.len_utf8() as u8,
-                },
-            );
-        }
-        let pre = doc.clone();
-        let before = Target {
-            field: epoch.field,
-            caret: doc.len(),
-            selection: doc.len(),
-            right_known: true,
-        };
-        doc.insert(before.caret, ' ');
-        let after = Target {
-            caret: before.caret + 1,
-            selection: before.caret + 1,
-            ..before
-        };
-        let ev = classify(&pre, &doc, before, after, ' ', start, &tok);
-        let prior = ses.prior();
-        let mut step = || {
-            window.boundary_checked(
-                ev,
-                stamp(),
-                Frame {
-                    byte_base: 0,
-                    snapshot: &doc,
-                    token: &tok,
-                    direction: dir,
-                    prior,
-                },
-                |tx| {
-                    let d = tx.decision();
-                    let direct = d.output.clone();
-                    let replace = d.action == Action::Replace;
-                    let guarded = matches!(
-                        d.reason,
-                        "kazakh_guard" | "protected_identifier" | "identifier_structure"
-                    ) || d.reason.starts_with("guard_");
-                    let retro = tx
-                        .preview()
-                        .map(|p| (p.count, p.replacement_span.clone(), p.old_span_chars));
-                    (
-                        direct,
-                        replace,
-                        guarded,
-                        retro,
-                        if audit {
-                            format!("{d:?}")
-                        } else {
-                            String::new()
-                        },
-                        tx.commit(),
-                    )
-                },
-            )
-        };
-        let (out, seen) = if capture {
-            wp4_trace::capture(step)
-        } else {
-            (step(), vec![])
-        };
-        let (direct, replace, guarded, retro, details, next) =
-            out.expect("independently verified frame rejected");
-        let (cnt, span, old) = retro.unwrap_or_default();
-        let body = next.strip_suffix(' ').unwrap();
-        let split = body.rfind(' ').map_or(0, |p| p + 1);
-        ses.observe_checked(ev, &body[..split], &body[split..]);
-        doc = next;
-        times.push(tm.elapsed().as_nanos());
-        if audit {
-            results.push(format!(
-                "{}:{}:{}:{}:{}:{}",
-                hex(&details),
-                cnt,
-                old,
-                hex(&span),
-                hex(&doc),
-                ses.prior().to_bits()
-            ));
-            continue;
-        }
-        let mut candidates = Vec::new();
-        for c in seen {
-            assert!(
-                c.src_score.is_finite()
-                    && c.literal_score.is_finite()
-                    && c.candidate_score.is_finite()
-                    && c.support.is_finite()
-            );
-            let s = hex(&c.text);
-            if !candidates.contains(&s) {
-                candidates.push(s)
+                    a.uncertain();
+                }
+                None
             }
+            Op::Barrier => {
+                a.invalidate();
+                None
+            }
+            Op::Layout(l) => {
+                a.select_layout(l);
+                None
+            }
+            Op::Focus(on) => {
+                a.focus(on);
+                None
+            }
+            Op::Ime(on) => {
+                a.ime(on);
+                None
+            }
+            Op::Unknown => {
+                a.uncertain();
+                None
+            }
+            Op::External(v) => {
+                a.external(v);
+                None
+            }
+            Op::ExternalField(v) => {
+                a.select_layout(None);
+                a.external(v);
+                None
+            }
+        };
+        if let Some(o) = o {
+            out.push(emit(i, o, diagnostics));
+        } else if was_input && a.status() == "unknown_editor" {
+            out.push(format!("I2\t{i}\tunknown_editor"));
         }
-        results.push(format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            hex(&left),
-            hex(&tok),
-            if replace { 1 } else { 0 },
-            hex(&direct),
-            guarded as u8,
-            cnt,
-            hex(&span),
-            old,
-            candidates.join(","),
-            prior.to_bits()
-        ));
     }
-    (results, times)
+    out.push(
+        [
+            "E2".into(),
+            a.epoch.to_string(),
+            a.view.lo.to_string(),
+            a.view.hi.to_string(),
+            esc(&a.view.text),
+            u8::from(a.pending.is_some()).to_string(),
+            a.status().to_owned(),
+        ]
+        .join("\t"),
+    );
+    Ok(out)
 }
-fn main() {
-    let mode = std::env::args().nth(1).unwrap_or_default();
-    assert!(matches!(
-        mode.as_str(),
-        "" | "--audit-actor-on" | "--audit-actor-off"
-    ));
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    let mut times = vec![];
-    for l in io::stdin().lock().lines() {
-        let l = l.unwrap();
-        if mode.is_empty() {
-            for r in run(&l, true) {
-                writeln!(out, "{r}").unwrap();
-            }
-        } else {
-            let (v, t) = run_mode(&l, mode == "--audit-actor-on", true);
-            times.extend(t);
-            for r in v {
-                writeln!(out, "{r}").unwrap();
+fn stream(
+    mut input: impl BufRead,
+    mut out: impl Write,
+    capture: bool,
+    diagnostics: bool,
+) -> Result<(), String> {
+    let mut bytes = vec![];
+    let mut n = 0;
+    loop {
+        bytes.clear();
+        if input
+            .read_until(b'\n', &mut bytes)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            break;
+        }
+        n += 1;
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
             }
         }
+        let line = std::str::from_utf8(&bytes).map_err(|_| format!("record {n}: invalid UTF-8"))?;
+        for row in execute(line, capture, diagnostics).map_err(|e| format!("record {n}: {e}"))? {
+            writeln!(out, "{row}").map_err(|e| e.to_string())?;
+        }
     }
-    if !times.is_empty() {
-        times.sort_unstable();
-        eprintln!(
-            "{} {} {} {}",
-            times.len(),
-            times[times.len() / 2],
-            times[(95 * times.len()).div_ceil(100) - 1],
-            times[(99 * times.len()).div_ceil(100) - 1]
-        );
-    }
+    out.flush().map_err(|e| e.to_string())
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn capture_is_observational_and_absent_across_independent_actors() {
-        let x = format!(
-            "{}\tE:{}\tE:{}\tR:{}",
-            hex(""),
-            hex("foo"),
-            hex("world"),
-            hex("\u{43c}\u{438}\u{440}")
-        );
-        let a = run(&x, true);
-        let b = run(&x, false);
-        assert_eq!(a.len(), 3);
-        let mut n = 0;
-        for (x, y) in a.iter().zip(b.iter()) {
-            let mut v: Vec<_> = x.split('\t').collect();
-            let mut w: Vec<_> = y.split('\t').collect();
-            n += usize::from(!v.remove(8).is_empty());
-            w.remove(8);
-            assert_eq!(v, w);
+fn main() -> std::process::ExitCode {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let (capture, diag) = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] | ["--trace"] => (true, true),
+        ["--audit-actor-on"] => (true, false),
+        ["--audit-actor-off"] => (false, false),
+        _ => {
+            eprintln!("expected --trace, --audit-actor-on, or --audit-actor-off");
+            return std::process::ExitCode::FAILURE;
         }
-        assert!(n > 0);
-        assert_eq!(a, run(&x, true));
-    }
-    #[test]
-    fn editor_authority_is_not_derived_from_label_or_empty_suffix() {
-        let b = Target {
-            field: 1,
-            caret: 3,
-            selection: 3,
-            right_known: true,
-        };
-        let a = Target {
-            caret: 4,
-            selection: 4,
-            ..b
-        };
-        assert_eq!(
-            classify("cat", "cat ", b, a, ' ', 0, "cat"),
-            Evidence::VerifiedCompleted
-        );
-        assert_eq!(
-            classify("cats", "cat s", b, a, ' ', 0, "cat"),
-            Evidence::Partial
-        );
-        assert_eq!(
-            classify(
-                "cat",
-                "cat ",
-                Target {
-                    right_known: false,
-                    ..b
-                },
-                a,
-                ' ',
-                0,
-                "cat"
-            ),
-            Evidence::Unknown
-        );
-        assert_eq!(
-            classify("cat", "cat ", b, Target { field: 2, ..a }, ' ', 0, "cat"),
-            Evidence::Unknown
-        );
-        assert_eq!(
-            classify("cat", "cat ", b, a, 'x', 0, "cat"),
-            Evidence::Unknown
-        );
+    };
+    match stream(
+        io::stdin().lock(),
+        io::BufWriter::new(io::stdout().lock()),
+        capture,
+        diag,
+    ) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
